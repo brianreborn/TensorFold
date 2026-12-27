@@ -98,6 +98,8 @@ extern fn lf_read_bytes() i64;
 threadlocal var decode_trial: ?u8 = null;
 threadlocal var think_budget: i32 = 0;
 threadlocal var raw_forward: bool = false;
+threadlocal var prompt_limit: usize = 0;
+threadlocal var prompt_tokens: usize = 0;
 threadlocal var lab_choice: bool = false;
 threadlocal var lab_cut: i32 = 0;
 threadlocal var lab_gpu: bool = false;
@@ -124,6 +126,8 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
+    // A queued restore belongs only to this invocation, even on early exit.
+    defer clearPendingArchiveCache();
     lab_choice = std.mem.startsWith(u8, messages[0..len], "[{\"lab_choice\":true,");
     defer lab_choice = false;
     defer raw_forward = false;
@@ -200,6 +204,8 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
         return 1;
     };
     defer prompt.deinit(a);
+    prompt_limit = prompt.input_limit;
+    defer prompt_limit = 0;
     return generateEntry(model, prompt.s, prompt.spans, callback, ctx, silent_on_vk_fail);
 }
 
@@ -211,6 +217,9 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     defer handoff.layer.store(0, .release);
     if (stopped.load(.acquire)) return 0;
     run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
+        // JNI reserves -2 for backend fallback. More negative values encode
+        // the exact rendered token count. No prefill or callback has run.
+        if (err == error.InputBudgetExceeded) return -3 - @as(c_int, @intCast(prompt_tokens));
         const name = @errorName(err);
         if (err == error.Cancelled) {
             if (!lab_choice) if (cached_engine) |eng| {
@@ -485,6 +494,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         eng.ec.lab_trace = null;
     }
     const prompt_cap: usize = @as(usize, want_max_ctx) -| 256;
+    if (prompt_limit != 0 and ids.len > @min(prompt_limit, prompt_cap)) {
+        prompt_tokens = ids.len;
+        return error.InputBudgetExceeded;
+    }
     if (ids.len == 0 or ids.len > prompt_cap) return error.PromptTooLong;
 
     const max_tokens_req: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|

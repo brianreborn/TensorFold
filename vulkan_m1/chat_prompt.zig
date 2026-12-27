@@ -13,6 +13,7 @@ fn resolveThinking(default: bool, option: ?std.json.Value) !bool {
 
 pub const RenderedPrompt = struct {
     s: []u8,
+    input_limit: usize = 0,
     spans: []template.Span,
     pub fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
         a.free(p.s);
@@ -49,10 +50,15 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     if (std.mem.indexOf(u8, text, "Thinking effort level") != null)
         try context.put(temp, "reasoning_effort", .{ .string = "none" });
     var tools: std.json.Value = .null;
+    var input_limit: usize = 0;
     var enable_thinking = thinking;
     if (messages.value.array.items.len > 0) {
         const first = messages.value.array.items[0];
         if (first == .object) {
+            if (first.object.get("lab_input_limit")) |limit| {
+                if (limit != .integer or limit.integer <= 0 or limit.integer > 65536) return error.InvalidChatMessages;
+                input_limit = @intCast(limit.integer);
+            }
             tools = first.object.get("lab_tools") orelse .null;
             // The app omits this field for the original High and Off defaults.
             if (first.object.get("lab_reasoning_effort")) |effort| {
@@ -73,7 +79,7 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     const result = try template.renderMarked(temp, &compiled, messages.value, tools, .{ .object = context }, specials.value, true, null, null);
     const own = try a.dupe(u8, result.s);
     errdefer a.free(own);
-    return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };
+    return .{ .s = own, .input_limit = input_limit, .spans = try a.dupe(template.Span, result.spans) };
 }
 
 test "an explicit request can disable default thinking" {
