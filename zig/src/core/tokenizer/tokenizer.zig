@@ -370,6 +370,7 @@ pub const Tokenizer = struct {
     pub const ChatMarkers = struct {
         tools: bool = false,
         prefilled_think: bool = false,
+        preserve_thoughts: bool = false,
     };
 
     pub fn decodeForChat(t: *const Tokenizer, a: Allocator, ids: []const u32, skip_special_tokens: bool, markers: ChatMarkers) Error![]u8 {
@@ -386,7 +387,8 @@ pub const Tokenizer = struct {
             const token = t.id_to_token.get(id) orelse continue;
             if (skip_special_tokens and t.specials.contains(token)) {
                 const tool = markers.tools and (std.mem.eql(u8, token, "<tool_call>") or std.mem.eql(u8, token, "</tool_call>"));
-                const think = markers.prefilled_think and std.mem.eql(u8, token, "</think>");
+                const think = (markers.preserve_thoughts or markers.prefilled_think) and
+                    (std.mem.eql(u8, token, "<think>") or std.mem.eql(u8, token, "</think>"));
                 if (!tool and !think) continue;
             }
             tokens.appendAssumeCapacity(token);

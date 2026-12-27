@@ -383,6 +383,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     defer a.free(ids);
     const markers: tok.Tokenizer.ChatMarkers = .{
         .tools = lab_tools,
+        .preserve_thoughts = true,
         .prefilled_think = ids.len > 0 and tokenizer.specialTokenId("<think>") == ids[ids.len - 1],
     };
     if (lab_choice) {
