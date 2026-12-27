@@ -660,6 +660,7 @@ const ExpertCache = struct {
     workers: [max_bg_workers]?std.Thread = @splat(null),
 
     fn startWorkers(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, r: *reader_mod.Reader) !void {
+        errdefer ec.stopWorkers(a);
         ec.r_ptr = r;
         var total_th: usize = 8;
         if (std.c.getenv("TF_VK_IO_THREADS")) |e| {
@@ -1443,13 +1444,7 @@ const ExpertCache = struct {
         const result=ec.runJobs(r,jobs);
         t.chunk_ns+=nowNs()-start;
         const status=c.tf_vk_l0_wait(vk);
-        result catch |err| {
-            for(0..ec.lab_n) |j| {
-                ec.key_to_slot[ec.lab_pending[j]]=-1;
-                ec.slot_key[@intCast(selected[j])]=-1;
-            }
-            return err;
-        };
+        try result;
         if(status!=0) return error.VkSubmitFailed;
     }
 
@@ -1790,6 +1785,7 @@ const ExpertCache = struct {
 
     fn runJobs(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
         if (n_jobs == 0) return;
+        errdefer @import("expert_rollback.zig").invalidate(ec, ec.miss_jobs[0..n_jobs]);
         // Placement and eviction are already finished. Only reorder the pending reads.
         if (ec.io_mode & 2 != 0 and n_jobs > 1 and ec.q2_pack_buf_fd >= 0)
             std.mem.sort(MissProj, ec.miss_jobs[0..n_jobs], {}, byOffset);
