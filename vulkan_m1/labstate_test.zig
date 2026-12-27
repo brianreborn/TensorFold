@@ -12,7 +12,7 @@ const Mock = struct {
     ple_tail_toks: [2]u32 = .{ 3, 7 },
     stepped_ids: [3]u32 = .{ 1, 2, 3 },
     stepped_len: u32 = 3,
-    ec: struct { stage_count: u32 = 2 } = .{},
+    ec: struct { exp_bits: u8 = 2, stage_count: u32 = 2 } = .{},
     layers: [1]Layer,
     mtp: ?struct { kc: Buf, vc: Buf, b_saved_h: Buf } = null,
     b_ple_tail: Buf,
@@ -35,7 +35,7 @@ const SnapshotMock = struct {
     ple_tail_toks: [2]u32 = .{ 3, 7 },
     stepped_ids: [16]u32 = .{ 11, 12, 13 } ++ @as([13]u32, @splat(0)),
     stepped_len: u32 = 3,
-    ec: struct { stage_count: u32 = 2 } = .{},
+    ec: struct { exp_bits: u8 = 2, stage_count: u32 = 2 } = .{},
     layers: [1]SnapshotLayer,
     mtp: ?SnapshotMtp,
     b_ple_tail: SnapshotBuf,
@@ -117,6 +117,15 @@ test "full KV snapshot streams to and restores from a file descriptor" {
         _ = std.c.close(pipe_fds[0]);
         _ = std.c.close(pipe_fds[1]);
     }
+    const head = engine.mtp;
+    engine.has_mtp = false;
+    engine.mtp = null;
+    try std.testing.expectEqual(0, try State.writeSnapshot(&engine, -1));
+    engine.mtp = head;
+    engine.has_mtp = true;
+    engine.pos = 2;
+    try std.testing.expectEqual(0, try State.writeSnapshot(&engine, -1));
+    engine.pos = 3;
     const written = try State.writeSnapshot(&engine, @intCast(pipe_fds[1]));
     _ = std.c.close(pipe_fds[1]);
     pipe_fds[1] = -1;

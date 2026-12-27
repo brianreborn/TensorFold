@@ -5,6 +5,11 @@ pub const limit = 240;
 pub const format_version: u32 = 1;
 const header_len = 64;
 
+fn validSnapshot(e: anytype, pos: u32, len: u32, mtp: u32, bank: u32) bool {
+    return e.has_mtp and e.mtp != null and pos > 0 and pos == len and
+        pos <= e.MAX_CTX and pos <= e.stepped_ids.len and mtp == pos - 1 and bank < 2;
+}
+
 fn writeAll(fd: c_int, bytes: []const u8) !void {
     var at: usize = 0;
     while (at < bytes.len) {
@@ -84,7 +89,7 @@ pub const State = struct {
 
     fn shape(e: anytype) u64 {
         var hash = std.hash.Wyhash.init(0x54464b56);
-        const values = [_]u64{ @intCast(e.MAX_CTX), @intCast(e.NKV), @intCast(e.HD), @intCast(e.layers.len), @intCast(@intFromBool(e.has_mtp)), @intCast(e.b_ple_tail.len) };
+        const values = [_]u64{ @intCast(e.ec.exp_bits), @intCast(e.MAX_CTX), @intCast(e.NKV), @intCast(e.HD), @intCast(e.layers.len), @intCast(@intFromBool(e.has_mtp)), @intCast(e.b_ple_tail.len) };
         hash.update(std.mem.sliceAsBytes(&values));
         for (&e.layers) |*l| {
             const sizes = [_]u64{
@@ -104,7 +109,7 @@ pub const State = struct {
 
     /// Write a full live session without allocating a second KV-sized heap buffer.
     pub fn writeSnapshot(e: anytype, fd: c_int) !usize {
-        if (e.pos == 0 or e.stepped_len == 0) return 0;
+        if (!validSnapshot(e, e.pos, e.stepped_len, e.mtp_pos, e.cur_bank)) return 0;
         var state: State = .{ .full = true, .pos = e.pos, .bank = e.cur_bank, .mtp = e.mtp_pos,
             .tail = e.ple_tail_toks, .len = e.stepped_len };
         const payload = fullBytes(e);
@@ -140,9 +145,8 @@ pub const State = struct {
             .tail = .{ std.mem.readInt(u32, header[24..28], .little), std.mem.readInt(u32, header[28..32], .little) },
             .len = std.mem.readInt(u32, header[32..36], .little),
         };
-        const bank_count: u32 = if (e.has_mtp) 2 else 1;
-        if (state.pos == 0 or state.pos > e.MAX_CTX or state.mtp > e.MAX_CTX or state.len == 0 or @as(usize, state.len) > state.ids.len or
-            state.bank >= bank_count) return error.IncompatibleSnapshot;
+        if (!validSnapshot(e, state.pos, state.len, state.mtp, state.bank) or state.len > state.ids.len)
+            return error.IncompatibleSnapshot;
         const expected = fullBytesFor(e, state.pos);
         if (std.mem.readInt(u64, header[48..56], .little) != @as(u64, @intCast(expected)))
             return error.IncompatibleSnapshot;
