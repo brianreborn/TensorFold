@@ -910,7 +910,12 @@ pub const DenseEngine = struct {
         const nkv = cfg.kv_heads;
         const qkv_stride = cfg.qkvRows();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        for (e.layers[0..e.run_layers]) |*L| {
+        const batch = if (std.c.getenv("TF_VK_DENSE_BATCH_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
+        for (e.layers[0..e.run_layers], 0..) |*L, index| {
+            if (batch != 0 and index != 0 and index % batch == 0) {
+                if (c.tf_vk_l0_submit_wait(e.vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_begin(e.vk) != 0) return error.VkBeginFailed;
+            }
             e.dispatch(P_NORM, L.s_norm1, PcNorm{ .n = H, .eps = cfg.eps, .in_tok = 0 }, n, 1);
             e.gemv(.{ L.s_in, L.s_in_mb }, L.mix_in, n);
             if (L.kind == .conv) {
