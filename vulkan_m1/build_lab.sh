@@ -8,7 +8,13 @@ LIB28="$SYSROOT/usr/lib/aarch64-linux-android/28"
 if [ "${TF_LAB_REUSE_SHADERS:-0}" != 1 ]; then compile_shaders; fi
 write_libc 28 "$VK_OUT_DIR/libc28.txt"
 
-FLAGS="-fprofile-instr-use=${LAB_PROFDATA:?set LAB_PROFDATA} -Werror=profile-instr-out-of-date -Werror=profile-instr-unprofiled"
+# Profiles are tied to the exact source. Opt in with a freshly trained profile.
+FLAGS=
+if [ "${TF_LAB_PGO:-0}" = 1 ]; then
+    FLAGS="-fprofile-instr-use=${LAB_PROFDATA:?set LAB_PROFDATA} -Werror=profile-instr-out-of-date -Werror=profile-instr-unprofiled"
+else
+    echo "Building both lab paths without profile guidance" >&2
+fi
 "$CLANG28" --target=aarch64-linux-android28 --sysroot="$SYSROOT" -O2 -fPIC -c "$ROOT/vulkan_m1/labprofile.c" -o "$VK_OUT_DIR/labprofile.o"
 "$CLANG28" --target=aarch64-linux-android28 --sysroot="$SYSROOT" -O3 -g -fno-omit-frame-pointer -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/plain.o"
 "$LLVM_NM" -g --defined-only "$VK_OUT_DIR/plain.o" | awk '{print $3, "plain_"$3}' > "$VK_OUT_DIR/plain.map"
