@@ -17,12 +17,30 @@ export fn lf_arm() void {
     stopped.store(false,.release);
     armed = true;
 }
+const bg_want = &engine_mod.VkQwen4Engine.bg_want;
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
 var pending_archive_cache: ?[:0]u8 = null;
 
 fn clearPendingArchiveCache() void {
     if (pending_archive_cache) |path| std.heap.c_allocator.free(path);
     pending_archive_cache = null;
+}
+
+extern "c" fn tf_vk_l0_engine_lock() void;
+extern "c" fn tf_vk_l0_engine_trylock() c_int;
+extern "c" fn tf_vk_l0_engine_unlock() void;
+
+export fn tf_vk_chat_background(on: c_int) void {
+    const want = (on != 0);
+    bg_want.store(want, .release);
+    if (want) {
+        if (tf_vk_l0_engine_trylock() == 0) {
+            defer tf_vk_l0_engine_unlock();
+            if (cached_engine) |eng| {
+                if (bg_want.load(.acquire)) eng.setBackground(true);
+            }
+        }
+    }
 }
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
@@ -38,6 +56,8 @@ const renderMessages = chat_prompt.renderMessages;
 
 // JNI calls this only between completed requests under EngineBridge.LOCK.
 export fn lf_shrink_experts() i64 {
+    tf_vk_l0_engine_lock();
+    defer tf_vk_l0_engine_unlock();
     const eng = cached_engine orelse return -1;
     const freed = eng.shared_chat.pressure();
     if (freed > 0 and (eng.want_cache_mb orelse 0) != 2048) return @intCast(freed);
@@ -53,6 +73,8 @@ export fn tf_vk_chat_stop() void {
 }
 
 export fn tf_vk_chat_reset() void {
+    tf_vk_l0_engine_lock();
+    defer tf_vk_l0_engine_unlock();
     stopped.store(false, .release);
     clearPendingArchiveCache();
     if (cached_engine) |existing| {
@@ -73,6 +95,8 @@ export fn tf_vk_chat_queue_cache(path: [*:0]const u8) c_int {
 
 /// Stream the current live checkpoint to a private file without allocating another KV-sized buffer.
 export fn tf_vk_chat_export_cache(path: [*:0]const u8) c_int {
+    tf_vk_l0_engine_lock();
+    defer tf_vk_l0_engine_unlock();
     const eng = cached_engine orelse return 0;
     const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return -1;
@@ -216,6 +240,20 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     armed = false;
     defer handoff.layer.store(0, .release);
     if (stopped.load(.acquire)) return 0;
+    tf_vk_l0_engine_lock();
+    defer {
+        if (cached_engine) |eng| eng.setBackground(bg_want.load(.acquire));
+        tf_vk_l0_engine_unlock();
+        // Close race where tf_vk_chat_background(1) flipped bg_want right after our check and before unlock:
+        if (bg_want.load(.acquire)) {
+            if (tf_vk_l0_engine_trylock() == 0) {
+                defer tf_vk_l0_engine_unlock();
+                if (cached_engine) |eng| {
+                    if (bg_want.load(.acquire)) eng.setBackground(true);
+                }
+            }
+        }
+    }
     run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
         // JNI reserves -2 for backend fallback. More negative values encode
         // the exact rendered token count. No prefill or callback has run.
@@ -370,6 +408,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk created;
     };
     const t_loaded = nowNs();
+    eng.restore_failed_this_turn = false;
+    eng.setBackground(bg_want.load(.acquire));
     const shared_policy = if (std.c.getenv("TF_LF_SHARED")) |z| std.mem.span(z) else "on";
     const pool = &eng.shared_chat;
     pool.configure(eng.want_cache_mb, std.mem.eql(u8, shared_policy, "single"));
@@ -506,7 +546,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else
         256;
-    if (max_tokens_req == 0 or max_tokens_req > 16384) return error.InvalidSteps;
+    if (max_tokens_req == 0 or max_tokens_req > want_max_ctx) return error.InvalidSteps;
     const ctx_room: usize = if (@as(usize, want_max_ctx) > ids.len + 2) @as(usize, want_max_ctx) - ids.len - 2 else 1;
     // Keep prefill and MTP allocation identical. Arm 4 suppresses only drafting
     // and uses the engine's existing single-token step on the paired pipeline.
@@ -582,6 +622,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     // then step remaining ids[128..] with want_logits=true and write BF16 logits to TF_VK_TEACHER_LOGITS_OUT.
     if (std.c.getenv("TF_VK_TEACHER_IDS")) |ep_t| {
         if (std.c.getenv("TF_VK_TEACHER_LOGITS_OUT")) |ep_out| {
+            if (eng.head1b_mode == 1) {
+                std.debug.print("VK_TEACHER_GATE_ERROR disabled(head1b=1)\n", .{});
+                return error.Head1bNoFullLogits;
+            }
             var tids: [256]u32 = undefined;
             var tlen: usize = 0;
             var tit = std.mem.splitScalar(u8, std.mem.span(ep_t), ',');
@@ -622,11 +666,26 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     var last_stream_idx: u32 = 0;
     var draft_tok: u32 = 0;
     var has_draft = false;
+    var drafts: [3]u32 = .{ 0, 0, 0 };
+    var n_drafts: usize = 0;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    const do_sha: bool = blk: {
+    const want_sha: bool = blk: {
         if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
         break :blk false;
     };
+    // HEAD1B=1 skips writing the full 248K b_logits buffer, so hashing it would hash zeros.
+    const sha_disabled_head1b: bool = want_sha and eng.head1b_mode == 1;
+    const do_sha: bool = want_sha and !sha_disabled_head1b;
+    // TF_VK_PAIR_TRACE=1: one line per emitted token with where its logits came from (s0/s1 of the pair pass, or
+    // the single step) and the gap between the top two logits, to tell near-ties from real differences.
+    const want_trace: bool = blk: {
+        if (std.c.getenv("TF_VK_PAIR_TRACE")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
+        break :blk false;
+    };
+    if (want_trace and eng.head1b_mode == 1) {
+        std.debug.print("VK_PAIR_TRACE disabled(head1b=1)\n", .{});
+    }
+    const do_trace: bool = want_trace and eng.head1b_mode != 1;
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
@@ -647,6 +706,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         const body_end = prefill_start + body;
         while (ck_i < body_end) {
             if (stopped.load(.acquire)) return error.Cancelled;
+            eng.setBackground(bg_want.load(.acquire));
             const seed = prefill_start == 0 and cut_chat > ck_i and !disable_reuse;
             const n = @min(chunk_max, (if (seed) cut_chat else body_end) - ck_i);
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
@@ -666,6 +726,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         var i: usize = ck_i;
         while (i < ids.len) {
             if (stopped.load(.acquire)) return error.Cancelled;
+            eng.setBackground(bg_want.load(.acquire));
             if (i + 1 < ids.len) {
                 const is_last = (i + 2 == ids.len);
                 const pr = try eng.stepPair(ids[i], ids[i + 1], true, is_last);
@@ -687,14 +748,30 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
         }
         if (draft and !isEos(next_tok, eos_im_end, eos_eot) and max_tokens > 1) {
-            draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
-            has_draft = true;
+            if (eng.mtp_depth > 1) {
+                const base_mp = eng.mtp_pos;
+                drafts[0] = try eng.mtpDraft(last_stream_idx, next_tok);
+                n_drafts = 1;
+                while (n_drafts < eng.mtp_depth and n_drafts + 1 < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                    if (eng.mtp_adapt) {
+                        const thr = if (n_drafts == 1) eng.mtp_margin1 else eng.mtp_margin2;
+                        if (eng.last_draft_margin < thr) break;
+                    }
+                    if (eng.mtp_pos >= eng.MAX_CTX) break;
+                    drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
+                }
+                eng.mtp_pos = base_mp + 1;
+            } else {
+                draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
+                has_draft = true;
+            }
         } else {
             eng.mtpSaveLastStreams(last_stream_idx);
         }
     } else {
         for (ids[ck_i..], ck_i..) |pid, i| {
             if (stopped.load(.acquire)) return error.Cancelled;
+            eng.setBackground(bg_want.load(.acquire));
             const is_last = (i + 1 == ids.len);
             next_tok = try eng.step(pid, is_last);
         }
@@ -770,7 +847,113 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         eng.skip_equal = false;
     }
     const io0 = if (decode_trial != null) lf_read_bytes() else -1;
-    if (eng.has_mtp and draft) {
+    var adapt_m2: usize = 0;
+    var adapt_m3: usize = 0;
+    var adapt_m4: usize = 0;
+    var adapt_skipped: usize = 0;
+    if (eng.has_mtp and draft and eng.mtp_depth > 1) {
+        while (generated.items.len < max_tokens) {
+            handoff.layer.store(100, .release);
+            if (allow_yield and !served) served = try serveDecision(eng, io, model, 'D');
+            if (stopped.load(.acquire)) break;
+            if (isEos(next_tok, eos_im_end, eos_eot)) break;
+
+            try generated.append(a, next_tok);
+            const text0 = try tokenizer.decodeForChat(a, generated.items, true, markers);
+            defer a.free(text0);
+            callback(ctx, text0.ptr, text0.len);
+            t_last = nowNs();
+            if (t_first == 0) t_first = t_last;
+            if (n_tok_ns < tok_ns.len) {
+                tok_ns[n_tok_ns] = t_last;
+                n_tok_ns += 1;
+            }
+            if (generated.items.len >= max_tokens) break;
+            if (eng.pos + 2 >= eng.MAX_CTX) break;
+
+            var batch: [4]u32 = undefined;
+            batch[0] = next_tok;
+            var m: usize = 1;
+            for (0..n_drafts) |k| {
+                if (isEos(drafts[k], eos_im_end, eos_eot)) break;
+                if (generated.items.len + m >= max_tokens) break;
+                if (eng.pos + m + 1 > eng.MAX_CTX) break;
+                batch[m] = drafts[k];
+                m += 1;
+            }
+
+            if (m >= 2) {
+                eng.setBackground(bg_want.load(.acquire));
+                if (m == 2) adapt_m2 += 1 else if (m == 3) adapt_m3 += 1 else adapt_m4 += 1;
+                const pr = try eng.stepMulti(batch[0..m], true);
+                const logits_all = eng.b_logits.asU16();
+                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+
+                for (0..pr.n_acc) |k| {
+                    try generated.append(a, pr.ids[k]);
+                    const text_k = try tokenizer.decodeForChat(a, generated.items, true, markers);
+                    defer a.free(text_k);
+                    callback(ctx, text_k.ptr, text_k.len);
+                    if (stopped.load(.acquire)) return error.Cancelled;
+                    t_last = nowNs();
+                    if (n_tok_ns < tok_ns.len) {
+                        tok_ns[n_tok_ns] = t_last;
+                        n_tok_ns += 1;
+                    }
+                    if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[(k + 1) * eng.VOCAB .. (k + 2) * eng.VOCAB]));
+                    try eng.mtpAbsorb(@intCast(k), pr.ids[k]);
+                }
+
+                next_tok = pr.ids[pr.n_acc];
+                if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    const base_mp = eng.mtp_pos;
+                    drafts[0] = try eng.mtpDraft(pr.n_acc, next_tok);
+                    n_drafts = 1;
+                    while (n_drafts < eng.mtp_depth and generated.items.len + 1 + n_drafts < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                        if (eng.mtp_adapt) {
+                            const thr = if (n_drafts == 1) eng.mtp_margin1 else eng.mtp_margin2;
+                            if (eng.last_draft_margin < thr) {
+                                adapt_skipped += @intCast(eng.mtp_depth - n_drafts);
+                                break;
+                            }
+                        }
+                        if (eng.mtp_pos >= eng.MAX_CTX) break;
+                        drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
+                    }
+                    eng.mtp_pos = base_mp + 1;
+                } else {
+                    eng.mtpSaveLastStreams(pr.n_acc);
+                    n_drafts = 0;
+                }
+            } else {
+                eng.setBackground(bg_want.load(.acquire));
+                const pr = try eng.stepPair(next_tok, next_tok, false, true);
+                const logits_all = eng.b_logits.asU16();
+                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+                next_tok = pr.id0;
+                if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    const base_mp = eng.mtp_pos;
+                    drafts[0] = try eng.mtpDraft(0, next_tok);
+                    n_drafts = 1;
+                    while (n_drafts < eng.mtp_depth and generated.items.len + 1 + n_drafts < max_tokens and !isEos(drafts[n_drafts - 1], eos_im_end, eos_eot)) : (n_drafts += 1) {
+                        if (eng.mtp_adapt) {
+                            const thr = if (n_drafts == 1) eng.mtp_margin1 else eng.mtp_margin2;
+                            if (eng.last_draft_margin < thr) {
+                                adapt_skipped += @intCast(eng.mtp_depth - n_drafts);
+                                break;
+                            }
+                        }
+                        if (eng.mtp_pos >= eng.MAX_CTX) break;
+                        drafts[n_drafts] = try eng.mtpDraftSelf(drafts[n_drafts - 1]);
+                    }
+                    eng.mtp_pos = base_mp + 1;
+                } else {
+                    eng.mtpSaveLastStreams(0);
+                    n_drafts = 0;
+                }
+            }
+        }
+    } else if (eng.has_mtp and draft) {
         while (generated.items.len < max_tokens) {
             handoff.layer.store(100,.release);
             if (allow_yield and !served) served = try serveDecision(eng,io,model,'D');
@@ -792,6 +975,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
             const can_spec = has_draft and !isEos(draft_tok, eos_im_end, eos_eot) and (generated.items.len + 1 < max_tokens);
+            eng.setBackground(bg_want.load(.acquire));
             const pr = if (can_spec)
                 try eng.stepPair(next_tok, draft_tok, null, true)
             else
@@ -799,6 +983,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
             const logits_all = eng.b_logits.asU16();
             if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+            if (do_trace) pairTrace(generated.items.len, "s0", logits_all[0..eng.VOCAB]);
 
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
@@ -813,6 +998,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     n_tok_ns += 1;
                 }
                 if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                if (do_trace) pairTrace(generated.items.len, "s1", logits_all[eng.VOCAB .. 2 * eng.VOCAB]);
                 next_tok = pr.id1;
                 try eng.mtpAbsorb(0, pr.id0);
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
@@ -851,16 +1037,21 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             }
             if (step_idx + 1 == max_tokens) break;
             if (eng.pos + 1 >= eng.MAX_CTX) break;
+            eng.setBackground(bg_want.load(.acquire));
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            if (do_trace) pairTrace(step_idx + 1, "single", eng.b_logits.asU16()[0..eng.VOCAB]);
         }
     }
-    var digest: [32]u8 = undefined;
-    sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
         if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1') std.debug.print("VK_CHAT_IDS {any}\n", .{generated.items});
     }
     const gen_n = generated.items.len;
+    if (eng.mtp_adapt and eng.mtp_depth > 1) {
+        std.debug.print("VK_MTP_ADAPT m2={d} m3={d} m4={d} skipped={d} thr={d:.2}/{d:.2}\n", .{
+            adapt_m2, adapt_m3, adapt_m4, adapt_skipped, eng.mtp_margin1, eng.mtp_margin2,
+        });
+    }
     const dec_ms = if (t_last > t_first) (t_last - t_first) / 1_000_000 else 0;
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
@@ -884,7 +1075,44 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         const l256_tps = if (dt_last > 0) 255.0 / dt_last else 0.0;
         std.debug.print("VK_CHAT_WINDOW first256_tps={d:.2} last256_tps={d:.2} n={d}\n", .{ f256_tps, l256_tps, n_tok_ns });
     }
-    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
-    });
+    if (do_sha) {
+        var digest: [32]u8 = undefined;
+        sha.final(&digest);
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
+        });
+    } else if (sha_disabled_head1b) {
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha=disabled(head1b=1)\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses,
+        });
+    } else {
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha=off\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses,
+        });
+    }
+    if (eng.ec.l40_hits + eng.ec.l40_misses > 0) {
+        std.debug.print("VK_CACHE_L40 pin={d} l40_hits={d} l40_misses={d} total_hits={d} total_misses={d} total_loads={d}\n", .{
+            @intFromBool(eng.ec.pin_l40), eng.ec.l40_hits, eng.ec.l40_misses, eng.ec.hits, eng.ec.misses, eng.ec.loads,
+        });
+    }
+}
+
+fn pairTrace(idx: usize, src: []const u8, logits: []const u16) void {
+    var b1: f32 = -std.math.inf(f32);
+    var b2: f32 = -std.math.inf(f32);
+    var top_i: usize = 0;
+    var sec_i: usize = 0;
+    for (logits, 0..) |h, i| {
+        const v: f32 = @bitCast(@as(u32, h) << 16);
+        if (v > b1) {
+            b2 = b1;
+            sec_i = top_i;
+            b1 = v;
+            top_i = i;
+        } else if (v > b2) {
+            b2 = v;
+            sec_i = i;
+        }
+    }
+    std.debug.print("VK_PAIR_TRACE n={d} src={s} top={d} {d:.4} second={d} {d:.4} gap={d:.4}\n", .{ idx, src, top_i, b1, sec_i, b2, b1 - b2 });
 }
