@@ -146,6 +146,13 @@ threadlocal var lab_short: bool = false;
 threadlocal var lab_tools: bool = false;
 extern fn tf_lab_vk_bytes(ctx: *anyopaque) u64;
 extern fn tf_lab_hmx_bytes() u64;
+
+fn rejectMessages(callback: Callback, ctx: ?*anyopaque, reason: []const u8) c_int {
+    std.debug.print("VK_CHAT_INPUT_ERROR {s}\n", .{reason});
+    callback(ctx, reason.ptr, reason.len);
+    return 1;
+}
+
 fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
@@ -160,26 +167,29 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
     defer decode_trial = null;
     if (std.mem.startsWith(u8, messages[0..len], marker)) {
         const tail = messages[marker.len..len];
-        const end = std.mem.indexOfScalar(u8,tail,',') orelse return 1;
-        if (end == 0 or end > 2) return 1;
-        for (tail[0..end]) |ch| if (ch < '0' or ch > '9') return 1;
-        const mode = std.fmt.parseInt(u8,tail[0..end],10) catch return 1;
-        if (mode > 19) return 1;
+        const end = std.mem.indexOfScalar(u8,tail,',') orelse return rejectMessages(callback, ctx, "InvalidLabDecodeMarker");
+        if (end == 0 or end > 2) return rejectMessages(callback, ctx, "InvalidLabDecodeMarker");
+        for (tail[0..end]) |ch| if (ch < '0' or ch > '9') return rejectMessages(callback, ctx, "InvalidLabDecodeMarker");
+        const mode = std.fmt.parseInt(u8,tail[0..end],10) catch return rejectMessages(callback, ctx, "InvalidLabDecodeMarker");
+        if (mode > 19) return rejectMessages(callback, ctx, "InvalidLabDecodeMarker");
         decode_trial = mode;
     }
     lab_tools = std.mem.indexOf(u8, messages[0..len], "\"lab_tools\"") != null;
     defer lab_tools = false;
     if (lab_choice) {
-        const data = std.json.parseFromSlice(std.json.Value, a, messages[0..len], .{}) catch return 1;
+        const data = std.json.parseFromSlice(std.json.Value, a, messages[0..len], .{}) catch
+            return rejectMessages(callback, ctx, "InvalidLabChoiceJson");
         defer data.deinit();
         const obj = data.value.array.items[0].object;
         const forward = obj.get("calloForward") orelse std.json.Value{ .bool = false };
         raw_forward = forward == .bool and forward.bool;
         const budget = obj.get("calloBudget") orelse std.json.Value{ .integer = 0 };
-        if (budget != .integer or budget.integer < -1 or budget.integer > 32) return 1;
+        if (budget != .integer or budget.integer < -1 or budget.integer > 32)
+            return rejectMessages(callback, ctx, "InvalidCalloBudget");
         if (raw_forward) think_budget = @intCast(budget.integer);
         const cut = obj.get("cut") orelse std.json.Value{ .integer = 0 };
-        if (cut != .integer or cut.integer < -240 or cut.integer > 240) return 1;
+        if (cut != .integer or cut.integer < -240 or cut.integer > 240)
+            return rejectMessages(callback, ctx, "InvalidCalloCut");
         lab_cut = @intCast(cut.integer);
         const gpu = obj.get("gpu") orelse std.json.Value{ .bool = false };
         lab_gpu = gpu == .bool and gpu.bool;
@@ -188,33 +198,40 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
         const hot = obj.get("hot") orelse std.json.Value{ .integer = 0 };
         const ahead = obj.get("ahead") orelse std.json.Value{ .integer = 0 };
         const variant = obj.get("variant") orelse std.json.Value{ .integer = 0 };
-        if (variant != .integer or variant.integer < 0 or variant.integer > 7) return 1;
+        if (variant != .integer or variant.integer < 0 or variant.integer > 7)
+            return rejectMessages(callback, ctx, "InvalidCalloVariant");
         lab_variant = @intCast(variant.integer);
         const unique = obj.get("uniqueCredit") orelse std.json.Value{ .bool = false };
         lab_unique = unique == .bool and unique.bool;
         const test_io = obj.get("trialIO") orelse std.json.Value{ .integer = 0 };
-        if (test_io != .integer or test_io.integer < 0 or test_io.integer > 7) return 1;
+        if (test_io != .integer or test_io.integer < 0 or test_io.integer > 7)
+            return rejectMessages(callback, ctx, "InvalidCalloTrialIo");
         trial_io = @intCast(test_io.integer);
         const verify = obj.get("verifyRoute") orelse std.json.Value{ .bool = false };
         verify_route = verify == .bool and verify.bool;
         const probe = obj.get("layerProbe") orelse std.json.Value{ .bool = false };
         lab_probe = probe == .bool and probe.bool;
         const hidden = obj.get("hiddenProbe") orelse std.json.Value{ .integer = 0 };
-        if (hidden != .integer or hidden.integer < 0 or hidden.integer > 12) return 1;
+        if (hidden != .integer or hidden.integer < 0 or hidden.integer > 12)
+            return rejectMessages(callback, ctx, "InvalidCalloHiddenProbe");
         hidden_probe = @intCast(hidden.integer);
         const calibration = obj.get("hiddenCase") orelse std.json.Value{ .integer = 0 };
-        if (calibration != .integer or calibration.integer < 0 or calibration.integer > 3) return 1;
+        if (calibration != .integer or calibration.integer < 0 or calibration.integer > 3)
+            return rejectMessages(callback, ctx, "InvalidCalloHiddenCase");
         hidden_case = @intCast(calibration.integer);
-        if (hidden_case != 0 and hidden_probe == 0) return 1;
+        if (hidden_case != 0 and hidden_probe == 0)
+            return rejectMessages(callback, ctx, "CalloHiddenCaseNeedsProbe");
         const threshold = obj.get("threshold") orelse std.json.Value{ .integer = 0 };
         const plain = obj.get("plain") orelse std.json.Value{ .bool = false };
-        if(hot!=.integer or hot.integer<0 or hot.integer>25 or ahead!=.integer or ahead.integer<0 or ahead.integer>8 or threshold!=.integer or threshold.integer<0 or threshold.integer>240) return 1;
+        if (hot != .integer or hot.integer < 0 or hot.integer > 25 or ahead != .integer or ahead.integer < 0 or ahead.integer > 8 or threshold != .integer or threshold.integer < 0 or threshold.integer > 240)
+            return rejectMessages(callback, ctx, "InvalidCalloThresholdSettings");
         lab_hot=@intCast(hot.integer);
         lab_ahead=@intCast(ahead.integer);
         lab_threshold=@intCast(threshold.integer);
         lab_plain=plain==.bool and plain.bool;
         const agree = obj.get("agree") orelse std.json.Value{ .bool = false };
-        if (pf != .integer or pf.integer < 0 or pf.integer > 4 or decay != .integer or decay.integer < 50 or decay.integer > 99) return 1;
+        if (pf != .integer or pf.integer < 0 or pf.integer > 4 or decay != .integer or decay.integer < 50 or decay.integer > 99)
+            return rejectMessages(callback, ctx, "InvalidCalloPfOrDecay");
         lab_pf = @intCast(pf.integer);
         lab_decay = @intCast(decay.integer);
         lab_agree = agree == .bool and agree.bool;
@@ -224,7 +241,7 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
     var prompt = chat_prompt.renderMode(a, threaded.io(), std.mem.span(model), messages[0..len], think_budget != 0) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_TEMPLATE_ERROR {s}\n", .{name});
-        if (!silent_on_vk_fail) callback(ctx, name.ptr, name.len);
+        callback(ctx, name.ptr, name.len);
         return 1;
     };
     defer prompt.deinit(a);
