@@ -3902,6 +3902,7 @@ pub const VkQwen4Engine = struct {
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
         const exp_bits: u8 = envExpBits();
         var p: cfg.Problem = .{};
+        errdefer if (p.name().len != 0) std.debug.print("QWEN4_OPEN_REJECT {s}\n", .{p.name()});
         const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(cfg_path);
         const cfg_txt = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(1 << 24));
