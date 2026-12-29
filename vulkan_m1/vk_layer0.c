@@ -549,7 +549,7 @@ static void warn_range(const VkCtx *c, uint32_t pipe_id, uint32_t binding, int32
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count > 16 || count != c->pipes[pipe_id].bindings) return -1;
+    if (!c || !buf_ids || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count > 16 || count != c->pipes[pipe_id].bindings) return -1;
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = c->desc_pool,
@@ -557,7 +557,6 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
         .pSetLayouts = &c->pipes[pipe_id].dsl,
     };
     VkDescriptorSet ds = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
     VkDescriptorBufferInfo infos[16];
     VkWriteDescriptorSet writes[16];
     uint32_t nw = 0;
@@ -582,13 +581,15 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
         infos[i] = (VkDescriptorBufferInfo){ use_buf, use_off, use_rng };
         writes[nw++] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = ds,
             .dstBinding = i,
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .pBufferInfo = &infos[i],
         };
     }
+    // A rejected binding must not consume an entry in the non-freeable pool.
+    if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
+    for (uint32_t i = 0; i < nw; ++i) writes[i].dstSet = ds;
     vkUpdateDescriptorSets(c->device, nw, writes, 0, NULL);
     int32_t sid = (int32_t)c->set_count++;
     c->sets[sid] = ds;
