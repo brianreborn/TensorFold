@@ -387,9 +387,13 @@ pub const Tokenizer = struct {
             const token = t.id_to_token.get(id) orelse continue;
             if (skip_special_tokens and t.specials.contains(token)) {
                 const tool = markers.tools and (std.mem.eql(u8, token, "<tool_call>") or std.mem.eql(u8, token, "</tool_call>"));
+                // MiniCPM5 encodes XML tool markup as special tokens. Preserve it
+                // even when the app embeds tool instructions in the system message.
+                const mini_tool = std.mem.eql(u8, token, "<function") or std.mem.eql(u8, token, "</function>") or
+                    std.mem.eql(u8, token, "<param") or std.mem.eql(u8, token, "</param>");
                 const think = (markers.preserve_thoughts or markers.prefilled_think) and
                     (std.mem.eql(u8, token, "<think>") or std.mem.eql(u8, token, "</think>"));
-                if (!tool and !think) continue;
+                if (!tool and !think and !mini_tool) continue;
             }
             tokens.appendAssumeCapacity(token);
         }
