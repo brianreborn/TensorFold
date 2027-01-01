@@ -29,6 +29,12 @@ pub const Reader = struct {
     }
     /// `openLayout` with the choice of maps made by the caller: `lazy` is refused where a loader keeps mapped slices.
     pub fn openMaps(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared_expert: weights.SharedExpert, lazy: bool, p: *cfg.Problem) !Reader {
+        return openMapsWithPleNanOverride(a, io, dir, c, shared_expert, lazy, false, p);
+    }
+    pub fn openVulkanWithPleNanOverride(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, allow: bool, p: *cfg.Problem) !Reader {
+        return openMapsWithPleNanOverride(a, io, dir, c, .safetensors, try lazyMaps(), allow, p);
+    }
+    fn openMapsWithPleNanOverride(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared_expert: weights.SharedExpert, lazy: bool, allow_ple_nan: bool, p: *cfg.Problem) !Reader {
         const release = @import("exlr8_release.zig");
         if (lazy and (release.is(io, dir) or c.quant.mode == .exl3)) return p.reject("TF_QWEN4_LAZY_MAPS=1: EXLR8 release folders and EXL3 checkpoints are mapped whole");
         var ck = if (release.is(io, dir)) try release.open(a, io, dir, c, p) else try checkpoint.Checkpoint.openModelMapped(a, io, dir, lazy);
@@ -55,7 +61,7 @@ pub const Reader = struct {
         var out: Reader = .{ .a = a, .checkpoint = ck, .header = header, .namespace = ns, .stats = stats, .lazy = lazy };
         transferred = true;
         errdefer out.close();
-        try out.constants(c, p);
+        try out.constants(c, allow_ple_nan, p);
         if (lazy) out.checkpoint.unmapLazy(0); // the constants were checked by value: an open reader has nothing mapped
         return out;
     }
@@ -88,7 +94,7 @@ pub const Reader = struct {
             .parts = .{ .trellis = try r.part(stem, "trellis"), .suh = try r.part(stem, "suh"), .svh = try r.part(stem, "svh") },
         };
     }
-    fn constants(r: *Reader, c: *const cfg.Config, p: *cfg.Problem) !void {
+    fn constants(r: *Reader, c: *const cfg.Config, allow_ple_nan: bool, p: *cfg.Problem) !void {
         for (r.header.keys()) |name| {
             if (c.quant.mode == .exl3 and std.mem.endsWith(u8, name, ".mul1")) {
                 const t = try r.get(name);
@@ -105,7 +111,11 @@ pub const Reader = struct {
             {
                 const t = try r.get(name);
                 const value: f32 = @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
-                if (!std.math.isFinite(value)) return p.reject(name);
+                if (!std.math.isFinite(value)) {
+                    if (allow_ple_nan and std.math.isNan(value) and std.mem.eql(u8, name, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale")) {
+                        std.debug.print("QWEN4_WARNING replacing NaN PLE scale with 0.0: {s}\n", .{name});
+                    } else return p.reject(name);
+                }
             }
         }
         var ordinal: usize = 0;

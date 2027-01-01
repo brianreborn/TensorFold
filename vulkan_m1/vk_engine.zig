@@ -3902,6 +3902,7 @@ pub const VkQwen4Engine = struct {
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
         const exp_bits: u8 = envExpBits();
         var p: cfg.Problem = .{};
+        errdefer if (p.name().len != 0) std.debug.print("QWEN4_OPEN_REJECT {s}\n", .{p.name()});
         const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(cfg_path);
         const cfg_txt = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(1 << 24));
@@ -4017,7 +4018,8 @@ pub const VkQwen4Engine = struct {
         }) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
 
-        var r = try reader_mod.Reader.open(a, io, dir, &mc, &p);
+        const allow_ple_nan = if (std.c.getenv("TF_VK_DEV_ZERO_PLE_NAN")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        var r = try reader_mod.Reader.openVulkanWithPleNanOverride(a, io, dir, &mc, allow_ple_nan, &p);
         errdefer r.close();
 
         const p_gemv: u32 = if (q4_mode) c.VK_PIPE_Q4_GEMV else c.VK_PIPE_Q8_GEMV;
@@ -4149,7 +4151,8 @@ pub const VkQwen4Engine = struct {
         errdefer ple_policy.deinit();
         var ple_scale_buf: [4]u8 = undefined;
         const ple_scale_raw = try tensor_bytes.slice(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", 0, 4, &ple_scale_buf);
-        const ple_weight_scale: f32 = @bitCast(std.mem.readInt(u32, ple_scale_raw[0..4], .little));
+        const stored_ple_scale: f32 = @bitCast(std.mem.readInt(u32, ple_scale_raw[0..4], .little));
+        const ple_weight_scale: f32 = if (allow_ple_nan and std.math.isNan(stored_ple_scale)) 0.0 else stored_ple_scale;
 
         var layers: [40]LayerSets = undefined;
         var nb: [200]u8 = undefined;

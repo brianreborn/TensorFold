@@ -370,6 +370,7 @@ pub const Tokenizer = struct {
     pub const ChatMarkers = struct {
         tools: bool = false,
         prefilled_think: bool = false,
+        prefilled_think_newline: bool = false,
         preserve_thoughts: bool = false,
     };
 
@@ -379,17 +380,23 @@ pub const Tokenizer = struct {
         var arena = std.heap.ArenaAllocator.init(fallback.allocator());
         defer arena.deinit();
         var ctx = steps.Context{ .a = arena.allocator(), .matcher = .{ .a = arena.allocator() } };
-        var tokens = try std.ArrayList([]const u8).initCapacity(ctx.a, ids.len + @as(usize, @intFromBool(markers.prefilled_think)));
+        const prefilled = markers.prefilled_think or markers.prefilled_think_newline;
+        var tokens = try std.ArrayList([]const u8).initCapacity(ctx.a, ids.len + @as(usize, @intFromBool(prefilled)) + @as(usize, @intFromBool(markers.prefilled_think_newline)));
         // The generation prefix already contains the opening token. Include it in the
         // cumulative callback text so incomplete reasoning cannot look like a tool call.
-        if (markers.prefilled_think) tokens.appendAssumeCapacity("<think>");
+        if (prefilled) tokens.appendAssumeCapacity("<think>");
+        if (markers.prefilled_think_newline) tokens.appendAssumeCapacity("\n");
         for (ids) |id| {
             const token = t.id_to_token.get(id) orelse continue;
             if (skip_special_tokens and t.specials.contains(token)) {
                 const tool = markers.tools and (std.mem.eql(u8, token, "<tool_call>") or std.mem.eql(u8, token, "</tool_call>"));
+                // MiniCPM5 encodes XML tool markup as special tokens. Preserve it
+                // even when the app embeds tool instructions in the system message.
+                const mini_tool = std.mem.eql(u8, token, "<function") or std.mem.eql(u8, token, "</function>") or
+                    std.mem.eql(u8, token, "<param") or std.mem.eql(u8, token, "</param>");
                 const think = (markers.preserve_thoughts or markers.prefilled_think) and
                     (std.mem.eql(u8, token, "<think>") or std.mem.eql(u8, token, "</think>"));
-                if (!tool and !think) continue;
+                if (!tool and !think and !mini_tool) continue;
             }
             tokens.appendAssumeCapacity(token);
         }
