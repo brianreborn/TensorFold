@@ -41,7 +41,8 @@ pub const Kernels = struct {
     pair_twins: std.AutoHashMapUnmanaged([2]usize, bool) = .empty,
     /// Set around prompt chunks: prompt rows take projection.promptSplit, decoded rows the decode split.
     prompt: bool = false,
-    stack_rows: bool = false, // TF_Q27_STACK_ROWS: mixed-stack prompt batching is an explicit opt-in
+    /// Mixed-stack prompt rows share products; TF_Q27_STACK_ROWS=0 gives each its own.
+    stack_rows: bool = @import("quant_runs.zig").share_prompt_rows,
     /// Set on `longPrompt` chips: chunks past a short entry's capacity take one dispatch on a separate long key.
     long_prompt: bool = false,
     inline_sums: bool = false,
@@ -66,12 +67,15 @@ pub const Kernels = struct {
     exl3: ?(if (@hasDecl(@import("core"), "exl3_projection")) @import("exl3.zig").Gpu else void) = null,
     /// qk's pipelines, made at the first plain matrix's quant.
     qks: ?qk.Pipelines = null,
+    /// TF_Q27_PATH_ROWS: qk.Pipelines.single for decode dispatches; prompts keep the shared pipeline.
+    single_qk: u2 = 0,
     /// Optional --myelin hot-swap dispatch hook; null leaves static baseline execution byte-for-byte unchanged.
     myelin: ?MyelinHook = null,
     myelin_open: ?MyelinOpenHook = null,
-    /// A stack's lane member writes its prompt rows here; `stack_pipeline` places them at the stack's stride.
+    /// A stack's lane member writes its rows here; `stack_pipeline` places them at the stack's stride.
     stage: ?mtl.Buffer = null,
     stage_bytes: usize = 0,
+    staged: usize = 0, // widths.Widths.staged: the columns the decoded rows' stage is sized for
     stack_pipeline: ?mtl.Pipeline = null,
     /// Byte-code matrices' kernels per [n, k, sk], their row sums' kernel, and the sums' buffer.
     byte_pipelines: std.AutoHashMapUnmanaged([3]u32, mtl.Pipeline) = .empty,
@@ -158,7 +162,6 @@ pub const Kernels = struct {
 
     fn xsGroup(k: *const Kernels, width: u32) u16 {
         if (!k.device.tensorUnits()) return 0;
-        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (k.exl3 != null) return 0;
         if (k.sn_xs128_mode) return if (width % 128 == 0) 128 else 0;
         return 64;
     }
@@ -360,6 +363,7 @@ pub const Kernels = struct {
     /// qk on a plain matrix, 128 rows a dispatch, on the producer's group sums or else the reg entry's tf_lane_sums.
     fn quantQk(k: *Kernels, e: mtl.ComputeEncoder, p: projection.Linear, x: Ref, xs: ?Sums, y: Ref, rows: u32, sk: u32) !void {
         if (k.qks == null) k.qks = qk.Pipelines.init(k.allocator, k.device);
+        k.qks.?.single = if (k.prompt) 0 else k.single_qk;
         const own = if (xs == null) try k.laneEntry(p, sk, 0, .{ 0, 0 }, false, false, false) else null;
         return @import("quant_qk.zig").encode(&k.qks.?, e, p, x, xs, y, rows, sk, own);
     }

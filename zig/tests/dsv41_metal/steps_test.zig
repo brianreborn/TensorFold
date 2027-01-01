@@ -207,6 +207,80 @@ test "dsv41 metal steps: a kept prompt resumed in pieces (a later turn, the whol
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
+test "dsv41 metal steps: grammar masks stay local to each cached first draw and tree node" {
+    const m = try fs.open(gpa, io, seed, .{ .slots = 2, .drafts = false, .cache_bytes = 1 << 30 });
+    defer fs.close(m);
+    const tg = m.t.target();
+    try testing.expect(tg.masks());
+    const ids = [_]u32{ 2, 3, 4, 5 };
+    const Row = host.lanes.logprob.Row;
+    const k = 4;
+    var raw_row: Row = undefined;
+    const raw = try tg.scoredPrompt(0, &ids, null, ids.len, k, &raw_row, false);
+    try testing.expectEqual(raw, raw_row.ids[0]);
+    tg.release(0);
+
+    const vocab = comptime fs.config().vocab;
+    const words = (vocab + 31) / 32;
+    const forced = [_]u32{ (raw + 37) % vocab, (raw + 83) % vocab };
+    var first: [2][words]u32 = @splat(@splat(0));
+    for (&first, forced) |*bits, id| bits[id / 32] = @as(u32, 1) << @as(u5, @truncate(id));
+    const b = try tg.begin(1, &ids);
+    try testing.expectEqual(@as(u64, ids.len), b.at);
+    try tg.firstMask(1, &first[1]);
+    try tg.firstMask(0, &first[0]);
+    var first_rows: [2]Row = undefined;
+    try testing.expectEqual(forced[0], try tg.scoredPrompt(0, &ids, null, ids.len, k, &first_rows[0], false));
+    try testing.expectEqual(@as(u64, ids.len), tg.resumedRows(0));
+    try testing.expectEqual(forced[1], try tg.scoredPrompt(1, &ids, .{ .seed = 73 }, ids.len, k, &first_rows[1], true));
+    for (first_rows, forced) |row, id| {
+        try testing.expectEqual(id, row.token);
+        try testing.expect(row.logprob < 0);
+        try testing.expectEqualSlices(u32, raw_row.ids[0..k], row.ids[0..k]);
+        try testing.expectEqualSlices(f32, raw_row.logprobs[0..k], row.logprobs[0..k]);
+    }
+
+    // Chains [0,1] and [0,2] run the root twice, but their second rows have different masks.
+    const want = [_]u32{ 37, 83, 129 };
+    var masks: [want.len * words]u32 = @splat(0);
+    for (want, 0..) |id, i| masks[i * words + id / 32] = @as(u32, 1) << @as(u5, @truncate(id));
+    var got: [want.len]u32 = undefined;
+    var rows: [want.len]Row = @splat(.{ .token = 0, .logprob = 0 });
+    var outs = [_][]u32{&got};
+    try tg.window(&.{.{
+        .slot = 1,
+        .start = ids.len,
+        .tokens = &.{ forced[1], 38, 37 },
+        .parents = &.{ -1, 0, 0 },
+        .draws = &.{ ids.len + 1, ids.len + 2, ids.len + 2 },
+        .sampling = null,
+        .masks = &masks,
+        .logprobs = k,
+        .logrows = &rows,
+    }}, &outs);
+    try testing.expectEqualSlices(u32, &want, &got);
+    for (rows, want) |row, id| {
+        try testing.expectEqual(id, row.token);
+        try testing.expectEqual(@as(u8, k), row.count);
+        try testing.expect(row.logprob < 0);
+    }
+    try tg.keep(1, &.{ 0, 2 });
+    tg.release(1);
+    tg.release(0);
+
+    // Clear pending bits after both a release and a failed finish, and reuse the raw cache logits.
+    _ = try tg.begin(0, &ids);
+    try tg.firstMask(0, &first[0]);
+    tg.release(0);
+    try testing.expectEqual(raw, try tg.prefill(0, &ids, null, ids.len));
+    tg.release(0);
+    _ = try tg.begin(0, &ids);
+    try tg.firstMask(0, &.{1});
+    try testing.expectError(error.InvalidGrammarMasks, tg.finish(0, &ids, null, ids.len));
+    try testing.expectEqual(raw, try tg.prefill(0, &ids, null, ids.len));
+    tg.release(0);
+}
+
 test "dsv41 metal steps: two prompts' pieces taking turns at the same positions == each prompt whole" {
     const p0 = try ff.ids(gpa, &fs.config(), 600, 79);
     defer gpa.free(p0);
@@ -241,4 +315,37 @@ test "dsv41 metal steps: two prompts' pieces taking turns at the same positions 
         }
     }
     try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "dsv41 metal steps: solo_chunk widens solo chunks and narrows back when another slot opens" {
+    const p = try ff.ids(gpa, &fs.config(), 300, 82);
+    defer gpa.free(p);
+    const want = try reference(p);
+    defer want.free();
+    const m = try fs.open(gpa, io, seed, .{ .slots = 2, .drafts = false, .chunk = 64, .solo_chunk = 128 });
+    defer fs.close(m);
+    const tg = m.t.target();
+    _ = try tg.begin(0, p);
+    try tg.piece(0, p, 0, 128, false);
+    const solo_active = m.t.pr.?.active_chunk;
+    try testing.expectEqual(@as(u32, 128), solo_active);
+    // opening a second slot narrows slot 0 back to busy chunk on the next step
+    _ = try tg.begin(1, p);
+    try tg.piece(0, p, 128, 192, false);
+    const busy_active = m.t.pr.?.active_chunk;
+    try testing.expectEqual(@as(u32, 64), busy_active);
+    tg.release(1);
+    const first = try tg.finish(0, p, null, p.len);
+    const solo_after_release = m.t.pr.?.active_chunk;
+    try testing.expectEqual(@as(u32, 128), solo_after_release);
+    const st_bytes = try stateBytes(&m.t.slots[0]);
+    defer gpa.free(st_bytes);
+    var toks: [n_decode]u32 = undefined;
+    try decode(tg, 0, p.len, first, &toks);
+    const sd = diff(st_bytes, want.state);
+    const eq = std.mem.eql(u32, &toks, &want.toks);
+    say(sd == 0 and eq, "(e) solo_chunk 128 -> busy 64 -> solo 128: {d} state bytes differ, tokens {s}", .{ sd, if (eq) "equal" else "differ" });
+    try testing.expectEqual(@as(usize, 0), sd);
+    try testing.expect(eq);
+    tg.release(0);
 }

@@ -1,5 +1,10 @@
 # Kernel contract coverage
 
+Metal also checks NemoChonk's DSA decode path on every chip: `nc_dsa_mqa_direct` (the kernel every M1-M4 decode row
+runs), `nc_dsa_mqa_attend` and `nc_dsa_mqa_merge` (split-K long-context decode), each against a float64 online-softmax
+reference, dense and past topk through the key index, with planted controls for a dropped NaN or infinity, a dropped last
+key or split, an ignored key index, fp16 QK dots or merge sums, and a write past the output.
+
 Metal: softmax, RMS norm, bf16 top-k, the row projection (3, 4, 6 and 8 bits), affine_mm (4 and 8 bits), simd_qmm (4
 bits) and simd_qmm_bits (3, 6 and 8 bits), and the lane projection (6-bit groups of 32 on every chip; 4- and 8-bit
 formats on the M5's tensor units, where its reg kernel must equal the cooperative one bit for bit), and tile_qmm's
@@ -130,6 +135,26 @@ lower bound, a decode seeing the key before its window, a prompt attention seein
 wrap 64 slots early, nibbles read high first, a scale's exponent bias off by one, the global applied after the sum
 rounds, a dequantization leaving out a block's scale, and a GEMM never taking the global. Their launches are in
 `ricursive_records.zig`.
+Metal also checks mlx_tf's fused Ergo down-projection, `tfq5_moe_down_rmsnorm_sum_bf16` (`metal_tfq5_moe.zig`), at
+uniform and mixed TFQ5 rates. Without the residual add, and with a residual of zeros, it must equal the bytes of the
+two kernels serving runs, `tfq5_moe_down_f32` then `ergo_expert_rmsnorm_weighted_sum_f32`, each compiled as its loader
+compiles it. Those kernels take no residual, so a random residual is checked twice: against float64 in place, and for
+bytes against a test-only copy of the second kernel whose store adds its fp32 sum onto the residual before rounding to
+bf16. Seven controls go red at `shapes`: one drops the slot accumulation, one the cross-lane RMS sum, two the residual
+add, one rounds the sum to bf16 before adding the residual, and two flip a bit of the two kernels' bytes at K = 4,096.
+Seeds 15 and 29 at 2 x 8,192 x 256 are pinned, with a control that restores the unqualified `rsqrt` and must differ on
+both (`metal_tfq5_moe_checks.zig`).
+Metal also checks the clean-room `utq.v1` trellis suite (`utq_proj.metal`, `utq_moe.metal`, `utq_aux.metal`,
+`utq_fused.metal`; host `metal_utq_proj.zig`, `metal_utq_kernels_gpu.zig`, `utq_metal_records.zig`): `utq_rot_bf16` and
+`utq_proj_bf16` across all three codebooks (`cb0` at 1.5/3.0 bpw, `cb1` at 4.0/6.0 bpw, `cb2` at 4.0/5.0 bpw) against the
+float64/strided FP32 oracle with three planted controls (dropped NaN in rotation, dropped partial tile, and fp16
+accumulation), plus 0-ULP row-invariance checks across dense (`rows`/`wide`), int8-gs64, BF16, uniform and per-expert
+routed MoE (`rows`/`wide`, mixed-codebook K=2..5 across cb0/cb1/cb2), packed multi-output, and fused hyper-connection
+kernels over 23 tensors and 32 expert slices, with all 23 UTQ pipelines checked under Gate 5 for M1-M5 threadgroup and
+thread limits. `metal_utq_pe_perf_gpu.zig` covers specialized and generic per-expert codebook dispatch across all 15
+core pairs. It checks that skipping padded dot products for groups of one to three rows matches the narrow kernels
+bit-for-bit on SwiGLU and down outputs, matches the chunked FP32 reference bit-for-bit on down and within the exp
+tolerance on SwiGLU, with four rows as the unchanged-path baseline.
 CUDA: the RMS norm rows (16-byte form and the fp32-out tree), the bf16 residual's norm tails (MLX's rounded rows and
 the once-rounded ones, each checked on its residual and its output, with four controls each dropping a rounding point), Nemotron's router logits (and their 128-row tiles,
 bit-equal to them) and top-k, the latent top-k's decode form (bit-equal to `tf_super_topk`), the latent combine and
@@ -192,7 +217,7 @@ rows by id (FP32 in prompt row order) and their means, step 5's option summary, 
 the scorer's input rows) and their gate, each within float64's bound at the head's BF16 points. Two controls: a layer
 norm summed in bf16 and a softmax that skips non-finite scores.
 CUDA checks the same head (`joint_schema.cu`, `zig/tests/cuda/contract_js_*.zig`) with the same cases, plus the
-lexical sums read from the engine's packed BF16 lm_head (`tf_js_lex_sums`) and the head's residual add and broadcast.
+lexical sums read from the engine's packed or row-major BF16 lm_head (`tf_js_lex_sums_v2`) and the head's residual add and broadcast.
 Every kernel has a planted control (`contract_js_controls.cuh`), each naming the gate that catches it.
 
 HIP also checks the router over the rows a checkpoint already holds in bf16 (`tf_router_bf16`, and its fp16-activation
@@ -219,6 +244,24 @@ weights and writing gate and beta to each other's outputs.
 HIP also checks Flash Next's indexer block score kernel (`tf_fn_idx_scores`, `contract_idx_scores.zig`, record in
 `hip_records_sparse.zig`): staging each tile's rows of `q` in LDS when `heads * dims <= 512`, checked against the
 fp64 relu-summed head dots with one control leaving out each row's last head (`shapes`).
+
+CUDA also checks FITQ 2.0 on the EXL3 kernels (`contract_fitq2.zig`, `contract_fitq2_step.zig`,
+`contract_fitq2_experts.zig`): dense layers at 4 and 6 bits and plain8 (`tf_exl3_linear_{72,76,80}`) with and without a
+bias, the experts' grouped products at 2, 2.5 and 4 bits (`tf_exl3_grouped_fitq_{4,5,8}`) with uneven shares, gate's and
+up's unequal too, and the two output steps, each against float64. The dense reference starts from the raw input and
+core's own FITQ reader's FP32 weights, and takes nothing from the device. A sum is scaled in the reader's order, `(sum *
+unit) * s_row`, as Metal's FITQ 2.0 kernels scale theirs. So raw inputs that rotate to a single 1 read the reader's
+weights back bit for bit, and up to four active inputs give the bits of FITQ's own `s_row * unit * sum`, through the
+output rotation, signs and bias. A sum over weights the reader rounds first is another sum, held to the float64 bound. A
+projection group must equal its members alone, and the prompt kernels must equal decode, byte for byte, over scratch
+filled with NaNs. Eleven controls: tiles in their stored word order (dense and experts), outputs without their signs
+(dense and both output steps) or their bias, weights read back under one folded scale, a width table one block short, an
+output step past its expert's share, and scales swapped in a group and between gate and up.
+The kernels take neither a record's unit nor its rotations, and trust the experts' tables. So a dense weight carries its
+record's terms and its buffers, and each launch checks them again: the width's own unit, rotations of 128, sizes,
+alignment and the columns it covers (`fitq2_tiles.launches`). `Side.table` checks each expert's record and share, uploads
+the tables itself, and decode and prompt launches take those addresses alone (`fitq2_launch_test.zig`,
+`fitq2_admit_test.zig`). GLM's loader builds both from a FITQ 2.0 folder (`cuda_fitq_load.zig`).
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4
@@ -283,11 +326,25 @@ Full GLM-5.3's indexer values run on the same kernels (`contract_glm_full.zig`):
 64 roped query dims against float64 (allowing the roped queries' bf16 rounding), `tf_glm_index_scores` bit-equal to
 it, `tf_glm_dsa_tokens` at pools of 1, and `tf_glm_index_write`'s LayerNormed keys roped on 64 dims, with four
 controls: queries or keys left unroped, keys read as pools of 4, and token lists one position late.
+CUDA also checks GLM-5.4's loop (`contract_glm_loop.zig`): the second cycle's key lists (`tf_glm_loop_tokens`), after
+the first cycle's picks and after every key, exact against the host's, and the gate (`tf_glm_loop_gate`) against
+float64 through its sigmoid. A row launched alone gives the bytes it gives in its batch. Two controls: the second key
+set read one row late, and bf16's epsilon in the gate's norm.
+The second cycle's attention (`contract_glm_loop_attend.zig`) is launched as the engine launches it
+(`cuda_loop.attend`): the key lists, the chunk tiles `tf_mla_chunks_r16_wp`, then `tf_glm_merge`. Each row's bytes
+equal the same tiles' over the same keys laid in order, a row a launch. Rows with two weighted keys, at 64 score gaps,
+give the bits the host computes with fp32 weights, also where the two cancel but for a weight's rounding. Four controls:
+the second key set read one row late, laid before the first set and after it, and the host's weights kept as one and
+as two bf16 parts.
 CUDA also checks `TF_GLM_KV_HOST`'s gather (`tf_glm_kvh_*` in `glm_ops.cu`, launched by `cuda_kv_host.zig`): the
 marks (a slot for each distinct pick; past its slots, the call flagged and no row left marked), the picked rows into
 their slots from host pages or the layer's row cache, the token lists' slots, the marks cleared, the dense rows through
 pages out of order, and the layer's cache kept, each exact against the host's replay (nine controls, one a kernel: a
 stale mark, a dropped row or swapped slots).
+CUDA also checks `TF_GLM_KV_RANKS`' kernels (`tf_glm_kvr_*` in `glm_kv_ranks.cu`, launched by `cuda_kv_ranks.zig`) at
+three ranks: a window's rows into a rank's cache, a bit for each position the lists name, each rank's marked rows ahead
+of each word, a rank's marked rows in order, and the lists as gathered rows, for a window and for a prompt chunk. Every
+byte equals the host's replay (six controls, one a case: another rank's rows, a missed mark, or one row early or late).
 
 Ornith-1.5-122B's routed block on Metal registers the experts' decode rows with the shared expert as an extra matrix
 (`q27_rows_extra`, 4 and 8 bits), the router's softmax and top-k with renormalized bf16 weights (`q27_route`: picks
@@ -382,6 +439,13 @@ CUDA also checks Nemotron's pocket (`nemotron_ops.cu`, the learned neurons the l
 shared expert): relu^2 up into act rows and down added into the shared expert's slot, a block row a row and tiled, the
 down to fp32 and bf16, against float64, the neurons past the count NaN so a read of one shows (two controls: the up's
 relu by `fmaxf`, and the down launched one neuron short).
+
+Metal also registers row products on entropy-coded weights (`core/entropy_weight_decode.metal`,
+`metal_core_entropy.zig`; [the format](entropy-weight-decode.md)). `tf_ewd_mxfp4_rows` and `tf_ewd_fp8_rows` must equal
+the fp32 order of Kimi K3's and DeepSeek V4.1's rows on the plain weights bit for bit, and `tf_ewd_mxfp4_unpack` and
+`tf_ewd_fp8_unpack` must give back the checkpoint's bytes. Ten controls: lanes that all refill from one word, and signs
+or FP8 mantissas taken from other codes (`shapes`); sums rounded to fp16 (`sums`); a write past the output (`repeat`).
+No Mac has run them yet.
 
 Metal also checks DeepSeek V4.1's CSA2 attention (`csa2_attn.metal`): decode rows (ring or linear windows) and prompt rows
 (16-key tiles at absolute positions), fp32 and bf16 out, against float64's softmax over the window, the selected rows and
@@ -489,9 +553,27 @@ GLM's chunk bodies): the head-wise gate, the rope (plain, and with YaRN's attent
 256-wide expand_v (`tf_mla_expand_v_256`), and the chunk tiles (`tf_mla_chunks_r16`, 576-wide q and keys over a linear
 cache, through `tf_glm_merge`; the split form with `tf_mla_merge_part`; and through the sink merge,
 `tf_mla_merge_sink`, which counts each head's fp32 sink once as a zero-value key, at four chunks of 32 heads, one of 64
-and two of 32), each against float64 (eleven controls, real launches each given one planted fault: the gate reading the
+and two of 32; and `tf_mla_chunks_r16_wp`, whose softmax weights stay fp32, held to a bound that `tf_mla_chunks_r16`
+fails), each against float64 (thirteen controls, real launches each given one planted fault: the gate reading the
 next head's column, the plain rope one position late, the YaRN rope without its factor, both absorb_q forms and both
-expand_v forms reading the next head's weights, the chunks the next head's queries, the split chunks reading a rank's
-page z as chunk z, the per-rank merge one chunk short, and the sink merge with every sink left out). The sink merge's
+expand_v forms reading the next head's weights, both r16 chunks the next head's queries, the split chunks reading a
+rank's page z as chunk z, the per-rank merge one chunk short, and the sink merge with every sink left out). Its
 body is Hy4-flash's (`tf_hy4_attend_merge`, which now instantiates it from `common/mla.cuh` in its own image), and
 `tf-cuda-test mla-sink` checks the two give the same bytes at Hy4-flash's shapes.
+
+CUDA also checks Ling-3.1-flash's own kernels (`tf-cuda-test ling-contract`): ling_glue's residual add, MoE combine (by
+slot and by expert), row copy and expanded prompt MLA rows (`tf_ling_pattn`), and ling_act's SwiGLU in Ling's order at
+both blocks with its 64-sums. The shared kernels the family calls (the mla image, the EXL3 finish-after, the
+group-limited top-k) are checked with their own images.
+
+CUDA also checks Qwen4's uniform and per-expert `utq.v1` kernels (`utq.cu` and `qwen4_hcn_rows.cuh`,
+`contract_utq_*_cuda.zig`; `tf-cuda-test kernel-contract utq`): `utq_int8_gs64_bf16`
+(decode, block-32, split-K and Tensor Core tile forms) against float64; trellis `utq_dense_dec_cb0_r4_b1`,
+`utq_dense_rot1_cb0_r4_b1`, `utq_dense_rot2_cb0_r4_b1`, `utq_pre_bf16_cb0_r4`, `utq_deq_bf16_cb0_r4` +
+`utq_bf16_gemm_scaled(_64)`, `utq_moe_gu_cb0_r4_b1` + `utq_splitk_reduce_swiglu_bf16` + `utq_moe_down_cb0_r4_b1`,
+per-expert mixed-rate and mixed-codebook `K=2..5` `utq_dec_sk` (with `split_k=1..4` + `utq_splitk_reduce_f32`) and
+`utq_pre_bf16`, `utq_bf16_pair_m1`, and `tf_qwen4_hcn_downinj_gs64_m1` / `tf_qwen4_hcn_upmix_gs64_m1` against float64
+references (with FWHT-128 signs where rotated); `utq_route_ranked` bit-equal to `q4_route_ranked` and `utq_qwen4_mix`
+bit-equal to `q4_mix_exl3`; and multi-row decode/verify row-invariance across M = 1..16 (and slabbed verify widths up to
+M = 64) matching per-row M = 1 byte for byte. Every registration has a planted control with in-bounds inputs, red at
+`shapes`. Their five-SM launch records live in `utq_cuda_records.zig`.

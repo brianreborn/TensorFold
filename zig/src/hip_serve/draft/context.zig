@@ -2,19 +2,26 @@
 const std = @import("std");
 const hip = @import("hip");
 const dr = @import("lanes").drafter;
+const shortlist = @import("shortlist.zig");
 
 pub const Segment = hip.draft_ops.Segment;
 
 /// Drafts a stream holds at most: a block of 16, the ring's padded block (config.ringRows), but its pending row.
 pub const most_held = 15;
 
-/// A stream's context: its layers' key and value ring (device address) over [begin, end), and the chain it holds.
+/// A stream's context: its layers' key/value ring (device address) over [begin, end), and the chain or tree held.
 pub const Ctx = struct {
     ring: u64,
     begin: u64 = 0,
     end: u64 = 0,
     held: [most_held]u32 = undefined,
     held_n: usize = 0,
+    probs: [most_held]f64 = undefined,
+    greedy: bool = false,
+    parents: [most_held]i32 = undefined,
+    own: [most_held]f64 = undefined,
+    grown: usize = 0,
+    widen: shortlist.WidenTracker = .{},
 
     /// The context emptied, its ring kept.
     pub fn clear(ctx: *Ctx) void {
@@ -53,8 +60,9 @@ pub fn absorbPositions(start: u64, pos: []i32) !void {
     for (pos, 0..) |*p, i| p.* = @intCast(start + i);
 }
 
-/// A frame's rows a stream: its deepest hold's drafts and the pending row, within `block` (a frame costs by its rows).
-pub fn frameBlock(items: []const dr.Hold, block: usize) usize {
+/// A frame's rows a stream: the whole `block` when `full`, else its deepest hold's drafts and the pending row.
+pub fn frameBlock(items: []const dr.Hold, block: usize, full: bool) usize {
+    if (full) return block;
     var deepest: usize = 1;
     for (items) |it| deepest = @max(deepest, it.depth);
     return @min(block, deepest + 1);
@@ -70,19 +78,20 @@ pub fn causalMask(block: usize, out: []u32) !void {
 }
 
 /// What a frame needs of the config.
-pub const Shape = struct { block: usize, vocab: usize, mask: u32 };
+pub const Shape = struct { block: usize, vocab: usize, mask: u32, max_depth: usize = 0 };
 
 /// A frame's ids (pending, then masks), rope positions (the context's end + m % block) and segments, checked.
 pub fn stage(s: Shape, items: []const dr.Hold, contexts: []const *Ctx, ids: []u32, pos: []i32, segs: []Segment) !void {
     const rows = items.len * s.block;
     if (items.len == 0 or contexts.len != items.len or ids.len < rows or pos.len < rows or segs.len < items.len)
         return error.BadDraftFrame;
+    const depth_limit = if (s.max_depth > 0) s.max_depth else s.block - 1;
     for (items, contexts, 0..) |it, ctx, index| {
         if (it.position == 0 or ctx.end != it.position - 1 or ctx.begin > ctx.end) return error.DraftContextBehind;
         if (it.position + s.block > std.math.maxInt(i32)) return error.PositionTooFar;
         // a tree's mask has to keep each row's own key first: a row that sees no key comes out of the merge as NaN
         if (it.lanes != null) return error.TreesUnsupported;
-        if (it.pending >= s.vocab or it.depth > s.block - 1) return error.BadDraftFrame;
+        if (it.pending >= s.vocab or it.depth > depth_limit) return error.BadDraftFrame;
         for (contexts[0..index]) |prior| {
             if (ctx == prior or ctx.ring == prior.ring) return error.OverlappingDraftContexts;
         }
@@ -178,17 +187,20 @@ const lanes_shape = @import("lanes").shape;
 
 test "a frame runs its deepest hold's drafts and the pending row, at least one draft, at most the block" {
     const one = [_]dr.Hold{.{ .stream = undefined, .pending = 7, .position = 11, .depth = 3 }};
-    try std.testing.expectEqual(@as(usize, 4), frameBlock(&one, 16));
+    try std.testing.expectEqual(@as(usize, 4), frameBlock(&one, 16, false));
     const mixed = [_]dr.Hold{
         .{ .stream = undefined, .pending = 7, .position = 11, .depth = 1 },
         .{ .stream = undefined, .pending = 8, .position = 5, .depth = 6 },
     };
-    try std.testing.expectEqual(@as(usize, 7), frameBlock(&mixed, 16));
+    try std.testing.expectEqual(@as(usize, 7), frameBlock(&mixed, 16, false));
     const none = [_]dr.Hold{.{ .stream = undefined, .pending = 7, .position = 11, .depth = 0 }};
-    try std.testing.expectEqual(@as(usize, 2), frameBlock(&none, 16));
+    try std.testing.expectEqual(@as(usize, 2), frameBlock(&none, 16, false));
     const deep = [_]dr.Hold{.{ .stream = undefined, .pending = 7, .position = 11, .depth = 15 }};
-    try std.testing.expectEqual(@as(usize, 16), frameBlock(&deep, 16));
-    try std.testing.expectEqual(@as(usize, 8), frameBlock(&deep, 8));
+    try std.testing.expectEqual(@as(usize, 16), frameBlock(&deep, 16, false));
+    try std.testing.expectEqual(@as(usize, 8), frameBlock(&deep, 8, false));
+    // a drafter trained on whole noise blocks runs one at every depth
+    try std.testing.expectEqual(@as(usize, 16), frameBlock(&one, 16, true));
+    try std.testing.expectEqual(@as(usize, 16), frameBlock(&none, 16, true));
 }
 
 test "absorbed rows take their own positions" {

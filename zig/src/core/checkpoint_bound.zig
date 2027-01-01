@@ -85,6 +85,11 @@ pub const Bound = struct {
         return if (b.entries[1].stamp_bytes) |bytes| try a.dupe(u8, bytes) else null;
     }
 
+    /// The stamped index bytes, for a caller that runs `referenced` after using them; null without an index.
+    pub fn stampedIndex(b: *const Bound) ?[]const u8 {
+        return b.entries[1].stamp_bytes;
+    }
+
     pub fn markTampered(b: *const Bound) void {
         b.poisoned.store(true, .release);
     }
@@ -179,7 +184,7 @@ pub const Bound = struct {
         const a = b.arena.allocator();
         var h = Sha256.init(.{});
         const text = b.entries[0].stamp_bytes orelse return error.FileNotFound;
-        id.hashJsonValue(&h, try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}), false);
+        try id.hashJsonValue(&h, try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}), false);
         if (b.entries[1].stamp_bytes) |index| h.update(index);
         for (b.entries[b.shard_from..]) |e| {
             const f = e.file orelse return error.FileNotFound;

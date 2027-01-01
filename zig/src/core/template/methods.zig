@@ -165,11 +165,16 @@ fn split(rt: *Rt, source: v.Str, sep_: ?Value, max_: ?Value, from_right: bool) E
             if (i == 0) break;
             const j = i;
             while (i > 0 and !sp.is(cps[i - 1])) i -= 1;
-            try parts.append(rt.a, s[uni.offset(s, i)..uni.offset(s, j)]);
+            const lo = @intFromPtr(cps[i].ptr) - @intFromPtr(s.ptr);
+            const hi = @intFromPtr(cps[j - 1].ptr) - @intFromPtr(s.ptr) + cps[j - 1].len;
+            try parts.append(rt.a, s[lo..hi]);
         }
         if (i > 0) {
             while (i > 0 and sp.is(cps[i - 1])) i -= 1;
-            if (i > 0) try parts.append(rt.a, s[0..uni.offset(s, i)]);
+            if (i > 0) {
+                const hi = @intFromPtr(cps[i - 1].ptr) - @intFromPtr(s.ptr) + cps[i - 1].len;
+                try parts.append(rt.a, s[0..hi]);
+            }
         }
         std.mem.reverse([]const u8, parts.items);
     }
@@ -278,7 +283,7 @@ fn strMethod(rt: *Rt, s: v.Str, name: []const u8, pos: []const Value, kw: []cons
     if (eq(u8, name, "find") or eq(u8, name, "rfind") or eq(u8, name, "index") or eq(u8, name, "rindex")) {
         const b = try bind(rt, "find", &.{ "sub", "start", "end" }, 1, pos, kw);
         const at = try find(rt, t, try str(rt, b[0].?, "find arg"), b[1], b[2], name[0] == 'r');
-        if (at < 0 and (name[0] == 'i' or name[1] == 'i')) return rt.fail("substring not found", .{});
+        if (at < 0 and (eq(u8, name, "index") or eq(u8, name, "rindex"))) return rt.fail("substring not found", .{});
         return .{ .int = at };
     }
     if (eq(u8, name, "count")) {
@@ -412,12 +417,12 @@ fn range(rt: *Rt, pos: []const Value, kw: []const Kw) Error!Value {
         r[i] = try int(rt, p);
     }
     if (r[2] == 0) return rt.fail("range() arg 3 must not be zero", .{});
-    const span = if (r[2] > 0) r[1] - r[0] else r[0] - r[1];
-    const step = if (r[2] > 0) r[2] else -r[2];
-    const n: i64 = if (span <= 0) 0 else @divFloor(span - 1, step) + 1;
+    const span: i128 = if (r[2] > 0) @as(i128, r[1]) - r[0] else @as(i128, r[0]) - r[1];
+    const step: i128 = if (r[2] > 0) r[2] else -@as(i128, r[2]);
+    const n: i128 = if (span <= 0) 0 else @divFloor(span - 1, step) + 1;
     if (n > 100000) return rt.fail("Range too big. The sandbox blocks ranges larger than MAX_RANGE (100000).", .{});
     const items = try rt.a.alloc(Value, @intCast(n));
-    for (items, 0..) |*x, i| x.* = .{ .int = r[0] + @as(i64, @intCast(i)) * r[2] };
+    for (items, 0..) |*x, i| x.* = .{ .int = @intCast(@as(i128, r[0]) + @as(i128, @intCast(i)) * r[2]) };
     const l = try rt.a.create(v.List);
     l.* = .{ .items = items, .seq = .range, .range = r };
     return .{ .list = l };

@@ -58,8 +58,8 @@ fn WithDrafter(comptime R: type, comptime Dr: type) type {
             return C.loaded(Loaded, try C.open(gpa, io, ctx, dir, kernels, o));
         }
 
-        pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, _: u8) !OpenedDrafter {
-            const dr = try Dr.init(gpa, io, &C.owned(p).b, dir);
+        pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !OpenedDrafter {
+            const dr = try Dr.init(gpa, io, &C.owned(p).b, dir, bits);
             return .{
                 .drafter = dr.drafter(),
                 .ctx = dr,
@@ -69,7 +69,9 @@ fn WithDrafter(comptime R: type, comptime Dr: type) type {
                     }
                 }.f,
                 .reserve = struct {
-                    fn f(_: *anyopaque, _: u32) anyerror!void {}
+                    fn f(q: *anyopaque, streams: u32) anyerror!void {
+                        try @as(*Dr, @ptrCast(@alignCast(q))).reserve(streams);
+                    }
                 }.f,
             };
         }
@@ -217,6 +219,7 @@ pub fn Core(comptime R: type) type {
         fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: anytype) !*Owned {
             if (kernels != null) return error.CapturedKernels;
             if (o.lanes_fixed and o.lanes > backend.round_rows) return error.ParallelPastRound;
+            if (@hasDecl(R, "admitDevice")) try R.admitDevice(ctx, o.context);
             const g = try R.geometry(gpa, io, dir);
             _ = try recipe.attentionShape(g); // refused by name before the weights load
             const own = try gpa.create(Owned);

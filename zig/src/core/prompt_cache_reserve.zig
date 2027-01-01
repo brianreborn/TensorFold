@@ -41,20 +41,20 @@ fn exists(s: *const pc.Store, prompt: []const u32, at: u32, spans: []const modes
     return false;
 }
 
-/// The current restore funds its replacement only when no other borrower or branch will still need it.
+/// The current restore funds its replacement only when no borrow, spill pin or branch will still need it.
 fn reclaimable(s: *const pc.Store, from: ?*pc.Entry, prompt: []const u32, born: u32) Room {
     const e = from orelse return .{};
-    if (e.borrowers > 0 or !policy.redundant(s, e, prompt, born)) return .{};
+    if (e.borrowers > 0 or e.spill_pins > 0 or !policy.redundant(s, e, prompt, born)) return .{};
     if (policy.continuedLater(s, e) and !std.mem.eql(u32, prompt, e.last)) return .{};
     if (s.reservation_guard) |g| if (g.protects(s, e)) return .{};
     return .{ .bytes = e.bytes, .slots = 1 };
 }
 
-/// Bytes and slots the victim order can eventually free, excluding borrowed, protected and skipped entries.
-pub fn evictable(s: *const pc.Store, skip: ?*pc.Entry, prompt: []const u32) Room {
+/// Bytes and slots available to a caller that can either evict immediately or fence a spill first.
+pub fn evictable(s: *const pc.Store, skip: ?*pc.Entry, prompt: []const u32, spill: enum { immediate, after_fence }) Room {
     var out: Room = .{};
     for (s.entries.items) |e| {
-        if (e.borrowers > 0 or e == skip) continue;
+        if (e.borrowers > 0 or e == skip or (spill == .immediate and e.spill_pins > 0)) continue;
         if (s.reservation_guard) |g| if (g.protects(s, e)) continue;
         if (s.keep_others and !policy.own(e, skip, prompt)) continue;
         out.bytes += e.bytes;
@@ -93,19 +93,33 @@ pub fn rewindPriority(s: *const pc.Store, marks: []const u32, endpoint: u32) ?u3
     return priority(marks, s.active_rewind_at);
 }
 
-/// A guarded reservation makes room for the endpoint and, with message starts, the rewind state; nothing else.
+/// With the fork rule, the learned shared-prefix fork mark: reserved under pressure alongside the endpoint.
+pub fn forkPriority(s: *const pc.Store, marks: []const u32, endpoint: u32) ?u32 {
+    if (!s.rules.fork or s.active_fork_at == 0 or s.active_fork_at == endpoint or rewindPriority(s, marks, endpoint) == s.active_fork_at) return null;
+    return priority(marks, s.active_fork_at);
+}
+
+/// A guarded reservation makes room for the endpoint, repeating rewind state and learned fork; nothing else.
 pub fn reserve(s: *pc.Store, prompt: []const u32, born: u32, from: ?*pc.Entry, marks: []const u32, spans: []const modes.Span, endpoint: u32) void {
     if (s.reservation_guard != null) {
         const end = priority(marks, endpoint);
-        reserveOne(s, prompt, born, from, end, spans, 0);
-        const ahead = if (end) |at| newBytes(s, prompt, at, spans) else 0;
+        reserveOneCount(s, prompt, born, from, end, spans, 0, 0);
+        var ahead = if (end) |at| newBytes(s, prompt, at, spans) else 0;
+        var ahead_slots: usize = @intFromBool(ahead > 0);
         // Other rewind states are protected too, so clients asking in turn never evict each other's.
         const outer = s.reservation_guard.?;
         var keep: KeepRewinds = .{ .outer = outer };
         // exact: whatever either guard needs stays, even beside a deeper needed copy (only ever protects more).
         s.reservation_guard = .{ .ctx = &keep, .needed = KeepRewinds.needed, .exact = true, .promised = outer.promised };
         defer s.reservation_guard = outer;
-        reserveOne(s, prompt, born, from, rewindPriority(s, marks, endpoint), spans, ahead);
+        const rw = rewindPriority(s, marks, endpoint);
+        reserveOneCount(s, prompt, born, from, rw, spans, ahead, ahead_slots);
+        if (rw) |at| {
+            const b = newBytes(s, prompt, at, spans);
+            ahead += b;
+            ahead_slots += @intFromBool(b > 0);
+        }
+        reserveOneCount(s, prompt, born, from, forkPriority(s, marks, endpoint), spans, ahead, ahead_slots);
         return;
     }
     var need: u64 = 0;
@@ -114,7 +128,7 @@ pub fn reserve(s: *pc.Store, prompt: []const u32, born: u32, from: ?*pc.Entry, m
         need += s.family.vtable.bytes(s.family.ptr, at);
         new += 1;
     };
-    while (s.held + need > s.budget or s.entries.items.len + @min(new, s.most) > s.most) {
+    while ((!s.family.vtable.compressed_ram and s.held + need > s.budget) or s.entries.items.len + @min(new, s.most) > s.most) {
         const i = others.victim(s, from, prompt, born, need, @min(new, s.most)) orelse return;
         s.remove(i);
         s.counts.evicted += 1;
@@ -131,11 +145,11 @@ const KeepRewinds = struct {
     }
 };
 
-/// Evict for one guarded priority state at `at` (null: none), after `ahead` bytes an earlier priority state takes.
-fn reserveOne(s: *pc.Store, prompt: []const u32, born: u32, from: ?*pc.Entry, place: ?u32, spans: []const modes.Span, ahead: u64) void {
+/// Evict for one guarded priority state at `at` (null: none), after `ahead` bytes and `ahead_slots` earlier states.
+fn reserveOneCount(s: *pc.Store, prompt: []const u32, born: u32, from: ?*pc.Entry, place: ?u32, spans: []const modes.Span, ahead: u64, ahead_slots: usize) void {
     const at = place orelse return;
     if (exists(s, prompt, at, spans)) return;
-    makeRoom(s, prompt, born, from, .{ .bytes = s.family.vtable.bytes(s.family.ptr, at) + ahead, .slots = if (ahead > 0) 2 else 1 }, reclaimable(s, from, prompt, born));
+    makeRoom(s, prompt, born, from, .{ .bytes = s.family.vtable.bytes(s.family.ptr, at) + ahead, .slots = ahead_slots + 1 }, reclaimable(s, from, prompt, born));
 }
 
 fn makeRoom(s: *pc.Store, prompt: []const u32, born: u32, from: ?*pc.Entry, need: Room, credit: Room) void {
@@ -144,7 +158,7 @@ fn makeRoom(s: *pc.Store, prompt: []const u32, born: u32, from: ?*pc.Entry, need
     // Preserve deficits: freeing a state must pay the other jobs' promises before this state can fit.
     var bytes: i128 = @as(i128, s.budget) - s.held + credit.bytes - promised.bytes;
     var slots: i128 = @as(i128, s.most) - s.entries.items.len + credit.slots - promised.slots;
-    const can = evictable(s, from, prompt);
+    const can = evictable(s, from, prompt, .immediate);
     if (bytes + can.bytes < need.bytes or slots + can.slots < need.slots) return;
     while (bytes < need.bytes or slots < need.slots) {
         // The proof above includes restore credit and promises; the save-side fits check does not.
@@ -168,7 +182,7 @@ pub fn fallbackRoom(s: *const pc.Store, prompt: []const u32, born: u32, from: ?*
     const reusable = s.family.vtable.reuses != null and s.family.vtable.charged != null;
     const fixed_spare = s.family.vtable.trim == null and !reusable;
     const credit = fallbackCredit(s, from, prompt, born);
-    const can = evictable(s, from, prompt);
+    const can = evictable(s, from, prompt, .immediate);
     const promised: Room = if (s.reservation_guard) |g| g.promised else .{};
     const freeable = !fixed_spare or s.family.vtable.spare == null;
     var bytes: i128 = @as(i128, s.budget) - s.held - promised.bytes;
@@ -225,8 +239,10 @@ pub fn fitting(s: *pc.Store, a: std.mem.Allocator, prompt: []const u32, marks: [
     if (end) |at| try admit(s, a, &out, &room, prompt, at, spans);
     const rewind = rewindPriority(s, marks, endpoint); // with message starts: the next question's state
     if (rewind) |at| try admit(s, a, &out, &room, prompt, at, spans);
+    const fork = forkPriority(s, marks, endpoint); // with fork: the shared prefix this prompt parted at
+    if (fork) |at| try admit(s, a, &out, &room, prompt, at, spans);
     for ([_]bool{ false, true }) |rungs| for (marks) |at| { // ladder checkpoints take only what every other mark leaves
-        if (end == at or rewind == at or @import("prompt_intermediate.zig").is(s.rules, prompt.len, at) != rungs) continue;
+        if (end == at or rewind == at or fork == at or @import("prompt_intermediate.zig").is(s.rules, prompt.len, at) != rungs) continue;
         try admit(s, a, &out, &room, prompt, at, spans);
     };
     const fitted = try out.toOwnedSlice(a);

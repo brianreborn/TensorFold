@@ -106,31 +106,37 @@ fn hostCounted(comptime Host: type, a: Allocator, io: std.Io, card: budget.MemIn
 
 /// `F`'s weight bytes on this rank: tensors or files, a split's share, a tower beside; null if tensors are unreadable.
 pub fn weights(comptime F: type, a: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?u64 {
+    // Only the counts escape. Release index and shard metadata before loading, keeping diagnostics in the caller.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     // a family that counts some formats by tensor (`textWeightBytes`, null for the rest) before the files
-    const counted: ?u64 = if (@hasDecl(F, "textWeightBytes")) F.textWeightBytes(a, io, o.dir) catch |err| {
+    const counted: ?u64 = if (@hasDecl(F, "textWeightBytes")) F.textWeightBytes(scratch, io, o.dir) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "cannot read checkpoint tensor sizes ({s})", .{@errorName(err)});
         return null;
     } else null;
-    const whole = if (counted) |t| t else if (@hasDecl(F, "tensorWeightBytes")) F.tensorWeightBytes(a, io, o.dir, o.vision != null) catch |err| {
+    const whole = if (counted) |t| t else if (@hasDecl(F, "tensorWeightBytes")) F.tensorWeightBytes(scratch, io, o.dir, o.vision != null) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "cannot read checkpoint tensor sizes ({s})", .{@errorName(err)});
         return null;
-    } else budget.weightBytes(a, io, o.dir) catch |err| {
+    } else budget.weightBytes(scratch, io, o.dir) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
         return null;
     };
-    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts and (!@hasDecl(F, "drafterWeightBytes") or o.drafter == null)) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, o.drafts, o.rank, o.tp) catch |err| {
+    const takes_drafter = if (@hasDecl(F, "takes_drafter")) F.takes_drafter else false;
+    const share_drafts = o.drafts and (!takes_drafter or o.drafter == null);
+    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(scratch, io, o.dir, o.tp, o.rank, o.drafts and (!@hasDecl(F, "drafterWeightBytes") or o.drafter == null)) else if (@hasDecl(F, "weightShare")) share(F, scratch, io, o.dir, whole, share_drafts, o.rank, o.tp) catch |err| {
         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size this rank's weights ({s})", .{@errorName(err)});
         return null;
     } else whole;
-    const adapter: u64 = if (@hasDecl(F, "adapterWeightBytes")) F.adapterWeightBytes(a, io, o) catch |err| {
+    const adapter: u64 = if (@hasDecl(F, "adapterWeightBytes")) F.adapterWeightBytes(scratch, io, o) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "cannot size the loop adapter ({s}): give its .safetensors file with its .json beside it, and the base checkpoint's config.json", .{@errorName(err)});
         return null;
     } else 0;
-    const drafter: u64 = if (@hasDecl(F, "drafterWeightBytes")) F.drafterWeightBytes(a, io, o) catch |err| {
+    const drafter: u64 = if (@hasDecl(F, "drafterWeightBytes")) F.drafterWeightBytes(scratch, io, o) catch |err| {
         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size the drafter ({s})", .{@errorName(err)});
         return null;
     } else 0;
-    const tower = @import("cuda_vision_offer.zig").weightBytes(F, a, io, o) catch |err| {
+    const tower = @import("cuda_vision_offer.zig").weightBytes(F, scratch, io, o) catch |err| {
         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size the vision tower ({s})", .{@errorName(err)});
         return null;
     };
@@ -157,6 +163,14 @@ pub fn room(comptime F: type, ptr: *anyopaque, local: u64) !u64 {
 
 /// `o` with the family's own prompt-cache budget (`prompt_cache_gib`) when --prompt-cache-gib is not given.
 pub fn familyOpen(comptime F: type, o: api.Open) api.Open {
+    // A direct Open can bypass the CLI's zero budget. Disable copies as well as implicit pages before sizing.
+    const sharing = @import("cuda_share_refusal.zig");
+    if (sharing.plainConfidential(o) and sharing.eligible(o.model_type)) {
+        var disabled = o;
+        disabled.prompt_cache_gib = 0;
+        disabled.keep = null;
+        return disabled;
+    }
     if (comptime !@hasDecl(F, "prompt_cache_gib")) return o;
     if (o.prompt_cache_gib != null) return o;
     var q = o;
@@ -297,4 +311,25 @@ test "drafter bytes: family drafterWeightBytes is included when --drafter is act
     try std.testing.expectEqual(@as(?u64, 2800), try weights(WithDraft, std.testing.allocator, std.testing.io, drafted, &problem));
     drafted.drafts = false;
     try std.testing.expectEqual(@as(?u64, 2000), try weights(WithDraft, std.testing.allocator, std.testing.io, drafted, &problem));
+}
+
+test "weightShare: family with takes_drafter excludes MTP drafts when --drafter is active" {
+    const GlmLike = struct {
+        pub const takes_drafter = true;
+        pub fn tensorWeightBytes(_: Allocator, _: std.Io, _: []const u8, _: bool) !u64 {
+            return 4000;
+        }
+        pub fn weightShare(_: Allocator, _: std.Io, _: []const u8, total: u64, drafts: bool, _: u32, _: u32) u64 {
+            return if (drafts) total else total - 600;
+        }
+    };
+    var problem: []const u8 = "";
+    const plain: api.Open = .{ .dir = "d", .model_type = "test" };
+    try std.testing.expectEqual(@as(?u64, 4000), try weights(GlmLike, std.testing.allocator, std.testing.io, plain, &problem));
+    var drafted = plain;
+    drafted.drafter = "df2";
+    try std.testing.expectEqual(@as(?u64, 3400), try weights(GlmLike, std.testing.allocator, std.testing.io, drafted, &problem));
+    var no_drafts = plain;
+    no_drafts.drafts = false;
+    try std.testing.expectEqual(@as(?u64, 3400), try weights(GlmLike, std.testing.allocator, std.testing.io, no_drafts, &problem));
 }

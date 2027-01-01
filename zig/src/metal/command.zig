@@ -14,9 +14,11 @@ const sys = @import("sys");
 /// The host's wait for one command buffer: ten minutes, far past any healthy pass, then it fails by name.
 pub const wait_ms: u64 = 600_000;
 
-fn monotonicMs() u64 {
+/// The wait bound's clock: awake time only. macOS's CLOCK_MONOTONIC runs on while the Mac sleeps.
+fn awakeMs() u64 {
+    const id = if (@import("builtin").os.tag.isDarwin()) sys.c.CLOCK.UPTIME_RAW else sys.c.CLOCK.MONOTONIC;
     var t: sys.c.timespec = undefined;
-    _ = sys.c.clock_gettime(sys.c.CLOCK.MONOTONIC, &t);
+    _ = sys.c.clock_gettime(id, &t);
     return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
 }
 
@@ -92,6 +94,19 @@ pub const CommandBuffer = struct {
         return if (comptime metal4.enabled) self.m4 else null;
     }
 
+    /// The constants bytes this buffer has bound so far; 0 off Metal 4.
+    pub fn constantsBytes(self: CommandBuffer) usize {
+        if (comptime metal4.enabled) if (self.slot()) |s| return s.page * metal4.page_bytes + s.bump;
+        return 0;
+    }
+
+    /// The constants bytes one command buffer may bind before metal4.pageAt panics; 0 off Metal 4.
+    pub fn constantsBudget(self: CommandBuffer) usize {
+        _ = self;
+        if (comptime metal4.enabled) return metal4.max_pages * metal4.page_bytes;
+        return 0;
+    }
+
     fn of(s: *metal4.Slot) CommandBuffer {
         return .{ .id = s.cb, .m4 = s, .use = s.use };
     }
@@ -160,11 +175,11 @@ pub const CommandBuffer = struct {
         if (self.slot()) |s| {
             if (!s.waitWithin(self.use, ms)) return error.MetalCommandTimeout;
         } else {
-            const t0 = monotonicMs();
+            const t0 = awakeMs();
             while (true) {
                 const now = self.status();
                 if (now == .completed or now == .@"error") break;
-                if (monotonicMs() -| t0 > ms) return error.MetalCommandTimeout;
+                if (awakeMs() -| t0 > ms) return error.MetalCommandTimeout;
                 const t: sys.c.timespec = .{ .sec = 0, .nsec = 20_000 };
                 _ = sys.c.nanosleep(&t, null);
             }
@@ -219,6 +234,12 @@ pub const CommandBuffer = struct {
     pub fn release(self: CommandBuffer) void {
         if (self.slot() == null) objc.release(self.id);
     }
+
+    /// Abandon an uncommitted command buffer without submitting it (ends Metal 4 slot and clears unsent).
+    pub fn discard(self: CommandBuffer) void {
+        if (self.slot()) |s| return s.abandon(self.use);
+        objc.release(self.id);
+    }
 };
 
 /// Copies between buffers on the GPU.
@@ -234,6 +255,16 @@ pub const BlitEncoder = struct {
     pub fn copy(self: BlitEncoder, from: Buffer, from_offset: usize, to: Buffer, to_offset: usize, size: usize) void {
         if (self.slot()) |s| return s.copy(self.id, from.id, from_offset, to.id, to_offset, size);
         objc.msg(void, self.id, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", .{ from.id, from_offset, to.id, to_offset, size });
+    }
+
+    pub fn waitForFence(self: BlitEncoder, fence: Id) void {
+        self.waitForFenceWith(objc, fence);
+    }
+
+    fn waitForFenceWith(self: BlitEncoder, comptime runtime: type, fence: Id) void {
+        if (self.slot() != null)
+            return runtime.msg(void, self.id, "waitForFence:beforeEncoderStages:", .{ fence, metal4.stage_blit });
+        runtime.msg(void, self.id, "waitForFence:", .{fence});
     }
 
     pub fn fill(self: BlitEncoder, buffer: Buffer, offset: usize, size: usize, value: u8) void {
@@ -324,15 +355,35 @@ pub const ComputeEncoder = struct {
     }
 
     pub fn waitForFence(self: ComputeEncoder, fence: Id) void {
+        self.waitForFenceWith(objc, fence);
+    }
+
+    fn waitForFenceWith(self: ComputeEncoder, comptime runtime: type, fence: Id) void {
         if (self.slot() != null)
-            return objc.msg(void, self.id, "waitForFence:beforeEncoderStages:", .{ fence, metal4.stage_dispatch });
-        objc.msg(void, self.id, "waitForFence:", .{fence});
+            return runtime.msg(void, self.id, "waitForFence:beforeEncoderStages:", .{ fence, metal4.stage_dispatch });
+        runtime.msg(void, self.id, "waitForFence:", .{fence});
     }
 
     /// Later dispatches see every buffer write before this point (concurrent encoders).
     pub fn barrier(self: ComputeEncoder) void {
-        if (self.slot()) |s| return s.barrier(self.id);
-        objc.msg(void, self.id, "memoryBarrierWithScope:", .{types.BarrierScope.buffers});
+        self.barrierWith(objc);
+    }
+
+    fn barrierWith(self: ComputeEncoder, comptime runtime: type) void {
+        if (self.slot()) |s| return s.barrierWith(runtime, self.id);
+        runtime.msg(void, self.id, "memoryBarrierWithScope:", .{types.BarrierScope.buffers});
+    }
+
+    /// While on, independent dispatches may overlap between barriers; Metal 3 keeps its order.
+    pub fn overlap(self: ComputeEncoder, on: bool) void {
+        self.overlapWith(objc, on);
+    }
+
+    fn overlapWith(self: ComputeEncoder, comptime runtime: type, on: bool) void {
+        const s = self.slot() orelse return self.barrierWith(runtime);
+        s.held = false;
+        s.barrierWith(runtime, self.id);
+        s.held = on;
     }
 
     /// Declare a resource used through indirect commands or argument buffers (on Metal 4: it joins the residency set).
@@ -378,7 +429,92 @@ pub const ComputeEncoder = struct {
 };
 
 test "Metal submission: target and draft dispatches keep their order across fences" {
-    try @import("command_recording_test.zig").check(ComputeEncoder);
+    try @import("command_recording_test.zig").check(ComputeEncoder, BlitEncoder);
+}
+
+test "Metal submission stages: Metal 4 compute waits before dispatch and blit waits before blit" {
+    const Fake = struct {
+        const Call = struct { target: usize, selector: []const u8, fence: usize, stages: ?usize };
+        var calls: [4]Call = undefined;
+        var len: usize = 0;
+
+        fn msg(comptime Ret: type, target: anytype, comptime name: [:0]const u8, args: anytype) Ret {
+            comptime std.debug.assert(Ret == void);
+            calls[len] = .{
+                .target = @intFromPtr(target),
+                .selector = name,
+                .fence = @intFromPtr(args[0]),
+                .stages = if (args.len == 2) args[1] else null,
+            };
+            len += 1;
+        }
+    };
+    var enc_obj: u8 = 0;
+    var fence_obj: u8 = 0;
+    const enc_id: Id = @ptrCast(&enc_obj);
+    const fence_id: Id = @ptrCast(&fence_obj);
+    var slot: metal4.Slot = undefined;
+    Fake.len = 0;
+    (ComputeEncoder{ .id = enc_id }).waitForFenceWith(Fake, fence_id);
+    (BlitEncoder{ .id = enc_id }).waitForFenceWith(Fake, fence_id);
+    (ComputeEncoder{ .id = enc_id, .m4 = &slot }).waitForFenceWith(Fake, fence_id);
+    (BlitEncoder{ .id = enc_id, .m4 = &slot }).waitForFenceWith(Fake, fence_id);
+    try std.testing.expectEqual(@as(usize, 4), Fake.len);
+    for (Fake.calls[0..2]) |call| {
+        try std.testing.expectEqual(@intFromPtr(enc_id), call.target);
+        try std.testing.expectEqualStrings("waitForFence:", call.selector);
+        try std.testing.expectEqual(@intFromPtr(fence_id), call.fence);
+        try std.testing.expectEqual(@as(?usize, null), call.stages);
+    }
+    try std.testing.expectEqualStrings("waitForFence:beforeEncoderStages:", Fake.calls[2].selector);
+    try std.testing.expectEqual(@as(?usize, metal4.stage_dispatch), Fake.calls[2].stages);
+    try std.testing.expectEqualStrings("waitForFence:beforeEncoderStages:", Fake.calls[3].selector);
+    try std.testing.expectEqual(@as(?usize, metal4.stage_blit), Fake.calls[3].stages);
+}
+
+test "Metal submission stages: overlap holds Metal 4 barriers and orders Metal 3" {
+    const Fake = struct {
+        var names: [8][]const u8 = undefined;
+        var len: usize = 0;
+
+        pub fn msg(comptime Ret: type, _: anytype, comptime name: [:0]const u8, _: anytype) Ret {
+            comptime std.debug.assert(Ret == void);
+            names[len] = name;
+            len += 1;
+        }
+    };
+    var enc_obj: u8 = 0;
+    const enc_id: Id = @ptrCast(&enc_obj);
+    var state: metal4.State = .{ .device = enc_id, .queue = enc_id, .event = enc_id, .residency = .{ .sets = @splat(enc_id) }, .table = undefined };
+    var slot: metal4.Slot = .{ .q = &state, .cb = enc_id, .allocator = enc_id, .table = enc_id, .block = undefined };
+    slot.serial = true;
+    slot.dirty = true;
+    const m4_enc: ComputeEncoder = .{ .id = enc_id, .m4 = &slot };
+    Fake.len = 0;
+    m4_enc.overlapWith(Fake, true);
+    slot.dirty = true;
+    m4_enc.barrierWith(Fake);
+    try std.testing.expect(slot.held and slot.dirty);
+    try std.testing.expectEqual(@as(usize, 1), Fake.len);
+    m4_enc.overlapWith(Fake, false);
+    try std.testing.expect(!slot.held and !slot.dirty);
+    try std.testing.expectEqual(@as(usize, 2), Fake.len);
+    for (Fake.names[0..2]) |n| try std.testing.expectEqualStrings("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", n);
+    Fake.len = 0;
+    (ComputeEncoder{ .id = enc_id }).overlapWith(Fake, true);
+    (ComputeEncoder{ .id = enc_id }).overlapWith(Fake, false);
+    try std.testing.expectEqual(@as(usize, 2), Fake.len);
+    for (Fake.names[0..2]) |n| try std.testing.expectEqualStrings("memoryBarrierWithScope:", n);
+}
+
+test "Metal wait: the bound counts awake time, not time the Mac slept" {
+    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    // CLOCK_MONOTONIC would add every second this Mac slept since boot: a sleep mid-wait would read as a hung GPU.
+    var t: sys.c.timespec = undefined;
+    _ = sys.c.clock_gettime(sys.c.CLOCK.UPTIME_RAW, &t);
+    const up = @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+    const awake = awakeMs();
+    try std.testing.expect(awake >= up and awake - up < 1000);
 }
 
 test "Metal blit fills cover long buffers and high offsets without wrapping" {
@@ -394,4 +530,10 @@ test "Metal blit fills cover long buffers and high offsets without wrapping" {
         }
         try std.testing.expectEqual(length, covered);
     }
+}
+
+test "metal 4 command buffer: the constants budget is 32 pages of 256 KiB" {
+    try std.testing.expectEqual(@as(usize, 256) << 10, metal4.page_bytes);
+    try std.testing.expectEqual(@as(usize, 32), metal4.max_pages);
+    try std.testing.expectEqual(@as(usize, 8192) << 10, metal4.max_pages * metal4.page_bytes);
 }

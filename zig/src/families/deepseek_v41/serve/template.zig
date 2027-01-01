@@ -3,6 +3,7 @@ const std = @import("std");
 const json = @import("json");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
+pub const orderedMessages = @import("tool_order.zig").messages;
 
 pub const BOS = "<｜begin▁of▁sentence｜>";
 pub const EOS = "<｜end▁of▁sentence｜>";
@@ -43,6 +44,7 @@ pub const Options = struct {
     response_format: ?Value = null,
     add_generation_prompt: bool = true,
     image: ?ImageHook = null,
+    video_as_images: bool = false,
 };
 
 /// A refusal's message (HTTP 400), set when ``render`` returns error.Refused.
@@ -70,7 +72,7 @@ pub fn budgetOf(v: Value) ?u8 {
 }
 
 const Content = struct { bytes: []const u8 = "", images: []const [2]usize = &.{} };
-const Block = struct { tool: bool, text: Content, rank: usize };
+const Block = struct { tool: bool, text: Content };
 
 const Role = enum { system, user, assistant, tool, latest_reminder };
 
@@ -80,9 +82,7 @@ const Msg = struct {
     content: Content = .{},
     reasoning: ?[]const u8 = null,
     calls: []const Value = &.{},
-    tool_id: []const u8 = "",
     blocks: std.ArrayList(Block) = .empty, // user turns
-    order_set: bool = false, // the calling turn's id order was known when this user turn began
     tools: bool = false, // the first system message carries the tools / response format
     response_format: ?Value = null,
 };
@@ -152,7 +152,7 @@ fn isImagePart(t: []const u8) bool {
 }
 
 /// OpenAI ``content``: a string, null, or a list of text parts joined by blank lines; image parts through the hook.
-fn text(r: *R, content: ?Value, where: []const u8, index: usize, image: ?ImageHook) Error!Content {
+fn text(r: *R, content: ?Value, where: []const u8, index: usize, o: Options) Error!Content {
     const v = content orelse return .{};
     switch (v) {
         .null => return .{},
@@ -173,8 +173,8 @@ fn text(r: *R, content: ?Value, where: []const u8, index: usize, image: ?ImageHo
                                 const s = try scalarText(r.a, t) orelse return r.refuse("messages[{d}].{s}: a text part's text must be a string", .{ index, where });
                                 try out.appendSlice(r.a, s);
                             }
-                        } else if (isImagePart(name)) {
-                            const hook = image orelse return r.refuse("messages[{d}].{s}: images are not served by this DeepSeek-V4.1 build", .{ index, where });
+                        } else if (isImagePart(name) or (o.video_as_images and std.mem.eql(u8, name, "video_url"))) {
+                            const hook = o.image orelse return r.refuse("messages[{d}].{s}: images are not served by this DeepSeek-V4.1 build", .{ index, where });
                             const start = out.items.len;
                             const marker = hook.text(hook.ctx, part);
                             try out.appendSlice(r.a, marker);
@@ -283,7 +283,9 @@ fn renderCalls(r: *R, calls: []const Value) Error!void {
         const f = c.get("function");
         const fnv = if (f != null and f.? != .null) f.? else c;
         if (fnv != .object) return r.refuse("a tool call's function must be an object", .{});
-        const name = try qualifiedName(r.a, fnv, fnv.get("namespace")) orelse return r.refuse("a tool call has no name", .{});
+        const outer_ns = c.get("namespace");
+        const ns = if (outer_ns != null and outer_ns.? != .null) outer_ns else fnv.get("namespace");
+        const name = try qualifiedName(r.a, fnv, ns) orelse return r.refuse("a tool call has no name", .{});
         try r.put("<" ++ DSML ++ " invoke name=\"");
         try r.request(name);
         try r.put("\">\n");
@@ -301,18 +303,12 @@ fn renderCalls(r: *R, calls: []const Value) Error!void {
     try r.put("\n" ++ CALLS_CLOSE);
 }
 
-fn callId(c: Value) []const u8 {
-    if (c != .object) return "";
-    if (c.get("id")) |id| if (id.truthy() and id == .string) return id.string;
-    if (c.get("function")) |f| if (f == .object) if (f.get("id")) |id| if (id == .string) return id.string;
-    return "";
-}
-
 /// Roles checked, contents as text, tool results merged into user turns.
 fn messagesOf(r: *R, messages: Value, o: Options) Error![]Msg {
     if (messages != .array or messages.array.len == 0) return r.refuse("messages must be a non-empty list", .{});
     var list: std.ArrayList(Msg) = .empty;
-    for (messages.array, 0..) |m, i| {
+    const ordered = try orderedMessages(r.a, messages);
+    for (ordered.array, 0..) |m, i| {
         if (m != .object or m.get("role") == null) return r.refuse("messages[{d}]: an object with a role", .{i});
         const rv = m.get("role").?;
         const name = if (rv == .string) rv.string else "";
@@ -321,21 +317,19 @@ fn messagesOf(r: *R, messages: Value, o: Options) Error![]Msg {
         var msg: Msg = .{ .role = role };
         switch (role) {
             .assistant => {
-                msg.content = try text(r, m.get("content"), "content", i, o.image);
+                msg.content = try text(r, m.get("content"), "content", i, o);
                 var rc = m.get("reasoning_content") orelse Value.null;
                 if (rc == .null) rc = m.get("reasoning") orelse Value.null;
-                if (rc != .null) msg.reasoning = (try text(r, rc, "reasoning_content", i, null)).bytes;
+                if (rc != .null) msg.reasoning = (try text(r, rc, "reasoning_content", i, .{})).bytes;
                 if (m.get("tool_calls")) |tc| if (tc.truthy()) {
                     if (tc != .array) return r.refuse("messages[{d}].tool_calls must be a list", .{i});
                     msg.calls = tc.array;
                 };
             },
             .tool => {
-                msg.content = try text(r, m.get("content"), "content", i, o.image);
-                const id = m.get("tool_call_id") orelse Value.null;
-                msg.tool_id = if (id == .string) id.string else if (id.truthy()) try dumps(r.a, id) else "";
+                msg.content = try text(r, m.get("content"), "content", i, o);
             },
-            else => msg.content = try text(r, m.get("content"), "content", i, o.image),
+            else => msg.content = try text(r, m.get("content"), "content", i, o),
         }
         try list.append(r.a, msg);
     }
@@ -345,46 +339,19 @@ fn messagesOf(r: *R, messages: Value, o: Options) Error![]Msg {
         list.items[0].tools = o.tools.len > 0;
         list.items[0].response_format = schema;
     }
-    // tool results into user turns, ranked by the calling turn's order
+    // Tool results are already in call order; merge them with adjacent user messages before rendering.
     var merged: std.ArrayList(Msg) = .empty;
-    var order: std.StringHashMapUnmanaged(usize) = .empty;
-    var order_known = false;
     for (list.items) |m| {
-        if (m.role == .assistant and m.calls.len > 0) {
-            order = .empty;
-            for (m.calls, 0..) |c, k| {
-                if (c != .object) return r.refuse("tool_calls entries must be objects", .{});
-                const id = callId(c);
-                if (id.len > 0) try order.put(r.a, id, k);
-            }
-            order_known = order.count() > 0;
-        }
         if (m.role == .tool or m.role == .user) {
-            const block: Block = .{ .tool = m.role == .tool, .text = m.content, .rank = if (m.role == .tool) order.get(m.tool_id) orelse 0 else 0 };
+            const block: Block = .{ .tool = m.role == .tool, .text = m.content };
             if (merged.items.len > 0 and merged.items[merged.items.len - 1].role == .user) {
                 try merged.items[merged.items.len - 1].blocks.append(r.a, block);
             } else {
-                var u: Msg = .{ .role = .user, .order_set = order_known };
+                var u: Msg = .{ .role = .user };
                 try u.blocks.append(r.a, block);
                 try merged.append(r.a, u);
             }
         } else try merged.append(r.a, m);
-    }
-    for (merged.items) |*m| {
-        if (m.role != .user or !m.order_set) continue;
-        var tools: std.ArrayList(Block) = .empty;
-        for (m.blocks.items) |b| if (b.tool) try tools.append(r.a, b);
-        if (tools.items.len < 2) continue;
-        std.sort.insertion(Block, tools.items, {}, struct {
-            fn lt(_: void, x: Block, y: Block) bool {
-                return x.rank < y.rank;
-            }
-        }.lt); // stable sort
-        var k: usize = 0;
-        for (m.blocks.items) |*b| if (b.tool) {
-            b.* = tools.items[k];
-            k += 1;
-        };
     }
     return merged.items;
 }

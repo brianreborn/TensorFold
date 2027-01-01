@@ -35,7 +35,7 @@ pub const Config = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, geo: cfg.Geometry) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         return parse(gpa, bytes, geo);
     }
@@ -137,9 +137,7 @@ fn quantizeGroup(x: []const u16, words: []u32, scale: *u16, bias: *u16) void {
     }
 }
 
-fn bf16ToF32(v: u16) f32 {
-    return @bitCast(@as(u32, v) << 16);
-}
+const bf16ToF32 = bf16_round.value;
 
 /// Round to nearest even, as MLX casts; NaN stays NaN.
 const f32ToBf16 = bf16_round.bits;

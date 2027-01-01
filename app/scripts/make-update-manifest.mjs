@@ -26,6 +26,10 @@ const artifactBytes = await readFile(args.artifact)
 const sha256 = createHash('sha256').update(artifactBytes).digest('hex')
 const releaseNotes = args.notes ? (await readFile(args.notes, 'utf8')).trim() : ''
 const now = new Date().toISOString()
+// Clients refuse a signed manifest after its expiry, so a captured old feed cannot be replayed forever.
+const expiresDays = args.expiresDays === undefined ? 60 : Number(args.expiresDays)
+if (!Number.isInteger(expiresDays) || expiresDays < 1 || expiresDays > 180) throw new Error('--expires-days must be a whole number from 1 to 180.')
+const expiresAt = new Date(Date.parse(now) + expiresDays * 24 * 60 * 60 * 1000).toISOString()
 const asset = {
   name: path.basename(args.artifact),
   platform: 'macos',
@@ -38,6 +42,7 @@ const latest = {
   releaseName: args.name || `TensorFold ${args.version}`,
   releaseNotes,
   publishedAt: now,
+  expiresAt,
   downloadUrl: args.downloadUrl,
   sha256,
   assets: [asset],
@@ -93,7 +98,7 @@ function parseArgs(argv) {
 }
 
 function inferArch(file) {
-  const lower = file.toLowerCase()
+  const lower = path.basename(file).toLowerCase()
   if (lower.includes('arm64') || lower.includes('aarch64')) return 'arm64'
   if (lower.includes('x64') || lower.includes('x86_64') || lower.includes('amd64')) return 'x64'
   return 'universal'
@@ -114,7 +119,8 @@ function assertPublicHttpsUrl(raw, label) {
 function isUnsafeUpdateHost(hostname) {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '')
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
-  const v4 = host.startsWith('::ffff:') ? host.slice(7) : host
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host) // URL writes ::ffff:a.b.c.d in hex groups
+  const v4 = mapped ? mapped.slice(1).flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255]).join('.') : host
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v4)) {
     const [a, b] = v4.split('.').map(Number)
     if (a === 0 || a === 10 || a === 127 || a >= 224) return true

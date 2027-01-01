@@ -62,7 +62,7 @@ pub const Draft = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io, m: *fwd.Model, dir: []const u8) !*Draft {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         const full = try ld.Config.parse(gpa, bytes, m.c.hidden, m.c.vocab, m.c.layers);
         const world = m.o.place.world;
@@ -312,9 +312,7 @@ pub const Draft = struct {
         }
     }
 
-    fn bf(v: u16) f32 {
-        return @bitCast(@as(u32, v) << 16);
-    }
+    const bf = @import("bf16_round").value;
 
     /// Rows row0.. of the last hold (`rows` in all): each row's best candidate after the one before (the selector).
     fn chain(d: *const Draft, rows: usize, row0: usize, pending: u32, out: []u32) void {

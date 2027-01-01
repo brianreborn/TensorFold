@@ -18,6 +18,7 @@ const earlier = [_][]const u8{ "status", "model", "model_ids", "max_batch_size",
 /// Four lanes, some memory, nothing running.
 pub const Idle = struct {
     healthy: bool = true,
+    failure: ?[]const u8 = null,
     benchmark: api.Benchmark = .{ .ranks = 1 },
     resets: std.atomic.Value(u32) = .init(0),
     scores: std.atomic.Value(u32) = .init(0),
@@ -46,7 +47,8 @@ pub const Idle = struct {
     fn cancel(_: *anyopaque, _: api.Id) void {}
 
     fn status(ctx: *anyopaque, out: *api.Status, _: []u32) void {
-        out.* = .{ .healthy = @as(*Idle, @ptrCast(@alignCast(ctx))).healthy };
+        const e: *Idle = @ptrCast(@alignCast(ctx));
+        out.* = .{ .healthy = e.healthy, .failure = e.failure };
     }
 
     fn score(ctx: *anyopaque, _: []const u32, _: []const u32, logits: []f64, _: bool) error{Failed}!f64 {
@@ -213,23 +215,33 @@ test "the open health echoes only the spawned child nonce" {
 }
 
 pub const key = "sk-health-test";
-const health_open = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-const health_keyed = "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " ++ key ++
+pub const health_open = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+pub const health_keyed = "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " ++ key ++
     "\r\nConnection: close\r\n\r\n";
 const models_open = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 const models_keyed = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " ++ key ++
     "\r\nConnection: close\r\n\r\n";
 
 /// One request on a fresh loopback connection that asks to close, and the whole reply; error.Timeout after 5 s silent.
-fn exchange(a: Allocator, port: u16, request: []const u8) ![]const u8 {
+pub fn exchange(a: Allocator, port: u16, request: []const u8) ![]const u8 {
+    const fd = try connectLoopback(port);
+    defer _ = posix.system.close(fd);
+    return exchangeConnected(a, fd, request);
+}
+
+pub fn connectLoopback(port: u16) !posix.socket_t {
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     var storage: Threaded.PosixAddress = undefined;
     const len = Threaded.addressToPosix(&address, &storage);
     const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
     if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
     const fd: posix.socket_t = @intCast(rc);
-    defer _ = posix.system.close(fd);
+    errdefer _ = posix.system.close(fd);
     if (posix.errno(posix.system.connect(fd, &storage.any, len)) != .SUCCESS) return error.ConnectFailed;
+    return fd;
+}
+
+pub fn exchangeConnected(a: Allocator, fd: posix.socket_t, request: []const u8) ![]const u8 {
     var sent: usize = 0;
     while (sent < request.len) {
         const n = posix.system.write(fd, request[sent..].ptr, request.len - sent);
@@ -248,7 +260,7 @@ fn exchange(a: Allocator, port: u16, request: []const u8) ![]const u8 {
     }
 }
 
-fn bodyOf(reply: []const u8) ![]const u8 {
+pub fn bodyOf(reply: []const u8) ![]const u8 {
     const at = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.NoBody;
     return reply[at + 4 ..];
 }

@@ -19,6 +19,7 @@ __device__ __forceinline__ float tf_ctl_x(const uint16_t* x, int64_t i) {
 }
 
 #include "columns_controls.hpp"
+#include "idx_scores_controls.hpp"
 
 // Gate 1: a row's maximum by fmaxf, which drops a NaN input, so a row holding NaN reads as its largest number.
 extern "C" __global__ void tf_ctl_fmax_max(const uint16_t* X, int K, float* Y) {
@@ -353,7 +354,30 @@ extern "C" __global__ __launch_bounds__(256) void tf_ctl_tfq6_moe_down_omit_sv(
                                              experts, flags);
 }
 
+// Gate 3: the BM8 A8 strips with the same omissions, held to main's kernel so its byte oracle must go red.
+extern "C" __global__ __launch_bounds__(256, 2) void tf_ctl_tfq6_moe_gu_a8_bm8_omit_su(
+    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+    const tf::rocm::Tfq6ExpertMeta* __restrict__ metas, const void* __restrict__ x,
+    const int32_t* __restrict__ items, const int32_t* __restrict__ members, void* __restrict__ act_out, uint32_t dims,
+    uint32_t inter, uint32_t experts, uint32_t x_div, uint32_t x_stride, uint32_t act_mode, float param0, float param1,
+    uint32_t flags) {
+    tf::rocm::tfq6_moe_gu_impl<true, true, 8u>(words, scales, su_sv, metas, x, items, members, act_out, dims, inter,
+                                               experts, x_div, x_stride, act_mode, param0, param1, flags);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void tf_ctl_tfq6_moe_down_a8_bm8_omit_sv(
+    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+    const tf::rocm::Tfq6ExpertMeta* __restrict__ metas, const void* __restrict__ act_in,
+    const int32_t* __restrict__ items, const int32_t* __restrict__ members, void* __restrict__ y_out, uint32_t dims,
+    uint32_t inter, uint32_t experts, uint32_t flags) {
+    tf::rocm::tfq6_moe_down_impl<true, true, 8u>(words, scales, su_sv, metas, act_in, items, members, y_out, dims,
+                                                 inter, experts, flags);
+}
+
 // Gate 3: wave32 BF16 decode folding every 64 K elements instead of every 128-element group (breaks replaces bytes).
 extern "C" __global__ void __launch_bounds__(32) tf_ctl_dense_dec1_fold64(tf::rocm::Affine a) {
     tf::rocm::dense_decode_wave_impl<tf::rocm::DotBF16, 1, true>(a);
 }
+
+#include "nvfp4_wmma_controls.hpp"
+#include "muse_glimmer_controls.hpp"

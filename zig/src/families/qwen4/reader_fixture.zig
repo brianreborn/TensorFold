@@ -103,6 +103,14 @@ pub fn writeDir(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg
     try weights.walk(c, .causal, &sink, &p);
     return save(dir, io, a, sink.list.items, "model.safetensors");
 }
+/// As `write`, with `extra` tensors after the walked ones: names the walk leaves to another loader.
+pub fn writeExtra(tmp: std.testing.TmpDir, a: std.mem.Allocator, c: *const cfg.Config, extra: []const Item) !void {
+    var sink: Sink = .{ .a = a, .c = c, .broken = false };
+    var p: cfg.Problem = .{};
+    try weights.walk(c, .causal, &sink, &p);
+    try sink.list.appendSlice(a, extra);
+    return save(tmp.dir, std.testing.io, a, sink.list.items, "model.safetensors");
+}
 /// A routed pack with packed experts beside it and the MTP head's tensors in the same checkpoint.
 pub fn writeRouted(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg.Config, mtp: bool) !void {
     return writeRoutedValues(dir, io, a, c, mtp, false);
@@ -116,10 +124,20 @@ pub fn writeRoutedValues(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *
     return save(dir, io, a, sink.list.items, "model.safetensors");
 }
 /// The MTP head's tensors alone, with nonzero values, as a checkpoint of their own.
-pub fn writeMtp(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg.Config) !void {
+pub fn writeMtp(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, c: *const cfg.Config, half_hidden: bool) !void {
     var sink: Sink = .{ .a = a, .c = c, .broken = false, .nonzero = true };
     var p: cfg.Problem = .{};
     try weights.walkMtp(c, &sink, &p);
+    if (half_hidden) for (sink.list.items) |*item| {
+        if (!std.mem.eql(u8, item.name, "mtp.pre_fc_norm_hidden.weight")) continue;
+        const bytes = try a.alloc(u8, 2 * c.wide());
+        for (0..c.wide()) |i| {
+            const value: f16 = if (i % 2 == 0) -0.5 else 0.25;
+            std.mem.writeInt(u16, bytes[2 * i ..][0..2], @bitCast(value), .little);
+        }
+        item.dtype = "F16";
+        item.bytes = bytes;
+    };
     return save(dir, io, a, sink.list.items, "model.safetensors");
 }
 /// Every tensor the walk asks for in `ns`, nonzero values, the packed PLE table in `ple`'s storage.

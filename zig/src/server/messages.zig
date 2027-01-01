@@ -9,6 +9,9 @@ const audio = @import("audio.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 
+pub const max_tool_references = 64;
+pub const max_request_tool_references = 1024;
+
 const roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool" };
 
 fn isRole(role: ?Value) bool {
@@ -34,10 +37,12 @@ pub const Media = struct {
     native_deepseek: bool = false,
     images: bool = false,
     videos: bool = false,
+    video_unavailable: ?[]const u8 = null,
     pdfs: bool = false,
     audio: bool = false,
     image_type: []const u8 = "image_url", // the part type the template reads (Vision.part_type)
     max_images: u32 = 50,
+    image_bytes: pdf.ByteLimits = .{},
 
     pub fn of(v: ?api.Vision) Media {
         return ofVision(v, false);
@@ -91,6 +96,7 @@ fn imagePart(cx: *Cx, part: Value, kind: []const u8) errors.Refused!Value {
 const prompt_budget = @import("prompt_budget.zig");
 
 pub fn normalizeWith(cx: *Cx, messages: ?Value, late_system: []const u8, needs_user_after_tool: bool, media: Media) errors.Refused!Value {
+    var tool_references: usize = 0;
     try prompt_budget.check(cx, messages, late_system);
     const images = media.images;
     const list = messages orelse return cx.refuse("messages must be a non-empty list");
@@ -110,6 +116,7 @@ pub fn normalizeWith(cx: *Cx, messages: ?Value, late_system: []const u8, needs_u
             var text: std.ArrayList(u8) = .empty;
             var parts: std.ArrayList(Value) = .empty; // with images or in a tool result: text and other parts in order
             var has_reference = false;
+            var references: usize = 0;
             var has_image = false;
             const tool = std.mem.eql(u8, role.?.string, "tool");
             for (content.?.array, 0..) |part, part_index| {
@@ -120,10 +127,10 @@ pub fn normalizeWith(cx: *Cx, messages: ?Value, late_system: []const u8, needs_u
                     if (!std.mem.eql(u8, role.?.string, "user") and !std.mem.eql(u8, role.?.string, "tool")) return cx.refuse("image parts are accepted in user and tool messages only");
                     if (pdf.isPdfImagePart(part)) {
                         if (!media.pdfs) return cx.refuse(pdf.off_message);
-                        try pdf.expandPart(cx, part, media.image_type, media.max_images, &pdf_budget, &parts);
+                        try pdf.expandPart(cx, part, media.image_type, media.max_images, media.image_bytes, &pdf_budget, &parts);
                     } else {
                         const img_part = try imagePart(cx, part, media.image_type);
-                        try pdf.noteImagePart(cx, img_part, media.max_images, &pdf_budget);
+                        try pdf.noteImagePart(cx, img_part, media.max_images, media.image_bytes, &pdf_budget);
                         try parts.append(cx.a, img_part);
                     }
                     has_image = true;
@@ -132,7 +139,7 @@ pub fn normalizeWith(cx: *Cx, messages: ?Value, late_system: []const u8, needs_u
                 if (images and (std.mem.eql(u8, kind, "file") or std.mem.eql(u8, kind, "input_file"))) {
                     if (!std.mem.eql(u8, role.?.string, "user") and !std.mem.eql(u8, role.?.string, "tool")) return cx.refuse("file parts are accepted in user and tool messages only");
                     if (!media.pdfs) return cx.refuse(pdf.off_message);
-                    try pdf.expandPart(cx, part, media.image_type, media.max_images, &pdf_budget, &parts);
+                    try pdf.expandPart(cx, part, media.image_type, media.max_images, media.image_bytes, &pdf_budget, &parts);
                     has_image = true;
                     continue;
                 }
@@ -149,6 +156,10 @@ pub fn normalizeWith(cx: *Cx, messages: ?Value, late_system: []const u8, needs_u
                     continue;
                 }
                 if (tool and std.mem.eql(u8, kind, "tool_reference")) {
+                    references += 1;
+                    tool_references += 1;
+                    if (references > max_tool_references or tool_references > max_request_tool_references)
+                        return cx.refuse("too many tool references (64 per message, 1024 per request)");
                     const name = part.get("name") orelse Value.null;
                     if (name != .string or name.string.len == 0) return cx.refuse("a tool_reference part must name a tool");
                     const ref = try json.newObject(cx.a);
@@ -158,7 +169,10 @@ pub fn normalizeWith(cx: *Cx, messages: ?Value, late_system: []const u8, needs_u
                     has_reference = true;
                     continue;
                 }
-                if (!std.mem.eql(u8, kind, "text") or fields.hasMedia(part)) return cx.refuse(if (media.audio) "content parts must be text, input_audio or audio_url; image and video inputs are unsupported" else if (media.videos) "content parts must be text, image_url or video_url; audio is unsupported" else if (images) "content parts must be text or image_url; audio and video inputs are unsupported" else "this server accepts text parts only; image, audio and video inputs are unsupported");
+                if (!std.mem.eql(u8, kind, "text") or fields.hasMedia(part)) {
+                    if (media.video_unavailable) |why| if (std.mem.eql(u8, kind, "video_url")) return cx.refuse(why);
+                    return cx.refuse(if (media.audio) "content parts must be text, input_audio or audio_url; image and video inputs are unsupported" else if (media.videos) "content parts must be text, image_url or video_url; audio is unsupported" else if (images) "content parts must be text or image_url; audio and video inputs are unsupported" else "this server accepts text parts only; image, audio and video inputs are unsupported");
+                }
                 const t = part.get("text") orelse return cx.refuse("a text content part must contain a text string");
                 if (t != .string) return cx.refuse("a text content part must contain a text string");
                 if (media.native_deepseek and part_index > 0) try text.appendSlice(cx.a, "\n\n");
@@ -309,7 +323,7 @@ pub fn isTitleRequest(messages: Value, has_tools: bool) bool {
     if (has_tools or messages != .array or messages.array.len == 0) return false;
     const first = messages.array[0];
     const role = first.get("role") orelse return false;
-    if (role != .string or !std.mem.eql(u8, role.string, "system")) return false;
+    if (role != .string or (!std.mem.eql(u8, role.string, "system") and !std.mem.eql(u8, role.string, "developer"))) return false;
     var size: usize = 0;
     for (messages.array) |m| {
         const c = m.get("content");

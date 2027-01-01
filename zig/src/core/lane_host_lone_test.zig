@@ -15,6 +15,8 @@ const Box = struct {
     tokens: std.ArrayList(u32) = .empty,
     done: ?Reason = null,
     message: []const u8 = "",
+    engine: ?api.Engine = null, // read inside the finished event
+    status: api.Status = .{},
 
     fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
         const b: *Box = @ptrCast(@alignCast(ctx));
@@ -23,6 +25,8 @@ const Box = struct {
         switch (e.*) {
             .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
             .finished => |f| {
+                var contexts: [2]u32 = undefined;
+                if (b.engine) |x| x.status(&b.status, &contexts);
                 b.done = f.reason;
                 b.message = f.message;
             },
@@ -148,6 +152,7 @@ fn serveDriver(request: *const Request, resumes: bool, images: bool, plain: bool
     var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
     var lone: Lone = .{ .be = target.backend() };
     host.lone = .{ .ctx = &lone, .run = Lone.run, .resumes = resumes, .images = images, .plain = plain };
+    host.lone.?.min_budget = 4;
     try host.start();
     defer host.stop();
     var box: Box = .{};
@@ -184,6 +189,13 @@ test "a penalized stream stays in the lane core: no lone driver takes presence o
     const runs = try serve(&.{ .prompt = &prompt, .max_tokens = 24, .penalties = .{ .presence = 1.5, .frequency = 0.5 } }, true);
     try std.testing.expectEqual(@as(u32, 0), runs.opened);
     try std.testing.expectEqual(@as(u32, 0), runs.resumed);
+}
+
+test "a guarded stream whose thought opens with a header stays in the lane core" {
+    var request: Request = .{ .prompt = &prompt, .max_tokens = 24, .think_end = 98, .loop_guard = true };
+    try std.testing.expectEqual(@as(u32, 1), (try serve(&request, true)).opened);
+    request.think_prefix = &.{98};
+    try std.testing.expectEqual(@as(u32, 0), (try serve(&request, true)).opened);
 }
 
 test "a lone driver that takes plain streams opens one with drafts off" {
@@ -251,6 +263,44 @@ test "halt fails a request in the lone driver's prompt pass with the reason" {
     try std.testing.expectEqual(@as(usize, 0), box.tokens.items.len);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
     try std.testing.expectEqual(@as(u32, 1), releases.n);
+}
+
+test "a lone driver's error leaves its request out of the status its event reads" {
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    const Fails = struct {
+        be: lanes.backend.Backend,
+        engine: api.Engine,
+        before: api.Status = .{},
+        fn run(ctx: *anyopaque, s: *lanes.Stream, hooks: api.LoneHooks) anyerror!bool {
+            const l: *@This() = @ptrCast(@alignCast(ctx));
+            _ = try l.be.opening(gpa, s);
+            defer l.be.release(s);
+            hooks.committed(hooks.ctx);
+            var contexts: [2]u32 = undefined;
+            l.engine.status(&l.before, &contexts);
+            return error.GpuFailed;
+        }
+    };
+    var fails: Fails = .{ .be = target.backend(), .engine = host.engine() };
+    host.lone = .{ .ctx = &fails, .run = Fails.run };
+    try host.start();
+    defer host.stop();
+    var box: Box = .{ .engine = host.engine() };
+    defer box.tokens.deinit(gpa);
+    const request: Request = .{ .prompt = &prompt, .max_tokens = 24 };
+    try host.engine().submit(1, &request, .{ .ctx = &box, .event = Box.event });
+    try std.testing.expectEqual(Reason.failed, box.wait());
+    try std.testing.expectEqual(@as(u32, 1), fails.before.running);
+    try std.testing.expectEqual(@as(usize, 1), fails.before.streams);
+    try std.testing.expectEqual(@as(u32, 0), box.status.running);
+    try std.testing.expectEqual(@as(usize, 0), box.status.streams);
 }
 
 test "the lone driver's image opt-out keeps both opening and reclaim on the lane core" {

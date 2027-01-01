@@ -9,6 +9,17 @@ const q4 = @import("cuda_q4.zig");
 
 const prefix = "model.language_model.";
 
+/// Whether its own MTP layer loads; outside TFQ3 a mul1 (FITQ 2.0) head is EXL3, which `draft` refuses.
+pub fn local(c: *const @import("config.zig").Config, tfq3: bool) bool {
+    return c.mtp > 0 and (tfq3 or !c.exl3_mul1);
+}
+
+/// The engine's MTP part: none without drafts or a layer to draft with, a drafter's head, else the local MTP layer.
+pub fn mode(c: *const @import("config.zig").Config, tfq3: bool, drafts: bool, drafter: bool) weights.MtpLoad {
+    if (!drafts or !(drafter or local(c, tfq3))) return .none;
+    return if (drafter) .draft_only else .full;
+}
+
 /// weights.load's MTPW: layer `layers` as plain DSA + MoE, norms, eh_proj, draft head from the rank's head rows.
 pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
     const c = &L.w.config;
@@ -51,7 +62,7 @@ pub fn draft(L: anytype, head_ck: *core.Checkpoint) !@import("cuda_tfq3.zig").Dr
             wide = try formats.mxfp8.wideRows(L.d, L.gpa, head_ck, "lm_head", L.w.share.vocab.lo, L.w.share.vocab.hi);
             break :r wide.?.ptr;
         },
-        .exl3, .exl3_pair, .fp8g, .tfq3, .tfq3_pair, .tfq5, .tfq5_pair => return error.UnreadableFormat, // weights.load reads a head as bf16, MXFP8, TFQ3, or TFQ5
+        .exl3, .exl3_pair, .exl3_beside, .fp8g, .tfq3, .tfq3_pair, .tfq5, .tfq5_pair, .tfq6 => return error.UnreadableFormat, // weights.load reads a head as bf16, MXFP8, TFQ3, or TFQ5
     };
     try quant.q4(qk, L.stream, rows, n, k, raw[0].ptr, raw[1].ptr, raw[2].ptr);
     var tiled: [3]u64 = undefined;
@@ -62,6 +73,17 @@ pub fn draft(L: anytype, head_ck: *core.Checkpoint) !@import("cuda_tfq3.zig").Dr
     try q4.pack(tk, L.stream, raw[0].ptr, raw[1].ptr, raw[2].ptr, quantized);
     try L.stream.synchronize();
     return .{ .q4 = quantized };
+}
+
+test "Weights.draftHead serves standalone draft_head without loading MTP layer weights" {
+    const c: @import("config.zig").Config = .{};
+    var w: weights.Weights = .{ .gpa = std.testing.allocator, .config = c, .share = try @import("cuda_shard.zig").Share.of(&c, 0, 1) };
+    try std.testing.expect(w.draftHead() == null);
+    w.draft_head = .{ .bf16 = .{ .w = 0x1000, .n = 77440, .k = 4096 } };
+    try std.testing.expectEqual(@as(usize, 77440), w.draftHead().?.outputs());
+    w.draft_head = null;
+    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = 0, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x2000, .n = 154880, .k = 4096 } } };
+    try std.testing.expectEqual(@as(usize, 154880), w.draftHead().?.outputs());
 }
 
 test {

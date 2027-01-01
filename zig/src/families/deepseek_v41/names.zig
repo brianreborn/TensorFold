@@ -81,9 +81,10 @@ pub fn plainOf(spec: GroupSpec) ?NativeSpec {
         .comp_wgate => "attn.compressor.wgate.weight",
         .ix_wk => "attn.indexer.wk.weight",
         .ix_wq_b => "attn.indexer.wq_b.weight",
+        .engram_wkv => "engram.wkv.weight",
         else => return null,
     };
-    // `.half` is the indexer weights_proj's own storage rule: bf16 or fp16 in the pack, bf16 values in the forward
+    // `.half`: bf16 or fp16 in the pack; named.zig's rule for each suffix gives the values the forward holds
     return NativeSpec.m(suffix, .half, spec.n, spec.k);
 }
 
@@ -259,6 +260,7 @@ pub const dspark_main_proj = "main_proj";
 pub fn ignored(name: []const u8, has: anytype) bool {
     for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| if (std.mem.startsWith(u8, name, p)) return true;
     if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl")) return true;
+    if (std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
     if (std.mem.endsWith(u8, name, ".weight")) {
         var buf: [256]u8 = undefined;
         const base = name[0 .. name.len - ".weight".len];
@@ -309,4 +311,25 @@ test "natives and the ignore list" {
     try testing.expect(ignored("layers.9.ffn.gate.bias_vl", Has{}));
     try testing.expect(Store.half.accepts(.f16) and !Store.f32.accepts(.bf16));
     try testing.expect(Store.bias.accepts(.f16) and Store.bias.accepts(.bf16) and !Store.f32.accepts(.f16));
+}
+
+/// Alternate DSpark Markov head stem used by some EXL3 packs (`markov_w1`/`markov_w2` for `embed`/`head`).
+pub fn dsparkAlias(stem: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, stem, "markov_head.embed")) return "markov_head.markov_w1";
+    if (std.mem.eql(u8, stem, "markov_head.head")) return "markov_head.markov_w2";
+    return null;
+}
+
+test "ignored skips compressor.ape and dsparkAlias maps markov_w1/w2" {
+    const Has = struct {
+        pub fn has(_: @This(), _: []const u8) bool {
+            return false;
+        }
+    };
+    try std.testing.expect(ignored("model.layers.2.attn.compressor.ape", Has{}));
+    try std.testing.expect(!ignored("model.layers.2.attn.indexer.compressor.ape", Has{}));
+    try std.testing.expect(!ignored("model.layers.2.attn.compressor.wkv.weight", Has{}));
+    try std.testing.expectEqualStrings("markov_head.markov_w1", dsparkAlias("markov_head.embed").?);
+    try std.testing.expectEqualStrings("markov_head.markov_w2", dsparkAlias("markov_head.head").?);
+    try std.testing.expect(dsparkAlias("main_proj") == null);
 }

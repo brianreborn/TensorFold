@@ -57,7 +57,12 @@ pub fn begin(e: *Engine, prompt: []const u32, from: usize, head: ?*Head) !void {
     if (prompt.len == 0) return error.EmptyPrompt;
     if (from >= prompt.len) return error.BadReuse;
     if (prompt.len + state.max_rows > e.cap()) return error.ContextFull;
-    for (prompt) |id| if (id >= e.c.vocab) return error.TokenOutsideVocabulary; // chunks and head embed them unchecked
+    // a speech prompt's <|audio|> placeholders lie past the token table inside active audio spans (cuda_audio.zig)
+    if (e.audio) |a| {
+        for (prompt[from..], from..) |id, pos| if (id >= e.c.vocab and !a.covers(pos)) return error.TokenOutsideVocabulary;
+    } else {
+        for (prompt) |id| if (id >= e.c.vocab) return error.TokenOutsideVocabulary;
+    }
     if (from == 0) {
         if (e.usage) |u| u.trace.restore(0, .{});
         try e.reset();
@@ -197,6 +202,7 @@ fn arm(e: *Engine, k: Keep, s: usize, end: usize) void {
 /// Whole chunks a prompt call runs as staggered segments from here on; their streams and scratch are made now.
 pub fn setSegments(e: *Engine, n: usize) !void {
     if (n < 1 or n > segs.MAX) return error.BadSegments;
+    if (e.k.tfq6 != null) if (@import("cuda_tfq6.zig").refusal(&e.c, n)) |err| return err;
     e.segments = n;
     if (n > 1) _ = try e.segmentSet();
 }

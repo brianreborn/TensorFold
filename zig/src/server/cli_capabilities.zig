@@ -3,6 +3,11 @@ const std = @import("std");
 const api = @import("engine_api");
 const cli = @import("cli.zig");
 
+/// FITQ 2.0 container contract advertised by `capabilities --json` (verified against `core.fitq.v2`).
+pub const fitq2_manifest_version: u32 = 2;
+pub const fitq2_tile_order = "input_major";
+pub const fitq2_required_features: []const []const u8 = &.{};
+
 /// What ``capabilities --json`` reports about the engine side: its version, chip, backends and families.
 pub const Engines = struct {
     version: []const u8,
@@ -76,6 +81,8 @@ pub fn capabilitiesFor(w: *std.Io.Writer, e: Engines, steers: bool) !void {
     try std.json.Stringify.value(@import("token_stream.zig").versions, .{}, w);
     try w.writeAll(", \"tfq3_row_signs\": ");
     try std.json.Stringify.value(.{ .magic = "TRS1", .offset = 32, .absolute = 1, .unmarked = 0, .glm_nonmoe_unmarked_max_rows = 16384, .refusal_scope = "glm.nonmoe.tffpw" }, .{}, w);
+    try w.writeAll(", \"fitq2\": ");
+    try std.json.Stringify.value(.{ .manifest_version = fitq2_manifest_version, .tile_order = fitq2_tile_order, .required_features = fitq2_required_features }, .{}, w);
     if (e.p2p) |p| try w.print(", \"p2p\": {s}", .{p});
     try w.writeAll("}\n");
 }
@@ -115,6 +122,18 @@ test "capability audit: environment declares every variable serve reads" {
     }
     const direct = [_][]const u8{ "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" };
     for (direct) |name| try std.testing.expect(declaredEnv(name));
+}
+
+test "capability audit: environment names the strict input limits switch, and every entry is a variable name" {
+    try std.testing.expect(declaredEnv(@import("resource_limits").switch_name));
+    for (cli.env) |name| {
+        try std.testing.expect(name.len > 0);
+        for (name) |c| try std.testing.expect(std.ascii.isUpper(c) or std.ascii.isDigit(c) or c == '_');
+    }
+}
+
+test "capability audit: environment lists each variable once" {
+    for (cli.env, 0..) |name, i| for (cli.env[i + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, name, other));
 }
 
 test "capability audit: decision-only formats are listed apart from the formats a family chats in" {
@@ -194,4 +213,20 @@ test "TFQ3 row signs: capabilities describe ABSOLUTE and the unmarked row limit"
     try std.testing.expectEqualStrings("glm.nonmoe.tffpw", decl.object.get("refusal_scope").?.string);
     try std.testing.expectEqual(@as(i64, 1), decl.object.get("absolute").?.integer);
     try std.testing.expectEqual(@as(i64, 16384), decl.object.get("glm_nonmoe_unmarked_max_rows").?.integer);
+}
+
+test "FITQ 2.0: capabilities match core.fitq.v2 manifest version, tile order and supported required_features" {
+    const fitq2 = @import("core").fitq.v2;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try capabilities(&out.writer, .{ .version = "test" });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const decl = parsed.value.object.get("fitq2") orelse return error.MissingFitq2Capabilities;
+    try std.testing.expectEqual(@as(i64, fitq2.manifest_version), decl.object.get("manifest_version").?.integer);
+    try std.testing.expectEqualStrings(fitq2.expected_tile_order, decl.object.get("tile_order").?.string);
+    const feats = decl.object.get("required_features").?.array.items;
+    try std.testing.expectEqual(fitq2.supported_required_features.len, feats.len);
+    for (fitq2.supported_required_features, feats) |want, got| try std.testing.expectEqualStrings(want, got.string);
+    try std.testing.expect(!fitq2.supportsRequiredFeature("output_mask"));
 }

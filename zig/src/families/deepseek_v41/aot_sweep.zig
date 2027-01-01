@@ -8,6 +8,50 @@ const Config = @import("config.zig").Config;
 
 const max_workers = 8;
 
+/// Every rank's shapes in one list: one kit serves them all, and at three ranks the 16-head rank's differ.
+pub fn everyRank(gpa: std.mem.Allocator, n: *aot_needs.Needs, cfg: *const Config, tables: []const block.Widths, sv: aot_needs.Served, log: *std.Io.Writer) !void {
+    var sr = sv;
+    sr.o.rank = 0;
+    while (sr.o.rank < sv.o.world) : (sr.o.rank += 1) for (tables) |*t| try aot_needs.enumerate(gpa, n, cfg, t, sr, log);
+}
+
+/// Runs `emitReplay(..., .decoder)` for short row counts `1..<max_rows`.
+pub fn sweepReplayShort(
+    gpa: std.mem.Allocator,
+    n: *aot_needs.Needs,
+    cfg: *const Config,
+    w: *const block.Widths,
+    o: block.Options,
+    dec_layers: []const u32,
+    limit: i64,
+) !void {
+    var m: i64 = 1;
+    while (m < limit) : (m += 1) {
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+        _ = try n.program(try block_prefill.emitReplay(pa.allocator(), cfg, w, o, dec_layers, m, 0, .decoder));
+    }
+}
+
+/// Runs `emitCone` and records every Triton launch for `rows` in `1..=max_rows` on decoder layers.
+pub fn sweepCone(
+    gpa: std.mem.Allocator,
+    n: *aot_needs.Needs,
+    cfg: *const Config,
+    w: *const block.Widths,
+    o: block.Options,
+    dec_layers: []const u32,
+    s0: i64,
+    max_rows: i64,
+) !void {
+    var rows: i64 = 1;
+    while (rows <= max_rows) : (rows += 1) {
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+        _ = try n.program(try block_prefill.emitCone(pa.allocator(), cfg, w, o, dec_layers, rows, s0, s0));
+    }
+}
+
 /// Runs `emitPrefill` and records every Triton launch for `rows` in `1..=max_rows`, merging deterministically.
 pub fn sweepPrefill(
     n: *aot_needs.Needs,

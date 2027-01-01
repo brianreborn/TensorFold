@@ -4,6 +4,8 @@ const std = @import("std");
 test {
     _ = @import("config.zig");
     _ = @import("config_test.zig");
+    _ = @import("llada3_test.zig");
+    _ = @import("llada3_correction.zig");
     _ = @import("names.zig");
     _ = @import("names_test.zig");
     _ = @import("tiny_test.zig");
@@ -12,6 +14,8 @@ test {
     _ = @import("kda.zig");
     _ = @import("mla.zig");
     _ = @import("mla_rope_test.zig");
+    _ = @import("native_dspark_config.zig");
+    _ = @import("tfq6_pack.zig");
 }
 
 test "the float64 oracle handles tiny's null SwiGLU lists" {

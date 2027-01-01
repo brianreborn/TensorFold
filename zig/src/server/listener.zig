@@ -1,4 +1,4 @@
-//! The listening socket: SO_REUSEADDR only (never REUSEPORT, so a second server on the port fails), backlog 128.
+//! Reserve and activate TCP and Unix stream sockets with a backlog of 128.
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("sys");
@@ -6,7 +6,10 @@ const posix = platform.posix;
 const net = std.Io.net;
 const log = @import("log.zig");
 const file_meta = @import("file_meta.zig").meta;
+const boot = @import("profile").boot_profile;
 const Threaded = std.Io.Threaded;
+const cloexec = if (builtin.os.tag.isDarwin()) 0 else posix.SOCK.CLOEXEC;
+const backlog = 128;
 
 /// The run has said once that accepts ran out of descriptors; a successful accept arms it again.
 var nofile_logged = std.atomic.Value(bool).init(false);
@@ -20,24 +23,79 @@ pub const Listener = struct {
     inherited: bool = false,
     /// The process that passed an inherited socket, read once when it is taken: the only one it serves.
     parent: i32 = 0,
+    needs_listen: bool = false,
 
     pub fn open(address: net.IpAddress) !Listener {
+        const binding = boot.span(.server_bind);
+        defer binding.end();
+        const listener = try bindTcp(address, true);
+        errdefer listener.close();
+        try startListening(listener.fd);
+        return listener;
+    }
+
+    pub fn reserve(address: net.IpAddress) !Listener {
+        const binding = boot.span(.server_bind);
+        defer binding.end();
+        var listener = bindTcp(address, false) catch |err| retry: {
+            if (platform.windows or address.getPort() == 0 or err != error.AddressInUse) return err;
+            break :retry try reserveReusing(address);
+        };
+        listener.needs_listen = true;
+        return listener;
+    }
+
+    fn reserveReusing(address: net.IpAddress) !Listener {
+        // A previous listener's TIME_WAIT connections may need SO_REUSEADDR for this bind.
+        const bound = try bindTcp(address, true);
+        errdefer bound.close();
+        try setReuseAddress(bound.fd, 0);
+        if (builtin.os.tag == .linux) {
+            // If the port emptied before the retry, Linux can still cache the reusable binding.
+            if (bindTcp(address, true)) |duplicate| {
+                duplicate.close();
+                return error.AddressInUse;
+            } else |err| if (err != error.AddressInUse) return err;
+        }
+        return bound;
+    }
+
+    pub fn activate(l: *Listener) !void {
+        if (!l.needs_listen) return;
+        if (!platform.windows and l.unix_path == null) try setReuseAddress(l.fd, 1);
+        try startListening(l.fd);
+        l.needs_listen = false;
+    }
+
+    fn startListening(fd: posix.socket_t) error{ListenFailed}!void {
+        if (posix.errno(posix.system.listen(fd, backlog)) != .SUCCESS) return error.ListenFailed;
+    }
+
+    fn setReuseAddress(fd: posix.socket_t, value: c_int) !void {
+        try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&value));
+    }
+
+    fn bindTcp(address: net.IpAddress, reuse_address: bool) !Listener {
         var storage: Threaded.PosixAddress = undefined;
         const len = Threaded.addressToPosix(&address, &storage);
         const family: u32 = if (address == .ip4) posix.AF.INET else posix.AF.INET6;
-        const rc = posix.system.socket(family, posix.SOCK.STREAM, 0);
+        const rc = posix.system.socket(family, posix.SOCK.STREAM | cloexec, 0);
         if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
         const fd: posix.socket_t = @intCast(rc);
         errdefer _ = posix.system.close(fd);
-        const one: c_int = 1;
-        try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one));
+        if (builtin.os.tag.isDarwin() and !setCloseOnExec(fd)) return error.SocketFailed;
+        if (comptime platform.windows) {
+            const one: c_int = 1;
+            try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.EXCLUSIVEADDRUSE, std.mem.asBytes(&one));
+        } else if (reuse_address) {
+            try setReuseAddress(fd, 1);
+        }
         switch (posix.errno(posix.system.bind(fd, &storage.any, len))) {
             .SUCCESS => {},
             .ADDRINUSE => return error.AddressInUse,
             .ACCES => return error.AccessDenied,
             else => return error.BindFailed,
         }
-        if (posix.errno(posix.system.listen(fd, 128)) != .SUCCESS) return error.ListenFailed;
         return .{ .fd = fd };
     }
 
@@ -45,7 +103,17 @@ pub const Listener = struct {
 
     /// An owner-only Unix socket; refuses an existing path and a parent others can write to unless sticky.
     pub fn openUnix(path: [:0]const u8) UnixError!Listener {
+        var listener = try reserveUnix(path);
+        errdefer listener.close();
+        try startListening(listener.fd);
+        listener.needs_listen = false;
+        return listener;
+    }
+
+    pub fn reserveUnix(path: [:0]const u8) UnixError!Listener {
         if (comptime platform.windows) return error.Unsupported;
+        const binding = boot.span(.server_bind);
+        defer binding.end();
         const c = platform.c;
         var addr: c.sockaddr.un = .{ .path = undefined };
         if (path.len == 0 or path.len >= addr.path.len) return error.NameTooLong;
@@ -55,9 +123,10 @@ pub const Listener = struct {
         const dir = try std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{std.fs.path.dirnamePosix(path) orelse "."}, 0);
         const parent = file_meta(-1, dir) orelse return error.NoParentDirectory;
         if (parent.mode & 0o022 != 0 and parent.mode & 0o1000 == 0) return error.ParentWritableByOthers; // 0o1000: sticky
-        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | cloexec, 0);
         if (fd < 0) return error.SocketFailed;
         errdefer _ = c.close(fd);
+        if (builtin.os.tag.isDarwin() and !setCloseOnExec(fd)) return error.SocketFailed;
         switch (posix.errno(c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)))) {
             .SUCCESS => {},
             .ADDRINUSE => return error.PathExists,
@@ -68,8 +137,7 @@ pub const Listener = struct {
         // Set before listen: no one can connect while the socket still has the default mode.
         if (c.chmod(path, 0o600) != 0) return error.AccessDenied;
         const file = fileId(path) orelse return error.BindFailed;
-        if (c.listen(fd, 128) != 0) return error.ListenFailed;
-        return .{ .fd = fd, .unix_path = path, .unix_file = file };
+        return .{ .fd = fd, .unix_path = path, .unix_file = file, .needs_listen = true };
     }
 
     pub const InheritError = error{ Unsupported, NotOpen, NotSocket, NotUnix, NotBound, NotStream, CannotListen };
@@ -89,9 +157,19 @@ pub const Listener = struct {
         if (value != c.SOCK.STREAM) return error.NotStream;
         if (!named(std.mem.asBytes(&storage)[0..@min(size, @sizeOf(Threaded.PosixAddress))])) return error.NotBound;
         // macOS cannot read SO_ACCEPTCONN; on a bound socket listen sets only the backlog, or starts it listening
-        if (c.listen(fd, 128) != 0) return error.CannotListen;
+        if (c.listen(fd, backlog) != 0) return error.CannotListen;
         _ = c.fcntl(fd, c.F.SETFD, flags | c.FD_CLOEXEC);
         return .{ .fd = fd, .inherited = true, .parent = parentPid() };
+    }
+
+    /// Clears FD_CLOEXEC on an inherited socket, right before the exec whose replacement serves it by number.
+    pub fn keepAcrossExec(l: Listener) void {
+        if (!l.inherited) return;
+        if (comptime platform.windows) return;
+        const c = platform.c;
+        const flags = c.fcntl(l.fd, c.F.GETFD);
+        if (flags < 0) return;
+        _ = c.fcntl(l.fd, c.F.SETFD, flags & ~@as(c_int, c.FD_CLOEXEC));
     }
 
     /// Whether the process that passed an inherited socket lives: its exit reparents this one, so getppid changes.
@@ -145,12 +223,11 @@ pub const Listener = struct {
                         log.line("refused a Unix socket connection from another user", .{});
                         continue;
                     }
-                    const one: c_int = 1;
-                    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch |err| {
+                    // macOS hands over a stream its peer already reset, with no address or refusing options: dropped.
+                    if (len == 0 or !noDelay(fd)) {
                         _ = posix.system.close(fd);
-                        log.line("could not configure accepted TCP connection: {s}", .{@errorName(err)});
                         continue;
-                    };
+                    }
                     nofile_logged.store(false, .release);
                     return .{ .fd = fd, .peer = Threaded.addressFromPosix(&storage) };
                 },
@@ -175,6 +252,11 @@ pub const Listener = struct {
         };
     }
 };
+
+fn setCloseOnExec(fd: posix.socket_t) bool {
+    const c = platform.c;
+    return c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) == 0;
+}
 
 /// A path's device and inode.
 fn fileId(path: [:0]const u8) ?[2]u64 {
@@ -228,6 +310,16 @@ fn peerPid(fd: posix.socket_t) ?i32 {
     return if (std.c.getsockopt(fd, 0, 2, &pid, &len) == 0) pid else null; // SOL_LOCAL, LOCAL_PEERPID
 }
 extern "c" fn getpeereid(fd: c_int, uid: *std.c.uid_t, gid: *std.c.gid_t) c_int;
+
+/// Sets TCP_NODELAY by the raw call off Windows: after a reset macOS answers EINVAL, which std.posix calls unreachable.
+fn noDelay(fd: posix.socket_t) bool {
+    const one: c_int = 1;
+    if (comptime platform.windows) {
+        posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch return false;
+        return true;
+    }
+    return posix.errno(posix.system.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one).ptr, @sizeOf(c_int))) == .SUCCESS;
+}
 
 /// Whether this failure is the burst's first descriptor exhaustion (EMFILE, ENFILE): one log line per burst.
 fn firstNofile(e: posix.E) bool {
@@ -311,6 +403,46 @@ test "accepted IPv4 and IPv6 TCP streams disable Nagle for incremental responses
     }
 }
 
+test "security: a TCP stream its peer reset before accept is dropped, and the next client is served" {
+    if (platform.windows) return error.SkipZigTest; // sys wraps no SO_LINGER on Windows
+    for ([_]net.IpAddress{ .{ .ip4 = .loopback(0) }, .{ .ip6 = .loopback(0) } }) |address| {
+        const listener = try Listener.open(address);
+        defer listener.close();
+        const gone = try connectTo(listener, address);
+        const reset: posix.linger = .{ .onoff = 1, .linger = 0 }; // close then sends a reset, not an orderly end
+        if (posix.errno(posix.system.setsockopt(gone, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&reset).ptr, @sizeOf(posix.linger))) != .SUCCESS) return error.SocketFailed;
+        _ = posix.system.close(gone);
+        std.Io.sleep(log.io(), .fromMilliseconds(20), .awake) catch {};
+        const client = try connectTo(listener, address);
+        defer _ = posix.system.close(client);
+        var local: Threaded.PosixAddress = undefined;
+        var size: posix.socklen_t = @sizeOf(Threaded.PosixAddress);
+        if (posix.errno(posix.system.getsockname(client, &local.any, &size)) != .SUCCESS) return error.SocketFailed;
+        const port = Threaded.addressFromPosix(&local).getPort();
+        // macOS hands the reset stream to accept and refuses its options; Linux serves it until its first read
+        var accepted = acceptWithin(listener, 2000) orelse return error.AcceptFailed;
+        if (accepted.peer.getPort() != port) {
+            _ = posix.system.close(accepted.fd);
+            accepted = acceptWithin(listener, 2000) orelse return error.AcceptFailed;
+        }
+        defer _ = posix.system.close(accepted.fd);
+        try std.testing.expectEqual(port, accepted.peer.getPort());
+    }
+}
+
+/// A client stream connected to a loopback listener of `address`'s family.
+fn connectTo(listener: Listener, address: net.IpAddress) !posix.socket_t {
+    const rc = posix.system.socket(if (address == .ip4) posix.AF.INET else posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer _ = posix.system.close(fd);
+    const peer: net.IpAddress = if (address == .ip4) .{ .ip4 = .loopback(listener.port()) } else .{ .ip6 = .loopback(listener.port()) };
+    var storage: Threaded.PosixAddress = undefined;
+    const len = Threaded.addressToPosix(&peer, &storage);
+    if (posix.errno(posix.system.connect(fd, &storage.any, len)) != .SUCCESS) return error.ConnectFailed;
+    return fd;
+}
+
 fn acceptWithin(listener: Listener, timeout_ms: u32) ?Listener.Accepted {
     const Watchdog = struct {
         stop: std.atomic.Value(bool) = .init(false),
@@ -337,6 +469,22 @@ test "the accepted-stream test stops when no usable connection arrives" {
     const listener = try Listener.open(.{ .ip4 = .loopback(0) });
     defer listener.close();
     try std.testing.expect(acceptWithin(listener, 20) == null);
+}
+
+test "serve reservation: Linux rejects a reusable retry if the previous owner has closed" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const prior = try Listener.open(.{ .ip4 = .loopback(0) });
+    const address = prior.boundAddress().?;
+    prior.close();
+    const reserved = Listener.reserveReusing(address) catch |err| {
+        try std.testing.expectEqual(error.AddressInUse, err);
+        return;
+    };
+    defer reserved.close();
+    if (Listener.bindTcp(address, true)) |duplicate| {
+        duplicate.close();
+        return error.ReusableReservation;
+    } else |err| try std.testing.expectEqual(error.AddressInUse, err);
 }
 
 test "a Unix socket listener is owner-only, accepts its owner, refuses an existing path and removes only its own path" {

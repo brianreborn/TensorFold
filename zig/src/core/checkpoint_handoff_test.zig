@@ -98,6 +98,21 @@ test "refused: a shard's header runs past its file" {
     try std.testing.expectError(error.BadHeader, c.id("header"));
 }
 
+test "refused: a config.json nested deeper than the 64 levels its digest walks" {
+    const io = std.testing.io;
+    var c: Case = .init();
+    defer c.deinit();
+    var buf: [8 + head.len + 4096]u8 = undefined;
+    var d = try c.tmp.dir.createDirPathOpen(io, "nested", .{});
+    defer d.close(io);
+    const open: [65]u8 = @splat('[');
+    const close: [65]u8 = @splat(']');
+    const text = try std.mem.concat(c.arena.allocator(), u8, &.{ "{\"hidden_size\": 8, \"nested\": ", &open, &close, "}" });
+    try d.writeFile(io, .{ .sub_path = "config.json", .data = text });
+    try d.writeFile(io, .{ .sub_path = "model.safetensors", .data = shard(&buf, null) });
+    try std.testing.expectError(error.BadConfig, c.id("nested"));
+}
+
 test "refused: a Hugging Face shard one byte away from the sha256 its blob is named by" {
     const io = std.testing.io;
     var c: Case = .init();
@@ -132,6 +147,33 @@ fn replace(io: Io, tmp: std.testing.TmpDir, sub: []const u8) !void {
     defer d.close(io);
     try d.writeFile(io, .{ .sub_path = "model.safetensors.new", .data = shard(&buf, 2049) });
     try Io.Dir.rename(d, "model.safetensors.new", d, "model.safetensors", io);
+}
+
+test "boot profile: a checkpoint opened whole, one tensor at a time or bound is each a weights_map span" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const boot = @import("profile").boot_profile;
+    const Checkpoint = @import("checkpoint.zig").Checkpoint;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var c: Case = .init();
+    defer c.deinit();
+    try checkpoint(io, c.tmp.dir, "a", null);
+    const dir = try pathOf(c.arena.allocator(), c.tmp, "a");
+    var bound = try Bound.stamp(gpa, io, dir);
+    defer bound.deinit();
+    for (0..3) |way| {
+        boot.enable(io, Io.Clock.awake.now(io).toNanoseconds());
+        defer boot.disable();
+        var ck = switch (way) {
+            0 => try Checkpoint.openModel(gpa, io, dir),
+            1 => try Checkpoint.openModelLazy(gpa, io, dir),
+            else => try Checkpoint.openModelBound(gpa, io, &bound),
+        };
+        defer ck.close();
+        const mapped = boot.ready().?.phases.get(.weights_map);
+        try std.testing.expectEqual(@as(u32, 1), mapped.calls);
+        try std.testing.expectEqual(@as(u32, 0), mapped.open);
+    }
 }
 
 test "producer order A->B->A: openModelBound maps A, directory swap refuses bound.name, restore matches A" {

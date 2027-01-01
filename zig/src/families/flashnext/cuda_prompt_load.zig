@@ -286,7 +286,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, pack_idx_fn: ?cuda.Function, base: []const u8, linear: bool, with_ple: bool, world: usize, rank: usize, pocket: ?*Pocket) !Layer {
             // decided before any view is held: deciding maps layer 0's shard
-            const heads = try dense_split.heads(store, world);
+            const on_volta = world == 4 and (try driver.currentCapability()) == 70;
+            const heads = try dense_split.headsOn(store, world, on_volta);
             const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(dims, world, rank) else null;
             // the rank's place among the heads' holders: 0 when one rank holds them all
             const at: usize = if (cut != null) rank else 0;
@@ -447,7 +448,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 native_experts = try @import("cuda_tfq3.zig").NS(S).loadMixedRank(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").NS(S).expectedLayer(root), world, rank, cut != null);
             } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.trellis", .{mlp_root}))) {
                 native_experts = try @import("cuda_exl3.zig").NS(S).loadMixedRank(gpa, driver, store, mlp_root, world, rank, cut != null);
-            } else if (fused_bf16 or store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root}))) {
+            } else if (fused_bf16 or store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root})) or
+                store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.qweight", .{mlp_root})))
+            {
                 native_experts = try mixed.load(gpa, driver, stream.*, store, mlp_root, world, rank, cut != null, fused_bf16);
             } else {
                 if (world != 1 or rank != 0) return error.UnsupportedQuantization;

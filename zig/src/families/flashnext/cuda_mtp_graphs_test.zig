@@ -97,6 +97,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             out: Buf = .{ .ptr = 0x2000_0000 },
             dlogits: Buf = .{ .ptr = 0x2100_0000 },
             saved: Buf = .{ .ptr = 0x2200_0000 },
+            saved_tail: u64 = 0x2200_1000,
+            saved_nrow: u64 = 0x2200_2000,
             keep: parts.Keep = .{},
         };
 
@@ -349,7 +351,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var gen = q;
             gen.gen += 1;
             try expectMoved(base, wg.RollbackKey.init(&gen, &d, 2, &s));
-            const drafts: [4]Draft = .{ .{ .gen = 2, .keep = d.keep }, .{ .saved = .{ .ptr = 0x2200_0100 }, .keep = d.keep }, kept(d, 0x8000_0100, 0x8100_0000), kept(d, 0x8000_0000, 0x8100_0100) };
+            const drafts: [6]Draft = .{
+                .{ .gen = 2, .keep = d.keep },
+                .{ .saved = .{ .ptr = 0x2200_0100 }, .keep = d.keep },
+                .{ .saved_tail = 0x2200_1100, .keep = d.keep },
+                .{ .saved_nrow = 0x2200_2100, .keep = d.keep },
+                kept(d, 0x8000_0100, 0x8100_0000),
+                kept(d, 0x8000_0000, 0x8100_0100),
+            };
             for (&drafts) |*x| try expectMoved(base, wg.RollbackKey.init(&q, x, 2, &s));
             var other_s = s;
             other_s.h += 0x100;
@@ -362,6 +371,91 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             x.keep.layers[0].proj = proj;
             x.keep.layers[0].hist = hist;
             return x;
+        }
+
+        test "rank graphs: Piece.run restores pp.rows on eager fallback after a last-piece capture failure" {
+            const FakePass = struct {
+                s: *parts.Scratch,
+                rows: usize = 3,
+                pending: ?usize = null,
+                out_slices: usize = 1,
+                attn_rows: usize = 0,
+                pub fn lane(_: *@This(), _: u64, _: u64, _: anytype, _: u64, _: u64, _: usize, _: usize) !usize {
+                    return 1;
+                }
+                pub fn sumSlices(_: *@This(), _: u64, _: u64, _: bool, _: usize, _: usize) !void {}
+                pub fn writeback(_: *@This(), _: usize, _: usize) !void {}
+                pub fn readout(_: *@This(), _: anytype, _: usize, _: usize) !void {}
+                pub fn attnBlock(self: *@This(), _: anytype, _: usize) !void {
+                    self.attn_rows = self.rows;
+                }
+                pub fn attnBlockCache(_: *@This(), _: anytype, _: usize) !void {}
+                pub fn moeBlock(_: *@This(), _: anytype) !void {}
+                pub fn copy(_: *@This(), _: u64, _: u64, _: usize) !void {}
+            };
+            const FakeTri = struct {
+                pub fn embedDense(_: @This(), _: u64, _: u64, _: u64, _: usize, _: usize, _: usize) !void {}
+                pub fn embed(_: @This(), _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize) !void {}
+                pub fn rmsnorm(_: @This(), _: u64, _: u64, _: u64, _: u64, _: f32, _: usize, _: usize, _: usize, _: usize) !void {}
+                pub fn addStreams(_: @This(), _: u64, _: u64, _: u64, _: usize, _: usize, _: usize) !void {}
+                pub fn hcWriteback(_: @This(), _: u64, _: u64, _: u64, _: u64, _: []const u8, _: u64, _: u64, _: []const u8, _: u64, _: []const u8, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) !void {}
+            };
+            const FakeHead = struct {
+                norm_e: Buf = .{ .ptr = 1 },
+                norm_h: Buf = .{ .ptr = 2 },
+                fc_e: u8 = 0,
+                fc_h: u8 = 0,
+                layer: struct { attn_hc: u8 = 0, mlp_hc: u8 = 0 } = .{},
+                mixer: u8 = 0,
+                pub fn project(_: @This(), _: anytype, _: u64, _: u64, _: u64, _: usize) !void {}
+            };
+            const FakeEng = struct {
+                table: struct { dense: bool = true, w: Buf = .{ .ptr = 1 }, s: Buf = .{ .ptr = 0 }, b: Buf = .{ .ptr = 0 } } = .{},
+                stream: *const cuda.Stream,
+            };
+            var dr: cuda.Driver = undefined;
+            const st: cuda.Stream = .{ .d = &dr, .handle = null };
+            var eng: FakeEng = .{ .stream = &st };
+            var hh: FakeHead = .{};
+            var s = scratch();
+            s.ids = 1;
+            s.ple_keys = 2;
+            s.mixed = 3;
+            s.xsm = 4;
+            s.dummy = 5;
+            s.part = 6;
+            s.branch = 7;
+            s.norm = 8;
+            s.gq = 9;
+            s.ple_gated = 10;
+            s.h = 11;
+            s.pss = 12;
+            s.inj = 13;
+            var pp: FakePass = .{ .s = &s, .rows = 3 };
+            var mtp_d: @import("cuda_mtp.zig").NS(S).Draft = undefined;
+            mtp_d.media = null;
+            mtp_d.len = 10;
+            mtp_d.out = .{ .d = &dr, .ptr = 0x2000, .len = 0, .borrowed = true };
+            mtp_d.dlogits = .{ .d = &dr, .ptr = 0x3000, .len = 0, .borrowed = true };
+            const FakeOps = struct { e: *FakeEng, tri: FakeTri, h: *FakeHead };
+            const one: pieces.Piece(FakeOps, FakePass) = .{ .o = .{ .e = &eng, .tri = .{}, .h = &hh }, .p = &pp, .d = &mtp_d, .input = 0x4000, .m = 3, .last = true, .score = false };
+            try one.run();
+            try t.expectEqual(@as(usize, 3), pp.attn_rows);
+            try t.expectEqual(@as(usize, 1), pp.rows);
+            // Second call simulates Cache.fail running the same Piece eagerly after capture mutated pp.rows to 1.
+            try one.run();
+            try t.expectEqual(@as(usize, 3), pp.attn_rows);
+        }
+
+        test "a grouped head's lane carries its draft's page table" {
+            var d: @import("cuda_mtp.zig").NS(S).Draft = undefined;
+            d.pg = .{ .pt = 0x7000, .ps = 4096, .ptok = 256 };
+            d.len = 300;
+            d.cap = 1024;
+            const l = @import("cuda_mtp_ops.zig").NS(S).headLane(&d, 3, 0);
+            try t.expectEqual(d.pg, l.seq.pg);
+            try t.expectEqual(@as(usize, 300), l.pos);
+            try t.expectEqual(@as(usize, 3), l.rows);
         }
     };
 }

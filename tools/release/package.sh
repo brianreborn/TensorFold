@@ -15,12 +15,14 @@ shift 9
 capture=
 overlay=
 qwen4_tokenizer=
+dsv41_binary=
 path_checker=
 build_root=
 for extra in "$@"; do
     case "$extra" in
         --overlay=*) overlay=${extra#--overlay=} ;;
         --qwen4-tokenizer=*) qwen4_tokenizer=${extra#--qwen4-tokenizer=} ;;
+        --dsv41-binary=*) dsv41_binary=${extra#--dsv41-binary=} ;;
         --path-checker=*) path_checker=${extra#--path-checker=} ;;
         --build-root=*) build_root=${extra#--build-root=} ;;
         *) capture=$extra ;;
@@ -35,6 +37,14 @@ stage="$staging/$name"
 mkdir -p "$stage/bin" "$stage/lib" "$stage/LICENSES"
 cp "$binary" "$stage/bin/tensorfold-native"
 chmod 755 "$stage/bin/tensorfold-native"
+if [ -n "$dsv41_binary" ]; then
+    [ -f "$dsv41_binary" ] && [ ! -L "$dsv41_binary" ] || {
+        echo 'dsv41 binary input must be a regular file' >&2
+        exit 1
+    }
+    cp "$dsv41_binary" "$stage/bin/tensorfold-dsv41"
+    chmod 755 "$stage/bin/tensorfold-dsv41"
+fi
 cp "$license" "$stage/LICENSE"
 cp "$notice" "$stage/NOTICE"
 cp -R "$license_dir/." "$stage/LICENSES/"
@@ -92,7 +102,7 @@ if [ -n "$capture" ]; then
     [ "$found" -gt 0 ] || { echo 'CUDA capture input requires sm<capability>/aot.json and cubins/*.cubin' >&2; exit 1; }
 fi
 case "$platform" in
-    *-host-only) printf '%s\n' 'CPU verification only. This binary has no embedded CUDA kernels and cannot run inference.' > "$stage/HOST-ONLY" ;;
+    *-host-only|*-host-only-myelin) printf '%s\n' 'CPU verification only. This binary has no embedded CUDA kernels and cannot run inference.' > "$stage/HOST-ONLY" ;;
 esac
 # The walk (refuse symlinks, check every regular file, require a real directory)
 # runs inside the checker, so it behaves the same on every host.

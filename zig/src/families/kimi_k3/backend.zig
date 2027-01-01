@@ -7,8 +7,10 @@ const Graph = @import("graph.zig").Graph;
 const State = @import("state.zig").State;
 const round = @import("round.zig");
 const Kernels = @import("kernels.zig").Kernels;
+const taps = @import("taps.zig");
+const forward = @import("forward.zig");
 const gpu_rows: usize = 256;
-pub const window: u32 = 16;
+pub const window: u32 = taps.window;
 pub const Slot = struct { stream: ?*lanes.Stream = null, first: usize = 0, verified: usize = 0, start: u32 = 0 };
 
 pub const Metal = struct {
@@ -26,6 +28,8 @@ pub const Metal = struct {
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
     next: u64 = 0,
     healthy: std.atomic.Value(bool) = .init(true),
+    /// A drafter's tap planes (`openTaps`); null allocates nothing and leaves every round as it was.
+    taps: ?forward.Taps = null,
 
     pub fn init(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidKimiCapacity;
@@ -66,12 +70,23 @@ pub const Metal = struct {
     pub fn deinit(m: *Metal) void {
         m.queue.removeResidencySet(m.resident);
         m.resident.deinit();
+        if (m.taps) |t| t.out.deinit();
         m.last.deinit();
         m.state.deinit();
         m.scratch.deinit();
         m.a.free(m.values);
         m.a.free(m.slots);
         m.a.destroy(m);
+    }
+
+    /// Allocates the tap planes a drafter reads, `layers` checked against the graph and the round's rows.
+    pub fn openTaps(m: *Metal, layers: []const u32) !void {
+        if (m.taps != null) return error.KimiTapsOpen;
+        const layout = try taps.Layout.init(&m.graph.c, layers, m.scratch.rows_max);
+        const out = try m.device.buffer(layout.bytes(), mtl.ResourceOptions.shared);
+        m.resident.add(out);
+        m.resident.commit();
+        m.taps = .{ .layout = layout, .out = out };
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
@@ -124,8 +139,8 @@ pub const Metal = struct {
         const cb = m.queue.commandBuffer();
         const encoder = cb.compute(.serial);
         var local = @import("experts.zig").Local.all(m.k, &m.graph.c);
-        const stage: @import("forward.zig").Stage = .{ .first = 0, .last = m.graph.c.layers, .layers = m.graph.layers, .head = &m.graph.head, .embed = m.graph.head.embed };
-        stage.encode(.{ .k = m.k, .c = &m.graph.c, .sc = &m.scratch, .st = &m.state, .experts = local.experts() }, encoder, null) catch |err| {
+        const stage: forward.Stage = .{ .first = 0, .last = m.graph.c.layers, .layers = m.graph.layers, .head = &m.graph.head, .embed = m.graph.head.embed };
+        stage.encode(.{ .k = m.k, .c = &m.graph.c, .sc = &m.scratch, .st = &m.state, .experts = local.experts() }, encoder, m.taps) catch |err| {
             encoder.end();
             return err;
         };
@@ -180,13 +195,7 @@ pub const Metal = struct {
     }
 
     fn draw(m: *Metal, s: *lanes.Stream, logits_: []const u16, pos: u64, mask: []const u32) !u32 {
-        for (logits_, m.values, 0..) |bits, *out, i| {
-            out.* = @bitCast(@as(u32, bits) << 16);
-            if (mask.len > 0 and !lanes.grammar.allows(mask, i)) out.* = -std.math.inf(f32);
-        }
-        if (s.sampling) |sample| if (sample.temperature > 0)
-            return lanes.gpu_full.sample(m.a, m.values, sample, @intCast(pos), null);
-        return greedy(m.values);
+        return lanes.gpu_full.sampleGreedyHost(u16, m.a, logits_, m.values, s.sampling, null, pos, mask);
     }
     fn answer(m: *Metal, token: u32) !u64 {
         m.next = try std.math.add(u64, m.next, 1);
@@ -230,7 +239,8 @@ pub const Metal = struct {
         var total: usize = 0;
         for (windows, out, 0..) |w, o, i| {
             const n = w.rows();
-            if (n > window or total + n > gpu_rows or w.parents != null or w.held != 0 or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
+            try taps.admitWindow(&m.graph.c, m.state.streams[try m.find(w.stream)].pos, n);
+            if (total + n > gpu_rows or w.parents != null or w.held != 0 or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
             const slot = try m.find(w.stream);
             for (segments[0..i]) |s| if (s.slot == slot) return error.KimiWindow;
             for (w.positions, 0..) |p, row| if (p != @as(u64, m.state.streams[slot].pos) + row + 1) return error.KimiPosition;
@@ -263,8 +273,8 @@ pub const Metal = struct {
         if (windows.len != paths.len) return error.KimiWindow;
         for (windows, paths) |w, path| {
             const slot = try m.find(w.stream);
-            if (path.len == 0 or path.len > w.rows() or m.slots[slot].verified != w.rows()) return error.KimiWindow;
-            for (path, 0..) |p, i| if (p != i) return error.KimiTreeUnsupported;
+            if (m.slots[slot].verified != w.rows()) return error.KimiWindow;
+            try taps.chain(path, w.rows());
         }
         for (windows, paths) |w, path| {
             const slot = try m.find(w.stream);
@@ -288,15 +298,7 @@ pub const Metal = struct {
 };
 
 // Match k3_argmax: ignore NaNs, start at -infinity, and keep the lower id on a tie.
-fn greedy(values: []const f32) u32 {
-    var best: f32 = -std.math.inf(f32);
-    var id: u32 = 0;
-    for (values, 0..) |v, i| if (v > best) {
-        best = v;
-        id = @intCast(i);
-    };
-    return id;
-}
+const greedy = lanes.gpu_full.greedy;
 
 test "Kimi host greedy follows the GPU's NaN, infinity and lower-id tie rule" {
     const nan = std.math.nan(f32);
@@ -309,8 +311,8 @@ test "Kimi host greedy follows the GPU's NaN, infinity and lower-id tie rule" {
 
 /// Each verify provisionally keeps every row; a later partial keep rolls back from the same saved start.
 fn windowPosition(state: *State, slot: u32, record: Slot, kept: u32) void {
-    state.streams[slot].pos = record.start;
-    state.advance(slot, @intCast(record.verified), false, kept);
+    state.streams[slot].pos = taps.keptPosition(record.start, @intCast(record.verified), kept);
+    state.streams[slot].kept = kept;
 }
 
 test "Kimi full verification publishes its position before an optional partial keep" {

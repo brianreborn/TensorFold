@@ -4,6 +4,9 @@ const mtl = @import("metal");
 const api = @import("engine_api");
 const lanes = @import("lanes");
 const cache_room = api.cache_room;
+const lane_host = api.lane_host_setup;
+const load_budget = @import("../core/load_budget.zig");
+const vision_bridge = api.vision_bridge;
 const Model = @import("../families/inkling2/metal/model.zig").Model;
 const st = @import("../families/inkling2/metal/state.zig");
 const backend = @import("../families/inkling2/metal/backend.zig");
@@ -12,66 +15,59 @@ const dspark_host = @import("../families/inkling2/dspark_lanes.zig");
 const admit = @import("../families/inkling2/metal/admit.zig");
 const vision = @import("../families/inkling2/metal/vision.zig");
 const dflash2 = @import("../families/inkling2/metal/dflash2.zig");
+const semiar = @import("../families/inkling2/metal/semiar.zig");
 const dflash2_state = @import("../families/inkling2/metal/dflash2_state.zig");
-const dflash2_weights = @import("../families/inkling2/metal/dflash2_weights.zig");
+const drafter_meta = @import("../families/inkling2/drafter_metadata.zig");
 const snapshot = @import("../families/inkling2/metal/snapshot.zig");
+const inkling2_disk = @import("inkling2_disk.zig");
 
 const AttachedDrafter = union(enum) {
     dspark: *dspark.Drafter,
     dflash2: *dflash2.Drafter,
+    semiar: *semiar.Drafter,
 
     fn deinit(a: AttachedDrafter) void {
         switch (a) {
-            .dspark => |d| d.deinit(),
-            .dflash2 => |d| d.deinit(),
+            inline else => |d| d.deinit(),
         }
     }
     fn kind(a: AttachedDrafter) []const u8 {
         return switch (a) {
             .dspark => "DSpark",
             .dflash2 => "DFlash2",
+            .semiar => "Semi-AR",
         };
     }
     fn fixedBytes(a: AttachedDrafter) u64 {
         return switch (a) {
             .dspark => |d| d.fixedBytes() + dspark.Drafter.scoreBytes(0, d.units.held()),
-            .dflash2 => |d| d.fixedBytes(),
+            inline .dflash2, .semiar => |d| d.fixedBytes(),
         };
     }
     fn streamFixed(a: AttachedDrafter) u64 {
         return switch (a) {
             .dspark => dspark_host.fit().fixed,
             .dflash2 => dflash2.streamBytes(),
+            .semiar => |d| d.streamBytes(),
         };
     }
     fn streamToken(a: AttachedDrafter) u64 {
-        return switch (a) {
-            .dspark => dspark_host.fit().lane,
-            .dflash2 => 0,
-        };
+        return if (a == .dspark) dspark_host.fit().lane else 0;
     }
     fn sharedToken(a: AttachedDrafter) u64 {
-        return switch (a) {
-            .dspark => |d| dspark.Drafter.scoreBytes(1, d.units.held()) - dspark.Drafter.scoreBytes(0, d.units.held()),
-            .dflash2 => 0,
-        };
+        if (a != .dspark) return 0;
+        const units = a.dspark.units.held();
+        return dspark.Drafter.scoreBytes(1, units) - dspark.Drafter.scoreBytes(0, units);
     }
     fn reservedBytes(a: AttachedDrafter, streams: u64, window: usize) u64 {
         return switch (a) {
             .dspark => |d| streams * dspark_host.laneBytes(window) + dspark.Drafter.scoreBytes(window, d.units.held()) - dspark.Drafter.scoreBytes(0, d.units.held()),
-            .dflash2 => streams * dflash2.streamBytes(),
+            .dflash2, .semiar => streams * a.streamFixed(),
         };
-    }
-    fn setContext(a: AttachedDrafter, window: u32) !void {
-        switch (a) {
-            .dspark => |d| try d.setContext(window),
-            .dflash2 => {},
-        }
     }
     fn iface(a: AttachedDrafter) lanes.drafter.Drafter {
         return switch (a) {
-            .dspark => |d| d.drafter(),
-            .dflash2 => |d| d.drafter(),
+            inline else => |d| d.drafter(),
         };
     }
 };
@@ -97,7 +93,9 @@ const Host = struct {
     fn close(ctx: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ctx));
         h.host.stop();
+        const disk = if (h.cache) |*store| store.disk else null;
         if (h.cache) |*store| store.deinit();
+        if (disk) |r| r.deinit();
         h.core.deinit();
         h.config.deinit(h.gpa);
         if (h.drafted) |*d| d.deinit();
@@ -116,8 +114,7 @@ const Host = struct {
 
     fn prepare(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, cap: u32) !api.PreparedImage {
         const h: *Host = @ptrCast(@alignCast(ctx));
-        const p = try vision.prepare(h.io, a, bytes, cap);
-        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+        return vision_bridge.preparedImage(try vision.prepare(h.io, a, bytes, cap));
     }
 };
 
@@ -127,7 +124,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.mtp_drafts != null or o.mtp_confidence != null) return "inkling2_loop: use --drafter for the checkpoint's DSpark head; external draft controls remain unsupported";
     if (o.precision != null) return "inkling2_loop: the checkpoint's NVFP4, MXFP8 and BF16 arithmetic is fixed; serve without --precision";
     if (o.speed_up != null) return "inkling2_loop: this Metal engine serves one Mac; --speed-up is unsupported";
-    if (o.learn != null or o.learn_conversations) return "inkling2_loop: learned disk states are not implemented; serve without --learn and --learn-conversations";
+    if ((o.learn != null) != o.learn_conversations) return "inkling2_loop: learned disk states are not implemented; serve without --learn and --learn-conversations";
     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g > 1024 * 1024) return "inkling2_loop: --prompt-cache-gib must be a finite, nonnegative budget";
     return null;
 }
@@ -159,29 +156,51 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         problem.* = try sys.environment.describe(a, q4.env_name, sys.environment.rawText(q4.env_name) orelse "");
         return null;
     };
+    const drafter_dir = drafterDirectory(o);
+    const drafter_kind: ?drafter_meta.Kind = if (drafter_dir) |dir| drafter_meta.classify(gpa, io, dir) else null;
+    const semi_options = if (drafter_kind == .semiar) semiar.Options.read() catch |err| {
+        problem.* = try std.fmt.allocPrint(a, "--drafter: invalid Semi-AR settings ({s})", .{@errorName(err)});
+        return null;
+    } else null;
+    var admitted = @import("../families/inkling2/metal/admission.zig").admitDir(gpa, io, o.dir) catch |err| {
+        problem.* = try std.fmt.allocPrint(a, "the native Inkling 2 Mini engine cannot load this checkpoint ({s})", .{@errorName(err)});
+        return null;
+    };
+    defer admitted.deinit(gpa);
+    if (@import("../families/inkling2/base_eos.zig").visionAdmissionRefusal(&admitted.config, o.vision != null)) |text_only| {
+        problem.* = text_only;
+        return null;
+    }
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const model = Model.load(gpa, io, o.dir) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the native Inkling 2 Mini engine cannot load this checkpoint ({s})", .{@errorName(err)});
         return null;
     };
-    const drafter_dir = drafterDirectory(o);
     errdefer model.deinit();
     if (drafter_dir != null and model.config.quant != .modelopt_nvfp4) {
-        problem.* = "--drafter: Inkling 2 Mini DSpark and DFlash2 require an NVFP4 target checkpoint";
+        problem.* = "--drafter: Inkling 2 Mini requires an NVFP4 target checkpoint";
         model.deinit();
         return null;
     }
     const drafter: ?AttachedDrafter = if (drafter_dir) |dir| blk: {
-        if (dflash2_weights.isDFlash2Dir(gpa, io, dir)) {
-            const df = dflash2.Drafter.init(gpa, io, model.device, model, dir) catch |err| {
+        if (semi_options) |opts| {
+            const sa = semiar.Drafter.init(gpa, io, model, o.dir, dir, opts, @intCast(@max(o.lanes, 1))) catch |err| {
+                problem.* = try std.fmt.allocPrint(a, "--drafter: Inkling 2 Mini Semi-AR cannot load {s} ({s})", .{ dir, @errorName(err) });
+                model.deinit();
+                return null;
+            };
+            break :blk .{ .semiar = sa };
+        }
+        if (drafter_kind == .dflash2) {
+            const df = dflash2.Drafter.initForTarget(gpa, io, model.device, model, o.dir, dir) catch |err| {
                 problem.* = try std.fmt.allocPrint(a, "--drafter: Inkling 2 Mini DFlash2 cannot load {s} ({s})", .{ dir, @errorName(err) });
                 model.deinit();
                 return null;
             };
             break :blk .{ .dflash2 = df };
         }
-        const ds = dspark.Drafter.init(gpa, io, model.device, model, dir) catch |err| {
+        const ds = dspark.Drafter.initForTarget(gpa, io, model.device, model, o.dir, dir) catch |err| {
             problem.* = try std.fmt.allocPrint(a, "--drafter: Inkling 2 Mini DSpark cannot load {s} ({s})", .{ dir, @errorName(err) });
             model.deinit();
             return null;
@@ -197,11 +216,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     } else null;
     errdefer if (tower) |t| t.deinit();
     const image_rows: u64 = if (o.vision) |v| @as(u64, v.image_tokens) * st.hidden * 2 else 0;
-    var ram: u64 = 0;
-    if (@import("builtin").os.tag.isDarwin()) {
-        var len: usize = @sizeOf(u64);
-        if (std.c.sysctlbyname("hw.memsize", &ram, &len, null, 0) != 0) ram = 0;
-    }
+    const ram = lane_host.hostRamBytes();
     const scratch: u64 = st.scratchBytes(st.batch_rows) + st.scratchBytes(st.prompt_rows);
     const load_limit_text = @import("sys").getenv("INKLING2_LOAD_LIMIT_GB");
     const requested_streams: u64 = @max(o.lanes, 1);
@@ -224,7 +239,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
                 const min_need = contextStateBytes(min_window, requested_streams, draft_fixed, draft_token, draft_shared_token);
                 try ds.weights.enableDraftHeadQ4(model, min_need, base_budget);
             },
-            .dflash2 => {},
+            .dflash2, .semiar => {},
         }
     }
     const resident = model.residentBytes() + scratch + if (drafter) |d| d.fixedBytes() else 0;
@@ -246,11 +261,12 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         problem.* = why;
         return null;
     }
-    const units = if (drafter) |d| switch (d) {
-        .dspark => |ds| ds.units.held(),
-        .dflash2 => false,
-    } else false;
-    const demand = admit.demandAt(resident, @intCast(window), drafter != null, units);
+    const is_dspark = drafter != null and drafter.? == .dspark;
+    const units = is_dspark and drafter.?.dspark.units.held();
+    var demand = admit.demandAt(resident, @intCast(window), is_dspark, units);
+    if (drafter) |d| if (d != .dspark) {
+        demand.stream += d.streamFixed();
+    };
     std.log.info("inkling2_loop: {d:.1} GiB for stream and prompt state, context up to {d} tokens; {d} streams ask {d:.2} GiB ({d:.2} GiB weights, dense layers and scratch, {d} x {d:.2} GiB a stream, {d:.2} GiB shared)", .{ inGib(budget), window, streams, inGib(demand.of(streams)), inGib(demand.fixed), streams, inGib(demand.stream), inGib(demand.shared) });
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
@@ -262,20 +278,24 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.markers = .{model.config.image_token};
     const reserved = if (drafter) |d| d.reservedBytes(streams, @intCast(window)) else 0;
     if (reserved > budget) return error.DSparkReservationExceeded;
-    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @intCast(streams), .budget = budget - reserved, .gpu_tokens = gpu_tokens and drafter == null, .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null });
+    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @intCast(streams), .copy_drafts = o.drafts, .budget = budget - reserved, .gpu_tokens = gpu_tokens, .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null });
     errdefer h.metal.deinit();
     try h.metal.warm();
     h.drafted = null;
     h.warm = .{ .queue = model.queue };
     if (drafter) |d| {
         try h.metal.measure();
-        try d.setContext(@intCast(window));
         switch (d) {
             .dspark => |ds| {
+                try ds.setContext(@intCast(window));
                 try ds.warm(@intCast(streams));
                 h.metal.drafter = .{ .dspark = ds };
             },
             .dflash2 => |df| h.metal.drafter = .{ .dflash2 = df },
+            .semiar => |sa| {
+                try sa.warm(@intCast(streams));
+                h.metal.drafter = .{ .semiar = sa };
+            },
         }
         h.drafted = try lanes.drafted.Drafted.init(gpa, h.metal.backend(), d.iface());
         h.drafted.?.first_rows = true;
@@ -290,19 +310,42 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = @intCast(streams), .context_window = @intCast(window), .prefill_step = h.metal.prefill_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true, .draft_sources = .{ .drafter = if (drafter) |d| .{ .kind = d.kind(), .name = o.drafter_name orelse drafter_dir.? } else null } });
     if (o.vision) |v| h.host.info_.vision = .{ .ctx = h, .prepare = Host.prepare, .image_token = model.config.image_token, .markers = &h.markers, .part_type = "image", .image_tokens = v.image_tokens, .max_images = v.max_images, .explain = vision.problem };
     h.cache = null;
+    errdefer {
+        const disk = if (h.cache) |*store| store.disk else null;
+        if (h.cache) |*store| store.deinit();
+        if (disk) |r| r.deinit();
+    }
     h.cache_cap = promptCacheCap(o.prompt_cache_gib, budget);
     if (h.cache_cap > 0) {
-        const M = backend.Metal;
-        const rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = h.metal.prefill_rows, .min_prompt = 0 };
-        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = M.snapBytes, .save = M.snapSave, .restore = M.snapRestore, .drop = M.snapDrop } }, rules, @min(h.cache_cap, budget - reserved));
-        h.host.cache = &h.cache.?;
-        h.host.info_.prompt_cache = true;
-        h.metal.room = .{ .ctx = h, .fit = cache_room.fit(Host) };
+        const needs_snapshot = inkling2_disk.needsDrafterState(h.metal.drafter);
+        const kv_splice = kv.on(try @import("sys").environment.read(bool, "TF_INK2_KV_SPLICE", false), needs_snapshot);
+        const kv_splice_zero = if (kv_splice) try @import("sys").environment.read(bool, "TF_INK2_KV_SPLICE_ZERO", false) else false;
+        const disk_wanted = o.learn != null and o.learn_conversations;
+        const disk_on = inkling2_disk.on(disk_wanted, needs_snapshot);
+        if (disk_wanted and !disk_on) std.log.warn("inkling2_loop: --prompt-cache-disk is off with the {s} drafter: disk states hold no drafter state; prompt cache stays in RAM", .{drafter.?.kind()});
+        h.metal.shared_snapshots = disk_on;
+        const rules = kv.rules(h.metal.prefill_rows, kv_splice, kv_splice_zero);
+        lane_host.attachPromptCacheWithVtable(Host, h, gpa, budget - reserved, if (disk_on) inkling2_disk.vtable(kv_splice) else kv.vtable(kv_splice), rules);
+        if (disk_on) {
+            const id = try inkling2_disk.identity(a, io, o.dir, h.metal);
+            _ = try api.prompt_cache.rows.attach(gpa, &h.cache.?, .{
+                .root = o.learn.?,
+                .identity = id,
+                .cap = inkling2_disk.gibBytes(o.learn_gib),
+                .floor = inkling2_disk.gibBytes(o.learn_min_free_gib),
+                .daily = inkling2_disk.gibBytes(o.learn_daily_gib),
+                .max_age_s = o.learn_max_age_s,
+                .reclaim_others = o.learn_reclaim_others,
+                .lookahead = rules.lookahead,
+                .planned = rules.planned,
+                .grid = rules.grid,
+                .spill = o.spill,
+                .slots = if (o.keep) |k| @as(usize, @intCast(@max(k, 0))) else null,
+            });
+            std.log.info("inkling2_loop: persistent NVMe prompt cache enabled at {s} (id=0x{x:0>16}, shared unified snapshots)", .{ o.learn.?, id });
+        }
     }
-    errdefer if (h.cache) |*store| store.deinit();
-    h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
-    try h.host.start();
-    return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+    return try lane_host.start(h, Host.close);
 }
 
 fn inGib(bytes: u64) f64 {
@@ -310,20 +353,11 @@ fn inGib(bytes: u64) f64 {
 }
 
 pub fn cacheBudget(ram: u64, working_set: u64, text: ?[]const u8, resident: u64) error{BadLoadLimit}!u64 {
-    var limit: u64 = @intFromFloat(@as(f64, @floatFromInt(ram)) * 0.75);
-    const value = std.mem.trim(u8, text orelse "", " \t");
-    if (value.len > 0) {
-        const gb = std.fmt.parseFloat(f64, value) catch return error.BadLoadLimit;
-        if (!std.math.isFinite(gb) or gb <= 0) return error.BadLoadLimit;
-        const cap = @min(ram, working_set);
-        const bytes = gb * 1e9;
-        limit = if (bytes >= @as(f64, @floatFromInt(cap))) cap else @intFromFloat(bytes);
-    }
-    const margin: u64 = 2 << 30;
-    return if (limit > resident + margin) limit - resident - margin else 0;
+    return load_budget.cachesFrom(try load_budget.limitCapped(ram, working_set, text), resident, load_budget.margin);
 }
 
 const admission = @import("inkling2_admission.zig");
+const kv = @import("inkling2_kv_splice.zig");
 const contextStateBytes = admission.contextStateBytes;
 const longest = admission.longest;
 
@@ -333,6 +367,7 @@ fn promptCacheCap(prompt_cache_gib: ?f64, budget: u64) u64 {
 
 test "Inkling native admission keeps DSpark opt-in and refuses learned modes" {
     var o: api.Open = .{ .dir = "checkpoint", .model_type = "inkling2_loop" };
+    try std.testing.expect(o.drafts);
     try std.testing.expect(refusal(o) == null);
     try std.testing.expect(drafterDirectory(o) == null);
     o.drafter = "checkpoint";
@@ -344,6 +379,12 @@ test "Inkling native admission keeps DSpark opt-in and refuses learned modes" {
     o.speed_up = null;
     o.learn = "learned";
     try std.testing.expect(refusal(o) != null);
+    // --prompt-cache-disk DIR sets both learn and learn_conversations: admitted on Metal.
+    o.learn_conversations = true;
+    try std.testing.expect(refusal(o) == null);
+    o.learn = null;
+    try std.testing.expect(refusal(o) != null);
+    o.learn_conversations = false;
     try std.testing.expect(contextProblem(0, 10) != null);
     try std.testing.expect(contextProblem(-1, 10) != null);
     try std.testing.expect(contextProblem(11, 10) != null);
@@ -362,6 +403,14 @@ test "Inkling native open publishes the exact admission refusal" {
     const o: api.Open = .{ .dir = "unused", .model_type = "inkling2_loop", .learn_conversations = true };
     try std.testing.expect((try open(std.testing.allocator, std.testing.allocator, std.testing.io, o, &problem)) == null);
     try std.testing.expectEqualStrings("inkling2_loop: learned disk states are not implemented; serve without --learn and --learn-conversations", problem);
+}
+
+test "Inkling native admission charges a fixed BF16 Semi-AR lane even when the target window grows" {
+    var sa: semiar.Drafter = undefined;
+    const d: AttachedDrafter = .{ .semiar = &sa };
+    try std.testing.expectEqual(@as(u64, 42_458_432), d.streamFixed());
+    try std.testing.expectEqual(3 * d.streamFixed(), d.reservedBytes(3, 32768));
+    try std.testing.expectEqual(d.reservedBytes(3, 4096), d.reservedBytes(3, 32768));
 }
 
 test "Inkling native open refuses malformed TF_INKLING2_DRAFT_HEAD_Q4 before checkpoint access" {
@@ -459,9 +508,10 @@ test "Inkling native longest context accounts target, streams and shared draft s
         try std.testing.expect(bound >= dspark.Drafter.streamBytes(n));
         try std.testing.expect(bound - dspark.Drafter.streamBytes(n) <= dspark.Drafter.ring_slack * token);
     }
-    // 36 GiB of state hold the model's whole window for eight drafted streams.
+    // 36 GiB hold the whole window for one target + eight drafted streams; eight full streams price every target cache.
     const shared = dspark.Drafter.scoreBytes(1, true) - dspark.Drafter.scoreBytes(0, true);
-    try std.testing.expectEqual(@as(usize, 262144), longest(36 << 30, 262144, 8, fixed, token, shared));
+    try std.testing.expectEqual(@as(usize, 262144), longest(36 << 30, 262144, 1, 8 * fixed, 8 * token, shared));
+    try std.testing.expectEqual(@as(usize, 262144), longest(contextStateBytes(262144, 8, fixed, token, shared), 262144, 8, fixed, token, shared));
     // Without the tensor units' store the drafter shares nothing, as on main, so a budget's longest context is main's.
     const bare = dspark.Drafter.scoreBytes(1, false) - dspark.Drafter.scoreBytes(0, false);
     try std.testing.expectEqual(@as(u64, 0), bare);

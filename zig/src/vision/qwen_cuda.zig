@@ -33,6 +33,7 @@ pub const Config = struct {
     vision_start: u32,
     vision_end: u32,
     video_token: ?u32 = null, // a prompt holding it is refused where video is not served
+    external_proj: bool = false, // Ling-3.2/3.3 disable_merger_proj: linear_proj.{0,2} at checkpoint root
 
     pub fn headDim(c: Config) usize {
         return c.hidden / c.heads;
@@ -43,22 +44,23 @@ pub const Config = struct {
         return c.hidden * merge * merge;
     }
 
+    /// First projector linear's output width (merged for Qwen merger, out_hidden for Ling linear_proj).
+    pub fn mergerMid(c: Config) usize {
+        return if (c.external_proj) c.out_hidden else c.merged();
+    }
+
+    /// `vc` for Ling-3.2/3.3 (Qwen3-VL ViT with optional external linear_proj and Ling M-RoPE).
+    pub fn ofLing(vc: vl.Config) !Config {
+        if (vc.patch != patch or vc.temporal != temporal or vc.merge != merge or vc.positions != grid_side * grid_side) return error.UnsupportedQwenVision;
+        if (vc.depth > max_depth or (vc.headDim() != 64 and vc.headDim() != 72)) return error.UnsupportedQwenVision;
+        return .{ .hidden = vc.hidden, .heads = vc.heads, .depth = vc.depth, .intermediate = vc.intermediate, .out_hidden = vc.out_hidden, .image_token = vc.image_token, .vision_start = vc.vision_start, .vision_end = vc.vision_end, .external_proj = vc.external_proj };
+    }
+
     /// `vc` as this tower runs it; config.json's text M-RoPE must be qwen35.cu's (interleaved 11, 11, 10).
     pub fn of(gpa: std.mem.Allocator, vc: vl.Config, config_json: []const u8) !Config {
-        const geometry = vc.patch == patch and vc.temporal == temporal and vc.merge == merge;
-        if (!geometry or vc.positions != grid_side * grid_side) return error.UnsupportedQwenVision;
-        if (vc.depth > max_depth or (vc.headDim() != 64 and vc.headDim() != 72)) return error.UnsupportedQwenVision;
-        return .{
-            .hidden = vc.hidden,
-            .heads = vc.heads,
-            .depth = vc.depth,
-            .intermediate = vc.intermediate,
-            .out_hidden = vc.out_hidden,
-            .image_token = vc.image_token,
-            .vision_start = vc.vision_start,
-            .vision_end = vc.vision_end,
-            .video_token = try textRope(gpa, config_json),
-        };
+        var c = try ofLing(vc);
+        c.video_token = try textRope(gpa, config_json);
+        return c;
     }
 };
 
@@ -198,7 +200,6 @@ const Fns = struct {
     embed: cuda.Function,
     layernorm: cuda.Function,
     qkv_rope: cuda.Function,
-    attention: cuda.Function,
     bias_gelu: cuda.Function,
     bias_residual: cuda.Function,
     bias_cast: cuda.Function,
@@ -212,6 +213,7 @@ pub const Tower = struct {
     c: Config,
     mod: cuda.Module,
     f: Fns,
+    attention: @import("qwen_cuda_attention.zig").Launch,
     lib: lt.Library,
     arena: DeviceBuffer,
     at: usize = 0,
@@ -232,13 +234,13 @@ pub const Tower = struct {
     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config) !*Tower {
         const t = try gpa.create(Tower);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined };
+        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .attention = undefined, .lib = undefined, .arena = undefined };
         t.lib = try lt.Library.open();
         errdefer t.lib.close();
         t.mod = try cuda.Module.load(d, cuda.kernels.qwen_vision);
         errdefer t.mod.unload();
-        inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72" else "tf_qv_" ++ name);
-        if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64");
+        inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function("tf_qv_" ++ name);
+        t.attention = try @import("qwen_cuda_attention.zig").resolve(t.mod, c.headDim());
         t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
         errdefer t.arena.free();
         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
@@ -263,10 +265,11 @@ pub const Tower = struct {
         const hidden = c.hidden;
         const intermediate = c.intermediate;
         const merged = c.merged();
+        const mid_w = c.mergerMid();
         const out_hidden = c.out_hidden;
         var n: usize = a(hidden * patch_width * 2) + a(hidden * 2) + a(grid_side * grid_side * hidden * 2);
         n += c.depth * (4 * a(hidden * 2) + a(3 * hidden * hidden * 2) + a(3 * hidden * 2) + a(hidden * hidden * 2) + a(hidden * 2) + a(intermediate * hidden * 2) + a(intermediate * 2) + a(hidden * intermediate * 2) + a(hidden * 2));
-        n += 2 * a(hidden * 2) + a(merged * merged * 2) + a(merged * 2) + a(out_hidden * merged * 2) + a(out_hidden * 2);
+        n += 2 * a(hidden * 2) + a(mid_w * merged * 2) + a(mid_w * 2) + a(out_hidden * mid_w * 2) + a(out_hidden * 2);
         return n + a(c.headDim() / 4 * 4);
     }
 
@@ -274,14 +277,10 @@ pub const Tower = struct {
     pub fn scratchBytes(c: Config, n: usize) usize {
         const hidden = c.hidden;
         const intermediate = c.intermediate;
-        return n * patch_width * 2 + // patches
-            2 * n * hidden * 2 + // x, h
-            n * @max(3 * hidden, intermediate) * 4 + // fp32 Linear out
-            3 * n * hidden * 2 + // q, k, v
-            n * hidden * 2 + // attention out
-            n * @max(intermediate, hidden) * 2 + // gelu rows
-            n * (2 + 4) * 4 + n * 4 * 4 + // hw, idx, weights
-            16 * 256 + workspace_bytes;
+        const m4 = (n + 3) / 4;
+        const acc_elems = @max(n * @max(3 * hidden, intermediate), m4 * @max(c.mergerMid(), c.out_hidden));
+        const mid_elems = @max(n * @max(intermediate, hidden), m4 * c.mergerMid());
+        return n * patch_width * 2 + 2 * n * hidden * 2 + acc_elems * 4 + 3 * n * hidden * 2 + n * hidden * 2 + mid_elems * 2 + n * (2 + 4) * 4 + n * 4 * 4 + 16 * 256 + workspace_bytes;
     }
 
     fn take(t: *Tower, len: usize) !u64 {
@@ -369,15 +368,17 @@ pub const Tower = struct {
                 return r;
             }
         }.f;
+        const m4 = n / (merge * merge);
+        const mid_w = c.mergerMid();
         const d_px = take_(&cur, n * patch_width * 2);
         const x = take_(&cur, n * hidden * 2);
         const h = take_(&cur, n * hidden * 2);
-        const acc = take_(&cur, n * @max(3 * hidden, intermediate) * 4);
+        const acc = take_(&cur, @max(n * @max(3 * hidden, intermediate), m4 * @max(mid_w, out_hidden)) * 4);
         const q = take_(&cur, n * hidden * 2);
         const k = take_(&cur, n * hidden * 2);
         const v = take_(&cur, n * hidden * 2);
         const att = take_(&cur, n * hidden * 2);
-        const mid = take_(&cur, n * @max(intermediate, hidden) * 2);
+        const mid = take_(&cur, @max(n * @max(intermediate, hidden), m4 * mid_w) * 2);
         const d_hw = take_(&cur, n * 2 * 4);
         const d_idx = take_(&cur, n * 4 * 4);
         const d_wts = take_(&cur, n * 4 * 4);
@@ -392,7 +393,6 @@ pub const Tower = struct {
         try t.upload(d_idx, std.mem.sliceAsBytes(idx));
         try t.upload(d_wts, std.mem.sliceAsBytes(wts));
 
-        const m4 = n / (merge * merge);
         try mm.run(n, hidden, patch_width, d_px, t.patch_w, acc, ws, ws_len, t.s);
         try t.go(t.f.embed, n, 1, 256, .{ acc, t.patch_b, t.pos, d_idx, d_wts, x, int(hidden) });
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -403,7 +403,7 @@ pub const Tower = struct {
             var s0: usize = 0;
             for (grids) |g| {
                 const len = @as(usize, g.h) * g.w;
-                try t.go(t.f.attention, (len + 63) / 64, heads, 64, .{ q, k, v, att, int(n), int(heads), int(s0), int(len), scale });
+                try t.go(t.attention.function, (len + 63) / 64, heads, t.attention.threads, .{ q, k, v, att, int(n), int(heads), int(s0), int(len), scale });
                 s0 += len;
             }
             try mm.run(n, hidden, hidden, att, b.proj_w, acc, ws, ws_len, t.s);
@@ -414,11 +414,11 @@ pub const Tower = struct {
             try mm.run(n, hidden, intermediate, mid, b.fc2_w, acc, ws, ws_len, t.s);
             try t.go(t.f.bias_residual, n, 1, 256, .{ acc, b.fc2_b, x, int(hidden) });
         }
-        // merger: LayerNorm over 1152, four merge-ordered rows read as one of 4608
+        // merger: LayerNorm over hidden, four merge-ordered rows read as one of merged
         try t.go(t.f.layernorm, n, 1, 256, .{ x, t.merger_norm_w, t.merger_norm_b, h, int(hidden), eps });
-        try mm.run(m4, merged, merged, h, t.fc1_w, acc, ws, ws_len, t.s);
-        try t.go(t.f.bias_gelu, m4, 1, 256, .{ acc, t.fc1_b, mid, int(merged), int(0) });
-        try mm.run(m4, out_hidden, merged, mid, t.fc2_w, acc, ws, ws_len, t.s);
+        try mm.run(m4, mid_w, merged, h, t.fc1_w, acc, ws, ws_len, t.s);
+        try t.go(t.f.bias_gelu, m4, 1, 256, .{ acc, t.fc1_b, mid, int(mid_w), int(0) });
+        try mm.run(m4, out_hidden, mid_w, mid, t.fc2_w, acc, ws, ws_len, t.s);
         try t.go(t.f.bias_cast, m4, 1, 256, .{ acc, t.fc2_b, out, int(out_hidden) });
         try t.s.synchronize(); // the host's patch rows and tables are freed on return
     }
@@ -595,5 +595,6 @@ pub const completion = @import("qwen_completion.zig");
 test {
     _ = media;
     _ = @import("qwen_cuda_test.zig");
+    _ = @import("qwen_cuda_attention.zig");
     _ = @import("qwen_video_settings_test.zig");
 }

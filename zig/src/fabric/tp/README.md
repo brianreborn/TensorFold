@@ -27,7 +27,7 @@ The `INFO` line `tf-tp-test` prints at start shows the embedded kernel's size; `
 | `NCCL_SOCKET_IFNAME` | NCCL bootstrap | the host has several IP interfaces and NCCL picks one the peer cannot reach |
 | `TF_TP_MASTER` | the TCP bootstrap | always on two hosts: rank 0's address as the other rank reaches it |
 | `TF_TP_LISTEN` | the TCP bootstrap | rank 0's listening address; default `TF_TP_MASTER` (every interface when it is a hostname resolving to loopback), `0.0.0.0` listens on every interface |
-| `TF_RANK_SECRET_FILE` | the TCP bootstrap | always on two hosts: the same owner-only key file on each, proven on every connection |
+| `TF_RANK_SECRET_FILE` | the TCP bootstrap | always on two hosts, and on one host when the ranks run under different accounts or share no home folder: the same owner-only key file on each, proven on every connection, which then carries sealed records |
 
 `TF_TP_ROCE_HCA` is `name[:gid],name[:gid]`: up to two devices, and optionally each one's RoCE v2 GID index.
 Without it the rank picks the devices itself, at most `TF_TP_ROCE_HCAS` (default 2).
@@ -139,6 +139,20 @@ A rank whose transport fails moves its queue pairs to the error state and keeps 
 
 `run_transport.sh MASTER_ADDR PEER_SSH OUTDIR` checks that failure path on two hosts with `tf-tp-test failfast V
 transport` and stops at the first kernel log line or HCA error counter that grows; run it with no arguments for help.
+
+## Sealed RoCE (`serve --encrypt-link`)
+
+Two ranks, `--rank-secret` on both. It sets the RoCE backend, chunks every gather past the slot and drops the NCCL
+fallback, whatever the variables say; an all-reduce past the slot, an exchange past it, `send` or `recv` abort.
+NCCL is still set up: it carries the boot probes (synthetic bytes), the GPU inventory and the barrier.
+
+The kernel is unchanged in what it reads and writes. Its slots and flags are no longer registered with the NIC. The
+proxy seals each send slot into a wire region (`link_seal.zig`), and only that region is posted and written by the
+peer. When every stripe's flag has landed, the proxy copies the slot out of the peer's reach, checks and decrypts it
+into the receive slot, then sets the GPU's flags. Three helper threads share the segments of a slot.
+
+`zig build test-link-seal-host` tests the sealing on any host; `zig build test-tp` on Linux runs the protocol with it
+over the shared-memory wire.
 
 ## Experimental four-rank ring
 

@@ -4,6 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Io = std.Io;
 const lanes_mod = @import("lanes.zig");
+const disk_uring = @import("disk_uring.zig");
 const Lanes = lanes_mod.Lanes;
 const Staging = lanes_mod.Staging;
 const Op = lanes_mod.Op;
@@ -43,6 +44,8 @@ pub const Options = struct {
     max_chain: u32 = 8,
     /// Disposable serving namespace; persistent callers keep this false.
     fresh_start: bool = false,
+    /// Batched ids reads on one io_uring (disk_uring.readIds); TF_SESSIONS_DISK_URING=0 turns it off.
+    uring: bool = true,
 };
 
 /// A piece of bounded state (rings, carries, taps): small, host bytes.
@@ -138,6 +141,8 @@ pub const Disk = struct {
     dir: Io.Dir,
     staging: Staging,
     lanes: *Lanes,
+    /// serializes PageStore transfers (DevicePool shares one CUDA staging buffer and I/O stream)
+    store_mu: Io.Mutex = .init,
     recs: std.ArrayList(Rec) = .empty,
     free_recs: std.ArrayList(u32) = .empty,
     by_key: std.AutoHashMapUnmanaged(Digest, u32) = .empty,
@@ -248,7 +253,7 @@ pub const Disk = struct {
             for (0..s.nchunks) |ci| {
                 if (op.failed()) |e| return e;
                 const c = s.chunkAt(@intCast(ci));
-                const sb = try d.staging.get();
+                const sb = try d.staging.getWrite();
                 errdefer d.staging.put(sb);
                 const buf = d.staging.buf(sb)[0..c.data];
                 const at = @as(u64, ci) * s.chunk;
@@ -258,6 +263,8 @@ pub const Disk = struct {
                     .pool => {
                         const pb: u32 = @intCast(src.families[s.family].pageBytes(src.page));
                         const p0: usize = @intCast(at / pb);
+                        d.store_mu.lockUncancelable(d.io);
+                        defer d.store_mu.unlock(d.io);
                         try src.store.read(s.family, src.pages[s.family][p0..][0 .. c.data / pb], buf);
                     },
                     _ => unreachable,
@@ -266,7 +273,7 @@ pub const Disk = struct {
             }
         }
         try op.wait();
-        const hb = try d.staging.get();
+        const hb = try d.staging.getWrite();
         defer d.staging.put(hb);
         if (lay.head_span > d.staging.size) return error.HeaderTooLarge;
         lay.encode(d.staging.buf(hb));
@@ -348,12 +355,14 @@ pub const Disk = struct {
         var seen: usize = 0;
         var bytes: u64 = 0;
         while (seen < jobs.items.len) {
-            while (sent < jobs.items.len and sent - seen < window and op.failed() == null) : (sent += 1) {
+            while (sent < jobs.items.len and sent - seen < window and op.failed() == null) {
+                const sb = if (sent == seen) try d.staging.get() else (try d.staging.tryGet()) orelse break;
                 const jb = jobs.items[sent];
                 const s = &lay.segs[jb.seg];
                 const c = s.chunkAt(jb.chunk);
-                d.lanes.submit(.{ .kind = .read, .fd = f.fd, .staging = try d.staging.get(), .data = c.data, .span = c.span, .off = c.off, .digest = &lay.digests[s.first_digest + jb.chunk], .op = &op, .tag = @intCast(sent) });
+                d.lanes.submit(.{ .kind = .read, .fd = f.fd, .staging = sb, .data = c.data, .span = c.span, .off = c.off, .digest = &lay.digests[s.first_digest + jb.chunk], .op = &op, .tag = @intCast(sent) });
                 bytes += c.span;
+                sent += 1;
             }
             const j = op.next() orelse break;
             seen += 1;
@@ -367,11 +376,11 @@ pub const Disk = struct {
                 @memcpy(@constCast(b.bytes)[@as(u64, jb.chunk) * s.chunk ..][0..data.len], data);
                 continue;
             }
-            try d.drain(s, jb.chunk, data, ext, sink);
+            try disk_pages.drain(s, jb.chunk, data, ext.first_page, ext.lo, ext.hi, sink, d.io, &d.store_mu);
         }
         try op.wait();
         if (!f.direct) _ = linux.fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
-        d.stats.bytes_read += bytes;
+        _ = @atomicRmw(u64, &d.stats.bytes_read, .Add, bytes, .acq_rel);
         if (!want_blobs) {
             out.deinit(d.gpa);
             return null;
@@ -379,29 +388,11 @@ pub const Disk = struct {
         return .{ .blobs = try out.toOwnedSlice(d.gpa) };
     }
 
-    /// A checked pool chunk's pages that fall in [lo, hi) into the sink's pages.
-    fn drain(d: *Disk, s: *const Seg, chunk: u32, data: []const u8, ext: Extent, sink: *const ReadSink) !void {
-        _ = d;
-        const fam = sink.families[s.family];
-        const pb: u32 = @intCast(fam.pageBytes(sink.page));
-        const kpp = s.chunk / pb;
-        const skip = ownedIn(fam, sink, ext.first_page, ext.lo);
-        const end = ownedIn(fam, sink, ext.first_page, ext.hi);
-        const a = @max(chunk * kpp, skip);
-        const b = @min(chunk * kpp + @as(u32, @intCast(data.len / pb)), end);
-        if (a >= b) return;
-        var list: [512]u32 = undefined;
-        var n: u32 = 0;
-        var j = a;
-        while (j < b) : (j += 1) {
-            list[n] = sink.pages[s.family][logicalOf(fam, sink, ext.first_page, j)];
-            n += 1;
-            if (n == list.len or j + 1 == b) {
-                const first = j + 1 - n;
-                try sink.store.write(s.family, list[0..n], data[(first - chunk * kpp) * pb ..][0 .. n * pb]);
-                n = 0;
-            }
-        }
+    /// Pins or unpins every extent record of an in-flight restore so a concurrent park trim cannot delete its files.
+    pub fn pinExtents(d: *Disk, list: []const Extent, delta: i32) void {
+        for (list) |ext| if (d.get(ext.key)) |r| {
+            if (delta > 0) r.refs += 1 else r.refs -= 1;
+        };
     }
 
     /// Records a written file in the index (round thread, at the plan's point); its base gains a dependent.
@@ -506,17 +497,7 @@ pub const Disk = struct {
         if (seg.nbytes % 4 != 0 or h.pos < @as(u64, h.first_page) * h.page or seg.nbytes / 4 != h.pos - @as(u64, h.first_page) * h.page) return error.BadHeader;
         const ids = try d.gpa.alloc(i32, seg.nbytes / 4);
         errdefer d.gpa.free(ids);
-        const sb = try d.staging.get();
-        defer d.staging.put(sb);
-        for (0..seg.nchunks) |ci| {
-            const c = seg.chunkAt(@intCast(ci));
-            const buf = d.staging.buf(sb);
-            try lanes_mod.preadAll(f.fd, buf[0..c.span], c.off);
-            var dg: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(buf[0..c.data], &dg, .{});
-            if (!std.mem.eql(u8, &dg, &lay.digests[seg.first_digest + ci])) return error.ChecksumMismatch;
-            @memcpy(std.mem.sliceAsBytes(ids)[@as(usize, ci) * seg.chunk ..][0..c.data], buf[0..c.data]);
-        }
+        try disk_uring.readIds(d.gpa, &d.staging, f.fd, seg, lay.digests[seg.first_digest..], ids, d.opts.uring);
         return .{ .head = h, .size = st.size, .mtime = st.mtime.sec * std.time.ns_per_s + st.mtime.nsec, .ids = ids };
     }
 

@@ -6,6 +6,10 @@ const lanes = @import("lanes");
 const format = @import("serve_snapshot_layout.zig");
 const index = @import("metal_index.zig");
 const serve = @import("serve_metal.zig");
+const media = @import("serve_media.zig");
+const pictures = @import("vision_prompt.zig");
+const slide_window = @import("serve_window.zig");
+const chunkEnd = @import("lookup_rows.zig").chunkEnd;
 
 /// One immutable state. Its shared buffer owns every serialized byte; no live cache buffer is borrowed.
 pub const State = struct {
@@ -23,7 +27,9 @@ pub fn spec(self: *const serve.Metal) format.Spec {
         .sparse = sparse,
         .capacity = self.capacity,
         .vocab = self.vocab,
-        .draft_width = self.draft.width,
+        .draft_width = self.draftWidth(),
+        .drafts = self.draftCount(),
+        .rows = self.chunk,
     };
 }
 
@@ -64,6 +70,7 @@ fn metadata(self: *serve.Metal, c: *const serve.Cache, st: *State) !format.Layou
 /// Reset all live cache host fields so a fresh pass from row 0 starts cleanly (pass overwrites slots 0..n-1).
 pub fn resetCache(c: *serve.Cache) void {
     c.len = 0;
+    c.base = 0;
     c.hist.items.len = 0;
     c.anchor = 0;
     c.selected = false;
@@ -85,16 +92,20 @@ fn copy(self: *serve.Metal, c: *serve.Cache, st: *State, into_state: bool) !void
             if (l.group > 0 and group == null) return error.DiskLayout;
         }
     }
+    const first = format.tailStart(st.at); // the short buffers' rows from here; a restore puts them at slot 0
+    if (into_state and first < c.base) return error.SnapshotOutOfStep;
+    const skip: usize = if (into_state) first - c.base else 0;
     var off = l.metadata;
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const cb = self.queue.commandBuffer();
     const e = cb.blit();
-    for (c.kv, c.token_keys, c.group_keys) |kv, token, group| {
-        if (into_state) e.copy(kv, 0, st.buf, off, l.kv) else e.copy(st.buf, off, kv, 0, l.kv);
-        off += l.kv;
+    for (c.kv, c.token_keys, c.group_keys, self.sliding) |kv, token, group, slide| {
+        const size = if (slide) l.tail else l.kv;
+        if (into_state) e.copy(kv, if (slide) skip * keyRow else 0, st.buf, off, size) else e.copy(st.buf, off, kv, 0, size);
+        off += size;
         if (token) |tokens| {
-            if (into_state) e.copy(tokens, 0, st.buf, off, l.token) else e.copy(st.buf, off, tokens, 0, l.token);
+            if (into_state) e.copy(tokens, skip * indexRow, st.buf, off, l.token) else e.copy(st.buf, off, tokens, 0, l.token);
             off += l.token;
             if (l.group > 0) if (group) |groups| {
                 if (into_state) e.copy(groups, 0, st.buf, off, l.group) else e.copy(st.buf, off, groups, 0, l.group);
@@ -107,6 +118,7 @@ fn copy(self: *serve.Metal, c: *serve.Cache, st: *State, into_state: bool) !void
     cb.commit();
     cb.wait();
     if (cb.failure() != null) return error.SnapshotGpuFailure;
+    if (!into_state) c.base = first;
 }
 pub fn decodeHeader(self: *const serve.Metal, st: *const State) !format.Header {
     return format.decodeHeader(st.buf.contents()[0..st.bytes], spec(self), st.at);
@@ -118,7 +130,7 @@ pub fn decodeHeaderBytes(self: *const serve.Metal, header_bytes: []const u8, st:
 
 /// Save exactly the committed prefix. KV beyond `at` and a rollback's partial group never enter the image.
 pub fn save(self: *serve.Metal, c: *serve.Cache, at: u32) !*State {
-    if (at == 0 or c.len != at or c.hist.items.len != at or c.anchor >= serve.prompt_rows or c.nheld >= self.draft.width) return error.SnapshotOutOfStep;
+    if (at == 0 or c.len != at or c.hist.items.len != at or c.anchor >= self.chunk or c.nheld > self.draftCount()) return error.SnapshotOutOfStep;
     const st = try blank(self, at);
     errdefer drop(self, st);
     _ = try metadata(self, c, st);
@@ -175,9 +187,10 @@ pub fn appendParts(self: *const serve.Metal, at: u32, out: anytype, a: std.mem.A
     const l = try format.layout(spec(self), at);
     try out.append(a, .{ .bytes = l.metadata });
     for (self.sliding) |slide| {
-        try out.append(a, .{ .bytes = l.kv, .row = keyRow });
+        // the short buffers' rows start later as the state grows, so states never share them
+        try out.append(a, if (slide) .{ .bytes = l.tail } else .{ .bytes = l.kv, .row = keyRow });
         if (!slide) {
-            try out.append(a, .{ .bytes = l.token, .row = indexRow });
+            try out.append(a, .{ .bytes = l.token });
             try out.append(a, .{ .bytes = l.group, .row = indexRow, .per = 4 });
         }
     }
@@ -210,9 +223,10 @@ pub fn prepareCache(self: *serve.Metal, s: *lanes.Stream, c: *serve.Cache, ids: 
     }
     // The established single in-memory keep: its longest exact prefix, leaving one prompt row to run.
     var same: usize = 0;
-    const most = @min(c.hist.items.len, ids.len - 1);
+    const most = @min(c.hist.items.len, ids.len - 1, pictures.shared(if (c.pictures) |*p| &p.placed else null, s.images));
     while (same < most and c.hist.items[same] == ids[same]) same += 1;
-    if (same < 64) same = 0;
+    if (same < 64 or !slide_window.reaches(c, @intCast(same))) same = 0;
+    if (same == 0) c.base = 0;
     c.len = @intCast(same);
     c.hist.items.len = same;
     return @intCast(same);
@@ -236,17 +250,16 @@ pub fn prefill(self: *serve.Metal, s: *lanes.Stream) !void {
     try self.caches.put(self.gpa, s, c);
     errdefer _ = self.caches.remove(s);
     s.cached = reused;
+    try media.begin(self, c, s, reused);
+    defer media.finish(self, c);
     var at: usize = reused;
     while (at < ids.len) {
         if (s.isCancelled()) {
             s.keepInterruptedPrefill(@intCast(at));
             return error.Cancelled;
         }
-        var end = @min(ids.len, at + serve.prompt_rows);
-        for (s.reuse.marks) |mark| if (mark > at and mark < end) {
-            end = mark;
-        };
-        try self.pass(c, ids[at..end], false);
+        const end = chunkEnd(self.chunk, ids.len, s.reuse.marks, at);
+        try self.passBefore(c, ids[at..end], false, ids[end..chunkEnd(self.chunk, ids.len, s.reuse.marks, end)]);
         lanes.prefill_widths.completed(self.gpa, s, end - at);
         at = end;
         s.fill_at.store(@intCast(at), .monotonic);

@@ -86,6 +86,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             rank.collective.failed = false;
             rank.collective.round_graph = null;
             rank.collective.roce = null;
+            rank.collective.world = 2;
+            rank.collective.extra_count = 0;
+            rank.collective.p2p = null;
             var ids = [_]u32{1};
             var head: mtp.Head = undefined;
             head.ids = &ids;
@@ -178,6 +181,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             rank.collective.failed = false;
             rank.collective.round_graph = null;
             rank.collective.roce = null;
+            rank.collective.world = 2;
+            rank.collective.extra_count = 0;
+            rank.collective.p2p = null;
             rank.collective.comm = null;
             defer rank.seqs.deinit(a);
             defer rank.windows.deinit(a);

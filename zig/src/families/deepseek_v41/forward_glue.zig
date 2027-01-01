@@ -134,9 +134,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         return;
     }
     if (std.mem.eql(u8, step, "exchange_f32")) {
-        // the MoE's fp32 partial rounded to bf16, then gathered
+        // MoE fp32 partial rounded to bf16, then gathered (world=1 casts directly into recv).
         const part = c.args[0].arg.t;
         const n = numel(part);
+        if (W == 1) return k.castBf16(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), n);
         const half = try f.sendBuffer(r, 2 * n);
         try k.castBf16(try r.tensorAddr(part), half, n);
         return f.comm.allGather(half, try r.tensorAddr(c.args[1].arg.t), n, .bf16, s);
@@ -144,9 +145,81 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
     if (std.mem.eql(u8, step, "kit_weights"))
         return k.kitWeights(try r.tensorAddr(c.args[0].arg.t), try r.tensorAddr(c.args[1].arg.t), numel(c.args[0].arg.t));
     if (std.mem.eql(u8, step, "kit_logits")) return k.kitLogits(try r.tensorAddr(c.args[0].arg.t), numel(c.args[0].arg.t));
+    if (std.mem.eql(u8, step, "plain_linear")) {
+        const wt = c.args[1].arg.t;
+        const w_name = switch (wt.role) {
+            .weight => |name| name,
+            else => return error.BadGlue,
+        };
+        const w_entry = r.weights.get(w_name) orelse return error.MissingWeight;
+        if (w_entry.kind != .bf16 and w_entry.kind != .f16) return error.Unsupported;
+        const x_ptr = try r.tensorAddr(c.args[0].arg.t);
+        const w_ptr = try r.tensorAddr(wt);
+        const o_ptr = try r.tensorAddr(c.args[2].arg.t);
+        const m: usize = @intCast(c.args[3].arg.i);
+        const n: usize = @intCast(c.args[4].arg.i);
+        const kk: usize = @intCast(c.args[5].arg.i);
+        const x_rs = c.args[6].arg.i;
+        const o_rs = c.args[7].arg.i;
+        if (plainShardPlan(W, f.comm.rank(), m, n, kk, o_rs)) |sh| {
+            const bytes_part = 2 * m * sh.n_part;
+            const send = try f.sendBuffer(r, bytes_part);
+            if (f.gathered == null or f.gathered.?.len < W * bytes_part) {
+                _ = try @import("grow_device.zig").grow(&f.gathered, r.d, W * bytes_part);
+            }
+            try k.plainLinear(x_ptr, w_ptr + sh.w_byte_off, send, m, sh.n_part, kk, x_rs, @intCast(sh.n_part), w_entry.kind == .f16);
+            try f.comm.allGather(send, f.gathered.?.ptr, m * sh.n_part, .bf16, s);
+            return k.gatherCols(f.gathered.?.ptr, W, m, sh.n_part, o_ptr);
+        }
+        return k.plainLinear(x_ptr, w_ptr, o_ptr, m, n, kk, x_rs, o_rs, w_entry.kind == .f16);
+    }
+    if (std.mem.eql(u8, step, "ssd_ensure")) return @import("ssd_expert_cuda.zig").glueDecode(f, r, c);
+    if (std.mem.eql(u8, step, "ssd_ensure_release")) return @import("ssd_expert_cuda.zig").glueRelease(f, r, c);
     if (std.mem.eql(u8, step, "engram_rows")) {
         if (g) |gr| return f.engramGathered(gr, r, c);
         return f.engramRows(r, c);
     }
     return glueMissing(step);
+}
+
+/// Maximum row count dispatched through the N-sharded TP `plain_linear` path (decode and <=128-row prefill).
+pub const plain_shard_max_rows: usize = 128;
+
+/// Output-shard geometry for N-sharded TP `plain_linear` (wide decode projections such as `engram.wkv`).
+pub const PlainShard = struct { n_part: usize, w_byte_off: usize };
+
+/// Returns this rank's N-shard for wide decode `plain_linear`, or null when unsharded execution applies.
+pub fn plainShardPlan(world: usize, rank: usize, m: usize, n: usize, kk: usize, o_rs: i64) ?PlainShard {
+    if (world <= 1 or rank >= world or m == 0 or m > plain_shard_max_rows or n < 8192) return null;
+    if (o_rs != @as(i64, @intCast(n)) or @rem(n, world) != 0) return null;
+    const n_part = n / world;
+    if (@rem(n_part, 64) != 0) return null;
+    return .{ .n_part = n_part, .w_byte_off = rank * n_part * kk * 2 };
+}
+
+/// Per-rank columns for `f.send` / `f.gathered` when TP-sharded float `engram.wkv` is active (0 otherwise).
+pub fn plainShardCols(f: *const Forward) usize {
+    const W = f.comm.world();
+    if (W <= 1) return 0;
+    var has_plain = false;
+    var nb: [32]u8 = undefined;
+    for (0..f.cfg.layers) |L| if (f.cfg.isEngram(@intCast(L))) {
+        const name = std.fmt.bufPrint(&nb, "L{d}.engram.wkv", .{L}) catch continue;
+        if (f.widths.plain(name)) {
+            has_plain = true;
+            break;
+        }
+    };
+    if (!has_plain) return 0;
+    const n: usize = (@as(usize, f.cfg.engram_max_ngram) + 1) * @as(usize, f.cfg.hidden);
+    return if (n >= 8192 and @rem(n, W) == 0 and @rem(n / W, 64) == 0) n / W else 0;
+}
+
+/// Extra send + gather scratch bytes reserved per rank when TP-sharded float `engram.wkv` is active (0 otherwise).
+pub fn plainShardScratchBytes(f: *const Forward, rows: usize) u64 {
+    const cols = plainShardCols(f);
+    if (cols == 0) return 0;
+    const W = f.comm.world();
+    const r = @min(rows, plain_shard_max_rows);
+    return @as(u64, W + 1) * 2 * @as(u64, r) * @as(u64, cols);
 }

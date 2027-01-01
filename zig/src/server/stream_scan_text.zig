@@ -43,7 +43,7 @@ pub const Reply = struct {
 /// Bytes as tokens, `</think>` and an end token, then the words; every prompt renders as "prompt".
 pub const Text = struct {
     pub fn text(t: *@This()) model_text.Text {
-        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .token_bytes = tokenBytes, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
+        return .{ .raw = .{ .ctx = t, .append = append }, .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .token_bytes = tokenBytes, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
     }
 
     fn piece(id: u32) []const u8 {
@@ -72,6 +72,11 @@ pub const Text = struct {
         var valid: std.ArrayList(u8) = .empty;
         try @import("tokenizer").unicode.appendLossy(&valid, a, out.items);
         return valid.items;
+    }
+
+    fn append(_: *const anyopaque, out: *std.ArrayList(u8), a: Allocator, id: u32) Allocator.Error!bool {
+        try out.appendSlice(a, piece(id));
+        return true;
     }
 
     fn tokenId(_: *anyopaque, p: []const u8) ?u32 {
@@ -125,6 +130,7 @@ pub fn kimi(gpa: Allocator) !*KimiText {
         const name = if (i < named.len) try gpa.dupe(u8, named[i]) else try std.fmt.allocPrint(gpa, "<|reserved_token_{d}|>", .{256 + pieces + i});
         try t.tok.specials.append(gpa, name);
     }
+    try t.tok.indexSpecials();
     for (t.tok.tokens.items, 0..) |_, id|
         try t.vocab_lookup.put(t.arena.allocator(), try t.tok.tokenString(t.arena.allocator(), @intCast(id)), @intCast(id));
     t.special_flags[3] = true;

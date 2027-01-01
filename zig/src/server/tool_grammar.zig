@@ -8,6 +8,9 @@ const tool_specs = @import("tool_specs.zig");
 const lfm2 = @import("tool_grammar_lfm2.zig");
 const deepseek = @import("tool_grammar_deepseek.zig");
 const inkling = @import("tool_grammar_inkling.zig");
+const atem = @import("tool_grammar_atem.zig");
+const hy4 = @import("tool_grammar_hy4.zig");
+const xml_schema = @import("tool_grammar_xml_schema.zig");
 const max_text = @import("grammar.zig").max_text;
 const Server = @import("server.zig").Server;
 const Value = json.Value;
@@ -15,7 +18,7 @@ const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 
 /// The template's call envelope, with XML parameters or JSON arguments.
-pub const Style = enum { xml, json, gemma, glm, minimax, deepseek };
+pub const Style = enum { xml, json, gemma, glm, minimax, deepseek, mistral };
 
 const probe = "tfprobe_fn";
 const key = "tfprobe_k";
@@ -29,6 +32,7 @@ const value_blanks = 32;
 /// The style of `rendered`, a turn that calls `probe` with {key: "v"}; null: markup this grammar does not write.
 pub fn style(rendered: []const u8) ?Style {
     if (deepseek.isStyle(rendered, probe, key)) return .deepseek;
+    if (std.mem.indexOf(u8, rendered, "[TOOL_CALLS]" ++ probe ++ "[ARGS]{") != null) return .mistral;
     if (std.mem.indexOf(u8, rendered, "<|tool_call>call:" ++ probe ++ "{") != null) return .gemma;
     if (std.mem.indexOf(u8, rendered, mm ++ "<invoke name=\"" ++ probe ++ "\">") != null) return .minimax;
     const at = std.mem.lastIndexOf(u8, rendered, "<tool_call>") orelse return null;
@@ -46,7 +50,23 @@ const mm = "]<]minimax[>[";
 pub fn structure(srv: *Server, cx: *Cx, tools: []const Value, parallel: bool, thinking: bool) errors.Refused!api.Structure {
     const rendered = try probed(srv, cx);
     if (@import("chat_inkling2.zig").enabled(srv) and inkling.isNative(rendered, probe)) return native(srv, cx, tools, parallel, thinking);
-    const s = style(rendered) orelse .json; // unrecognized markup uses the canonical call form the parser accepts
+    if (srv.recipients and atem.isNative(rendered, probe, key)) if (try atem.build(cx.a, tools, parallel, thinking and !@import("recipient_grammar.zig").thoughtIsLast(srv))) |text| {
+        try fits(cx, text);
+        const reason = try std.fmt.allocPrint(cx.a, "tool_choice \"required\" or a named function on backend '{s}'", .{srv.backendName()});
+        var st = try srv.compiledStructure(cx, .structural_tag, text, reason, false);
+        st.field = "tool_choice";
+        return st;
+    };
+    const is_hy4 = hy4.isNative(srv.text, rendered, probe, key);
+    if (is_hy4) if (try hy4.build(cx.a, tools, false)) |once| {
+        try fits(cx, once);
+        const text = if (parallel) (try hy4.build(cx.a, tools, true)) orelse once else once;
+        const reason = try std.fmt.allocPrint(cx.a, "tool_choice \"required\" or a named function on backend '{s}'", .{srv.backendName()});
+        var st = try srv.compiledToolStructure(cx, text, reason, thinking);
+        st.field = "tool_choice";
+        return st;
+    };
+    const s = if (is_hy4) .json else style(rendered) orelse .json; // fallback uses canonical JSON markup
     const markup = lfm2.isStyle(rendered, probe, key);
     // measured for one call: parallel calls repeat that call's rule, and the limit counts each tool once
     const once = if (markup) try lfmBuild(cx, tools, false) else try build(cx.a, s, tools, false);
@@ -74,7 +94,16 @@ fn native(srv: *Server, cx: *Cx, tools: []const Value, parallel: bool, thinking:
 pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool, parallel: bool, thinking: bool) errors.Refused!?api.Structure {
     const rendered = try probed(srv, cx);
     if (lfm2.isStyle(rendered, probe, key)) return null; // its call list is one grammar rule, not a tag a trigger opens
-    const s = style(rendered) orelse .json;
+    const is_hy4 = hy4.isNative(srv.text, rendered, probe, key);
+    if (is_hy4) if (try hy4.optional(cx.a, tools, all, false)) |once| {
+        try fits(cx, once);
+        const text = if (parallel) (try hy4.optional(cx.a, tools, all, true)) orelse once else once;
+        const reason = try std.fmt.allocPrint(cx.a, "strict tools under tool_choice \"auto\" on backend '{s}'", .{srv.backendName()});
+        var st = try srv.compiledStructure(cx, .structural_tag, text, reason, thinking);
+        st.field = "tool_choice";
+        return st;
+    };
+    const s = if (is_hy4) .json else style(rendered) orelse .json;
     const once = try optional(cx.a, s, tools, all, false);
     try fits(cx, once);
     const text = if (parallel) try optional(cx.a, s, tools, all, true) else once;
@@ -93,6 +122,45 @@ fn probed(srv: *Server, cx: *Cx) errors.Refused![]const u8 {
         error.OutOfMemory => return error.OutOfMemory,
         error.Refused => "",
     };
+}
+
+/// A call body's proposal grammar, activated only after a single-token opener; unavailable hints stay optional.
+pub fn draftHint(srv: *Server, cx: *Cx, tools: []const Value, compiler: ?*api.grammar.Compiler) errors.Refused!?api.DraftHint {
+    const c = compiler orelse return null;
+    if (tools.len == 0) return null;
+    const rendered = try probed(srv, cx);
+    const text = if (hy4.isNative(srv.text, rendered, probe, key))
+        (try hy4.optional(cx.a, tools, false, false)) orelse return null
+    else blk: {
+        const s = style(rendered) orelse return null;
+        break :blk try optional(cx.a, s, tools, false, false);
+    };
+    if (text.len > max_text) return null;
+    const parsed = switch (try json.parse(cx.a, text)) {
+        .ok => |v| v,
+        .err => return null,
+    };
+    const format = parsed.get("format") orelse return null;
+    const tags = format.get("tags") orelse return null;
+    if (tags != .array or tags.array.len == 0) return null;
+    const tag = tags.array[0];
+    const begin = tag.strField("begin") orelse return null;
+    const content = tag.get("content") orelse return null;
+    const end = tag.strField("end") orelse return null;
+    const after = srv.text.tokenId(begin) orelse return null;
+    const body = try node(cx.a, "sequence", &.{.{ "elements", try list(cx.a, &.{
+        content, try constant(cx.a, end),
+    }) }});
+    const source = try json.stringify(cx.a, try node(cx.a, "structural_tag", &.{.{ "format", body }}), .{ .compact = true });
+    var scratch: Cx = .{ .a = cx.a };
+    @import("grammar.zig").checkNesting(&scratch, .structural_tag, source, "tools") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Refused => return null,
+    };
+    var err: [512]u8 = undefined;
+    if (source.len > max_text) return null;
+    const compiled = c.compile(srv.io, .structural_tag, source, &err) catch return null;
+    return .{ .compiled = compiled, .after = after };
 }
 
 fn lfmBuild(cx: *Cx, tools: []const Value, parallel: bool) errors.Refused![]const u8 {
@@ -167,8 +235,10 @@ pub fn optional(a: Allocator, s: Style, tools: []const Value, all: bool, paralle
         const content = if (!parallel) one else try node(a, "sequence", &.{.{ "elements", try list(a, &.{ one, try node(a, "star", &.{.{ "content", one }}) }) }});
         break :blk try node(a, "tag", &.{ .{ "begin", .{ .string = mm ++ "<tool_call>\n" } }, .{ "content", content }, .{ "end", .{ .string = mm ++ "</tool_call>" } } });
     } else try callTag(a, s, tools, all);
-    const triggers = try list(a, &.{tag.get("begin").?});
-    const format = try node(a, "triggered_tags", &.{ .{ "triggers", triggers }, .{ "tags", try list(a, &.{tag}) }, .{ "stop_after_first", .{ .bool = !parallel } } });
+    // Mistral occasionally spells the canonical JSON envelope as well as its native marker.
+    const tags = if (s == .mistral) try list(a, &.{ tag, try callTag(a, .json, tools, all) }) else try list(a, &.{tag});
+    const triggers = if (s == .mistral) try list(a, &.{ tag.get("begin").?, .{ .string = "<tool_call>" } }) else try list(a, &.{tag.get("begin").?});
+    const format = try node(a, "triggered_tags", &.{ .{ "triggers", triggers }, .{ "tags", tags }, .{ "stop_after_first", .{ .bool = !parallel } } });
     return json.stringify(a, try node(a, "structural_tag", &.{.{ "format", format }}), .{ .ascii = false, .compact = true });
 }
 
@@ -193,16 +263,17 @@ fn more(a: Allocator, ws: Value, one: Value) Allocator.Error!Value {
 
 /// A call tag for the non-DSML styles: the opener all calls share, what follows it in each call, the closer.
 fn callTag(a: Allocator, s: Style, tools: []const Value, all: bool) Allocator.Error!Value {
-    const open: []const u8 = if (s == .gemma) "<|tool_call>" else "<tool_call>";
+    const open: []const u8 = if (s == .gemma) "<|tool_call>" else if (s == .mistral) "[TOOL_CALLS]" else "<tool_call>";
     const bodies = try a.alloc(Value, tools.len);
     var close: []const u8 = "";
     for (tools, bodies) |t, *b| {
         const parts = (try anyCall(a, s, &.{t}, all)).get("elements").?.array;
-        close = parts[parts.len - 1].strField("value").?;
+        close = if (s == .mistral) "" else parts[parts.len - 1].strField("value").?;
+        const body_end = if (s == .mistral) parts.len else parts.len - 1;
         var body: std.ArrayList(Value) = .empty;
         const rest = parts[0].strField("value").?[open.len..];
         if (rest.len > 0) try body.append(a, try constant(a, rest));
-        try body.appendSlice(a, parts[1 .. parts.len - 1]);
+        try body.appendSlice(a, parts[1..body_end]);
         b.* = try node(a, "sequence", &.{.{ "elements", .{ .array = body.items } }});
     }
     const content = if (bodies.len == 1) bodies[0] else try node(a, "or", &.{.{ "elements", .{ .array = bodies } }});
@@ -249,6 +320,10 @@ fn call(a: Allocator, s: Style, name: []const u8, schema: Value, constrained: bo
             try constant(a, try std.fmt.allocPrint(a, "<tool_call>{s}", .{name})), try arguments(a, schema, "glm_xml"),
             try constant(a, "</tool_call>"),
         }),
+        .mistral => try list(a, &.{
+            try constant(a, try std.fmt.allocPrint(a, "[TOOL_CALLS]{s}[ARGS]", .{name})),
+            try arguments(a, schema, "json"),
+        }),
     };
     return node(a, "sequence", &.{.{ "elements", elements }});
 }
@@ -269,7 +344,8 @@ fn anyObject(a: Allocator) Allocator.Error!Value {
 }
 
 pub fn arguments(a: Allocator, schema: Value, style_name: []const u8) Allocator.Error!Value {
-    return node(a, "json_schema", &.{ .{ "json_schema", schema }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
+    const effective = if (xml_schema.isXmlStyle(style_name)) try xml_schema.sanitize(a, schema) else schema;
+    return node(a, "json_schema", &.{ .{ "json_schema", effective }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
 }
 
 pub fn constant(a: Allocator, text: []const u8) Allocator.Error!Value {
@@ -290,6 +366,9 @@ pub fn node(a: Allocator, kind: []const u8, entries: []const struct { []const u8
 
 test {
     _ = inkling;
+    _ = atem;
+    _ = hy4;
+    _ = xml_schema;
 }
 
 test "the probe call's markup picks the style" {
@@ -298,6 +377,7 @@ test "the probe call's markup picks the style" {
     try std.testing.expectEqual(Style.gemma, style("<|tool_call>call:tfprobe_fn{tfprobe_k:<|\"|>v<|\"|>}<tool_call|>").?);
     try std.testing.expectEqual(Style.glm, style("</think><tool_call>tfprobe_fn<arg_key>tfprobe_k</arg_key><arg_value>v</arg_value></tool_call>").?);
     try std.testing.expectEqual(Style.minimax, style("</mm:think>" ++ mm ++ "<tool_call>\n" ++ mm ++ "<invoke name=\"tfprobe_fn\">" ++ mm ++ "<tfprobe_k>v" ++ mm ++ "</tfprobe_k>" ++ mm ++ "</invoke>\n" ++ mm ++ "</tool_call>").?);
+    try std.testing.expectEqual(Style.mistral, style("[INST]x[/INST][TOOL_CALLS]tfprobe_fn[ARGS]{\"tfprobe_k\":\"v\"}</s>").?);
 }
 
 test "MiniMax-M3's grammar: one call block, invokes in minimax_m3_xml, more of them only with parallel calls" {
@@ -344,6 +424,24 @@ test "GLM required tools keep their name, schema and parallel policy" {
     const many = try build(a, picked, tools.array, true);
     try std.testing.expect(std.mem.indexOf(u8, many, "<tool_call>clock") != null);
     try std.testing.expect(std.mem.indexOf(u8, many, "\"type\":\"star\"") != null);
+}
+
+test "Mistral v15 required and optional tool grammars emit [TOOL_CALLS]name[ARGS] with JSON schema" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const picked = style("[INST]x[/INST][TOOL_CALLS]tfprobe_fn[ARGS]{\"tfprobe_k\":\"v\"}</s>") orelse return error.TestExpectedStyle;
+    try std.testing.expectEqual(Style.mistral, picked);
+    const tools = (try json.parse(a, "[{\"name\":\"weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"name\":\"clock\"}]")).ok;
+    const single = try build(a, picked, tools.array[0..1], false);
+    for ([_][]const u8{ "[TOOL_CALLS]weather[ARGS]", "json_schema", "city" }) |text| try std.testing.expect(std.mem.indexOf(u8, single, text) != null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "clock") == null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "\"type\":\"star\"") == null);
+    const many = try build(a, picked, tools.array, true);
+    try std.testing.expect(std.mem.indexOf(u8, many, "[TOOL_CALLS]clock[ARGS]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, many, "\"type\":\"star\"") != null);
+    const opt = try optional(a, picked, tools.array, true, false);
+    for ([_][]const u8{ "\"begin\":\"[TOOL_CALLS]\"", "\"end\":\"\"", "weather[ARGS]", "<tool_call>" }) |text| try std.testing.expect(std.mem.indexOf(u8, opt, text) != null);
 }
 
 test {

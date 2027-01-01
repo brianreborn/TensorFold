@@ -38,34 +38,51 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Audio {
     }
     const d = data orelse return error.BadWav;
     if (channels == 0 or rate == 0) return error.BadWav;
-    const bps: usize = bits / 8;
-    if (!((fmt_tag == 1 and (bits == 8 or bits == 16 or bits == 24 or bits == 32)) or (fmt_tag == 3 and bits == 32))) return error.UnsupportedWav;
-    const frames = d.len / (bps * channels);
-    const out = try gpa.alloc(f32, frames);
-    for (out, 0..) |*o, i| {
+    const out = switch (fmt_tag) {
+        1 => switch (bits) {
+            8 => try decodeSamples(u8, gpa, d, channels),
+            16 => try decodeSamples(i16, gpa, d, channels),
+            24 => try decodeSamples(i24, gpa, d, channels),
+            32 => try decodeSamples(i32, gpa, d, channels),
+            else => return error.UnsupportedWav,
+        },
+        3 => if (bits == 32) try decodeSamples(f32, gpa, d, channels) else return error.UnsupportedWav,
+        else => return error.UnsupportedWav,
+    };
+    return .{ .rate = rate, .samples = out };
+}
+
+fn decodeSamples(comptime Sample: type, gpa: std.mem.Allocator, data: []const u8, channels: usize) ![]f32 {
+    const bps = @bitSizeOf(Sample) / 8;
+    const divisor: f32 = @floatFromInt(channels);
+    const out = try gpa.alloc(f32, data.len / (bps * channels));
+    var offset: usize = 0;
+    for (out) |*o| {
         var sum: f32 = 0;
-        for (0..channels) |c| {
-            const p = d[(i * channels + c) * bps ..];
-            const v: f32 = switch (fmt_tag) {
-                3 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
-                else => switch (bits) {
-                    8 => (@as(f32, @floatFromInt(p[0])) - 128.0) / 128.0,
-                    16 => @as(f32, @floatFromInt(std.mem.readInt(i16, p[0..2], .little))) / 32768.0,
-                    24 => @as(f32, @floatFromInt(std.mem.readInt(i24, p[0..3], .little))) / 8388608.0,
-                    else => @as(f32, @floatFromInt(std.mem.readInt(i32, p[0..4], .little))) / 2147483648.0,
-                },
+        for (0..channels) |_| {
+            const p = data[offset..][0..bps];
+            const v: f32 = switch (Sample) {
+                u8 => (@as(f32, @floatFromInt(p[0])) - 128.0) / 128.0,
+                i16 => @as(f32, @floatFromInt(std.mem.readInt(i16, p, .little))) / 32768.0,
+                i24 => @as(f32, @floatFromInt(std.mem.readInt(i24, p, .little))) / 8388608.0,
+                i32 => @as(f32, @floatFromInt(std.mem.readInt(i32, p, .little))) / 2147483648.0,
+                f32 => @bitCast(std.mem.readInt(u32, p, .little)),
+                else => unreachable,
             };
             sum += v;
+            offset += bps;
         }
-        o.* = sum / @as(f32, @floatFromInt(channels));
+        o.* = sum / divisor;
     }
-    return .{ .rate = rate, .samples = out };
+    return out;
 }
 
 /// 16-bit PCM mono: round(clamp(x, -1, 1) * 32767) (the oracle's write_wav).
 pub fn encode16(gpa: std.mem.Allocator, samples: []const f32, rate: u32) ![]u8 {
     const n = samples.len;
-    const out = try gpa.alloc(u8, 44 + n * 2);
+    const pcm_bytes = std.math.mul(usize, n, 2) catch return error.OutOfMemory;
+    const total = std.math.add(usize, 44, pcm_bytes) catch return error.OutOfMemory;
+    const out = try gpa.alloc(u8, total);
     header(out[0..44], rate, n);
     for (samples, 0..) |s, i| {
         const v: i16 = @intFromFloat(@round(std.math.clamp(s, -1.0, 1.0) * 32767.0));
@@ -76,7 +93,7 @@ pub fn encode16(gpa: std.mem.Allocator, samples: []const f32, rate: u32) ![]u8 {
 
 /// A 16-bit mono header for n samples (streaming writers patch the sizes at the end; n = 0x7FFFFFF0 for unknown).
 pub fn header(h: *[44]u8, rate: u32, n: usize) void {
-    const data_len: u32 = @intCast(@min(n * 2, 0xFFFFFFF0));
+    const data_len: u32 = @intCast(@min(n *| 2, 0xFFFFFFF0));
     @memcpy(h[0..4], "RIFF");
     std.mem.writeInt(u32, h[4..8], data_len +% 36, .little);
     @memcpy(h[8..16], "WAVEfmt ");
@@ -84,7 +101,7 @@ pub fn header(h: *[44]u8, rate: u32, n: usize) void {
     std.mem.writeInt(u16, h[20..22], 1, .little);
     std.mem.writeInt(u16, h[22..24], 1, .little);
     std.mem.writeInt(u32, h[24..28], rate, .little);
-    std.mem.writeInt(u32, h[28..32], rate * 2, .little);
+    std.mem.writeInt(u32, h[28..32], rate *| 2, .little);
     std.mem.writeInt(u16, h[32..34], 2, .little);
     std.mem.writeInt(u16, h[34..36], 16, .little);
     @memcpy(h[36..40], "data");
@@ -113,17 +130,6 @@ test "a written 16-bit WAV parses back to its samples, clamped and rounded" {
     for (a.samples, want) |s, w| try std.testing.expectEqual(@as(f32, @floatFromInt(w)) / 32768.0, s);
 }
 
-test "resampling keeps torchaudio's output length and a constant signal's level" {
-    const gpa = std.testing.allocator;
-    const x = try gpa.alloc(f32, 2400);
-    defer gpa.free(x);
-    @memset(x, 0.25);
-    const y = try resample(gpa, x, 24000, 44100);
-    defer gpa.free(y);
-    try std.testing.expectEqual(@as(usize, 4410), y.len);
-    for (y[200 .. y.len - 200]) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.25), v, 2e-3);
-}
-
 test "voice WAV: a huge trailing chunk cannot overflow the RIFF advance" {
     var bytes: [44]u8 = undefined;
     header(&bytes, 44100, 0);
@@ -140,4 +146,42 @@ test "voice WAV: a truncated maximal data chunk is bounded by the available byte
     defer audio.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), audio.samples.len);
     try std.testing.expectEqual(@as(f32, 0), audio.samples[0]);
+}
+
+fn expectFixture(comptime T: type, channels: u16, samples: []const T, want: []const f32) !void {
+    const gpa = std.testing.allocator;
+    const size = @bitSizeOf(T) / 8;
+    const bytes = try gpa.alloc(u8, 44 + size * samples.len);
+    defer gpa.free(bytes);
+    header(bytes[0..44], 48000, 0);
+    std.mem.writeInt(u32, bytes[4..8], @intCast(bytes.len - 8), .little);
+    std.mem.writeInt(u16, bytes[20..22], if (T == f32) 3 else 1, .little);
+    std.mem.writeInt(u16, bytes[22..24], channels, .little);
+    std.mem.writeInt(u16, bytes[32..34], channels * size, .little);
+    std.mem.writeInt(u32, bytes[28..32], 48000 * @as(u32, channels) * size, .little);
+    std.mem.writeInt(u16, bytes[34..36], size * 8, .little);
+    std.mem.writeInt(u32, bytes[40..44], @intCast(bytes.len - 44), .little);
+    const Bits = @Int(.unsigned, @bitSizeOf(T));
+    for (samples, 0..) |v, i| std.mem.writeInt(Bits, bytes[44 + size * i ..][0..size], @bitCast(v), .little);
+    const audio = try parse(gpa, bytes);
+    defer audio.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 48000), audio.rate);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(audio.samples));
+}
+
+test "WAV sample formats preserve downmix bits and discard partial frames" {
+    try expectFixture(u8, 2, &.{ 0, 255, 128, 192, 7 }, &.{ -1.0 / 256.0, 0.25 });
+    try expectFixture(i16, 2, &.{ -32768, 0, 16384, 8192, 7 }, &.{ -0.5, 0.375 });
+    try expectFixture(i24, 2, &.{ -8388608, 0, 4194304, 2097152, 7 }, &.{ -0.5, 0.375 });
+    try expectFixture(i32, 2, &.{ -2147483648, 0, 1073741824, 536870912, 7 }, &.{ -0.5, 0.375 });
+    try expectFixture(f32, 3, &.{ 16777216.0, 1.0, -16777216.0, 0.75, -0.25, 1.0, 7 }, &.{ 0.0, 0.5 });
+    try expectFixture(f32, 1, &.{ -0.0, 0.5 }, &.{ 0.0, 0.5 });
+}
+
+test "WAV header saturates byte rate and sample byte count on extreme inputs" {
+    var h: [44]u8 = undefined;
+    header(&h, 0x8000_0000, 1);
+    try std.testing.expectEqual(std.math.maxInt(u32), std.mem.readInt(u32, h[28..32], .little));
+    header(&h, 16000, std.math.maxInt(usize));
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFF0), std.mem.readInt(u32, h[40..44], .little));
 }

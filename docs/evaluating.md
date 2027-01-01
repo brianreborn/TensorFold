@@ -3,6 +3,8 @@
 This page is for anyone reviewing, testing or benchmarking TensorFold from outside the project.
 It covers what to pin, how to check a download, the tests that run without a GPU and the requests worth replaying.
 
+For a four-run comparison of prompt reuse, suffix proposals and draft depth, follow [Replaying adaptive serving experiments](adaptive-serving.md).
+
 ## Pin what you test
 
 Record four things with every result:
@@ -20,7 +22,7 @@ to get the native binary.
 
 On a Mac, `brew install ashhart/tensorfold/tensorfold` checks the archive against the checksum in the formula.
 
-On Linux, the [Quick start](../README.md#linux-with-an-nvidia-gpu) downloads the archive and checks its `.sha256`.
+On Linux, the [Quick start](quickstart.md#linux-with-an-nvidia-gpu) downloads the archive and checks its `.sha256`.
 The `.sha256` file is itself signed with the release key. To check that signature too (OpenSSL 3.0 or later):
 
 ```sh
@@ -61,21 +63,32 @@ docker run --rm tensorfold
 docker run --rm tensorfold capabilities --json
 ```
 
-`--build-arg TENSORFOLD_VERSION=1.3.5` picks the release; Docker picks the `linux-x86_64` or `linux-aarch64`
-archive from the build platform. The CUDA base is pinned by its multi-platform digest; cuBLAS and NCCL are pinned
-by package version for both architectures. NCCL is 2.30.7, the tested minimum for tensor-parallel ranks; NVIDIA
-ships it for CUDA 13 only as a CUDA 13.3 build, which the R580 driver runs under CUDA minor-version compatibility.
+`--build-arg TENSORFOLD_VERSION=1.4.7` picks the release; Docker picks the `linux-x86_64` or `linux-aarch64`
+archive from the build platform. Both the fetch and final CUDA/Ubuntu 24.04 stages are pinned by the same multi-platform
+digest; cuBLAS and NCCL are pinned by package version for both architectures. NCCL is 2.30.7, the tested minimum for
+tensor-parallel ranks; NVIDIA ships it for CUDA 13 only as a CUDA 13.3 build, which the R580 driver runs under CUDA
+minor-version compatibility.
+The image sets no `LD_LIBRARY_PATH`, so `serve --confidential` can start in it; the final stage is the runtime
+stage's files in an empty image, because the CUDA base sets that variable and a later `ENV` cannot remove it. A
+confidential server also locks its memory: add `--ulimit memlock=-1:-1`. Setting `LD_LIBRARY_PATH` with `-e` is still
+refused.
+
 To serve, the host still needs NVIDIA driver R580 or newer and the NVIDIA Container Toolkit, which supplies
 `libcuda.so.1` to the container. Do not install the host driver in the image. Listen on all addresses inside the
-container:
+container, publish on host loopback, and mount a `0600` (non-symlink) API key file owned by the container user:
 
 ```sh
-docker run --rm --gpus all -p 8080:8080 \
+docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
   -v "$HOME/.cache/huggingface:/huggingface" \
-  tensorfold serve mlx-community/Qwen3.5-2B-MLX-4bit --host 0.0.0.0 --name local-model --context 8192
+  -v "$PWD/api.key:/run/secrets/api.key:ro" \
+  tensorfold serve mlx-community/Qwen3.5-2B-MLX-4bit \
+  --host 0.0.0.0 --api-key-file /run/secrets/api.key --name local-model --context 8192
 ```
 
-Add `--user "$(id -u):$(id -g)"` when your user ID is not 1000, so the server can write to the mounted cache.
+For remote access, drop the `127.0.0.1:` prefix while keeping `--api-key-file`; publishing on loopback without a key
+remains open to a DNS-rebinding page because the server inside the container binds `0.0.0.0`.
+Add `--user "$(id -u):$(id -g)"` when your user ID is not 1000, so the server can write to the mounted cache and read
+the mounted key file.
 cuBLAS/cuBLASLt and NCCL are included for CUDA projections, vision towers and tensor-parallel ranks. Image/video/PDF
 decoders and RDMA providers remain separate [optional shared libraries](../packaging/RUNTIME.md#optional-shared-libraries).
 Their absence is reported by `capabilities --json`; a discoverable library is not proof of GPU or model qualification.
@@ -88,8 +101,8 @@ It packages that release's signed archives; it does not rebuild the inference en
 There is no rolling `latest` tag, and a backfill refuses to replace an existing version tag.
 
 ```sh
-docker pull ghcr.io/ashhart/tensorfold:v1.3.5
-docker run --rm ghcr.io/ashhart/tensorfold:v1.3.5 --version
+docker pull ghcr.io/ashhart/tensorfold:v1.4.7
+docker run --rm ghcr.io/ashhart/tensorfold:v1.4.7 --version
 ```
 
 The version tag names one manifest for Linux amd64 and arm64. Each architecture is built once, on its native

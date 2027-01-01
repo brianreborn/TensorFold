@@ -1,5 +1,7 @@
 //! Qwen3-ASR admission (0.6B and 1.7B): the audio tower's and the Qwen3 language model's geometry from config.json.
 const std = @import("std");
+const fields = @import("config_fields");
+const cf = fields.Family(error.BadQwen3AsrConfig);
 
 /// The tower's audio as the package reads it: 16 kHz mono, 25 ms frames every 10 ms, 128 mel bins.
 pub const sample_rate = 16000;
@@ -60,8 +62,7 @@ pub const Config = struct {
 const Object = std.json.ObjectMap;
 
 fn object(v: ?std.json.Value) !Object {
-    const x = v orelse return error.BadQwen3AsrConfig;
-    return if (x == .object) x.object else error.BadQwen3AsrConfig;
+    return cf.object(v orelse return error.BadQwen3AsrConfig);
 }
 
 fn field(o: Object, key: []const u8) !std.json.Value {
@@ -69,22 +70,14 @@ fn field(o: Object, key: []const u8) !std.json.Value {
 }
 
 fn integer(o: Object, key: []const u8) !usize {
-    const v = try field(o, key);
-    if (v != .integer or v.integer < 1) return error.BadQwen3AsrConfig;
-    return std.math.cast(usize, v.integer) orelse error.BadQwen3AsrConfig;
+    return cf.int(usize, o, key, .{ .min = 1 });
 }
 
 fn id(o: Object, key: []const u8) !u32 {
     return std.math.cast(u32, try integer(o, key)) orelse error.BadQwen3AsrConfig;
 }
 
-fn float(o: Object, key: []const u8) !f64 {
-    return switch (try field(o, key)) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => error.BadQwen3AsrConfig,
-    };
-}
+const float = cf.floatField;
 
 fn expect(o: Object, key: []const u8, want: []const u8) !void {
     const v = try field(o, key);
@@ -150,7 +143,7 @@ fn rope(o: Object, head_dim: usize) !void {
     var sum: usize = 0;
     for (v.array.items) |x| {
         if (x != .integer or x.integer < 0) return error.BadQwen3AsrConfig;
-        sum += @intCast(x.integer);
+        sum = std.math.add(usize, sum, @intCast(x.integer)) catch return error.BadQwen3AsrConfig;
     }
     if (sum != head_dim / 2) return error.UnsupportedQwen3AsrRotary;
 }
@@ -177,7 +170,7 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8) !Config {
 pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
     defer gpa.free(bytes);
     return parse(gpa, bytes);
 }

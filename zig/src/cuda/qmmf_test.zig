@@ -43,6 +43,54 @@ test "bf16 packing puts each lane's b0 and b1 pairs where the m16n8k16 B fragmen
     try std.testing.expectEqual(@as(u16, 0), out[(((2 * 8 + 1) * 4 + 0) * 32 + 31) * 4]); // row 64 + 8 + 7: padding
 }
 
+/// packBf16's layout as one index formula per output word: the oracle every packing path must match bit for bit.
+pub fn packBf16Oracle(out: []u16, w: []const u16, n: usize, k: usize) void {
+    const group = qmmf.group;
+    for (out, 0..) |*o, i| {
+        const e = i % 4;
+        const lane = (i / 4) % 32;
+        const kt = (i / 128) % 4;
+        const jj = (i / 512) % 8;
+        const tg = i / 4096;
+        const row = (tg / (k / group)) * 64 + jj * 8 + lane / 4;
+        const col = (tg % (k / group)) * group + kt * 16 + 2 * (lane % 4) + (e & 1) + 8 * (e >> 1);
+        o.* = if (row < n) w[row * k + col] else 0;
+    }
+}
+
+// splitmix64 of the word index, top 16 bits kept: no period, so no two rows or tiles hold the same words
+fn mix(i: usize) u64 {
+    var z = @as(u64, i) *% 0x9E3779B97F4A7C15 +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// Packs a mixed [n, k] with `pack(out, w, n, k, extra...)` and checks every word against packBf16Oracle.
+pub fn expectPackBf16(n: usize, k: usize, pack: anytype, extra: anytype) !void {
+    const gpa = std.testing.allocator;
+    const w = try gpa.alloc(u16, n * k);
+    defer gpa.free(w);
+    for (w, 0..) |*x, i| x.* = @truncate(mix(i) >> 48);
+    const want = try gpa.alloc(u16, (n + 127) / 128 * 128 * k);
+    defer gpa.free(want);
+    const got = try gpa.alloc(u16, want.len);
+    defer gpa.free(got);
+    packBf16Oracle(want, w, n, k);
+    for (got, want) |*g, v| g.* = ~v; // a word the packer skips keeps its complement and fails the compare
+    @call(.auto, pack, .{ got, w, n, k } ++ extra);
+    try std.testing.expectEqualSlices(u16, want, got);
+}
+
+test "bf16 packing matches the serial oracle on empty, odd, threaded and model shapes" {
+    const shapes = [_][2]usize{
+        .{ 0, 64 },    .{ 0, 0 },      .{ 64, 0 },    .{ 1, 64 },     .{ 3, 64 },      .{ 63, 64 },
+        .{ 64, 64 },   .{ 65, 64 },    .{ 70, 128 },  .{ 127, 64 },   .{ 128, 64 },    .{ 129, 128 },
+        .{ 257, 512 }, .{ 1001, 192 }, .{ 65, 4096 }, .{ 1025, 512 }, .{ 3072, 3072 }, .{ 4096, 1024 },
+    };
+    for (shapes) |s| try expectPackBf16(s[0], s[1], packBf16, .{});
+}
+
 test "tile shared bytes, slices and row tiles as the Python host picks them" {
     try std.testing.expectEqual(@as(u32, 25600), sharedBytes(.fp8g, 16));
     try std.testing.expectEqual(@as(u32, 33792), sharedBytes(.fp8g, 32));
@@ -337,4 +385,106 @@ test "bf16 tail dispatch guards narrow8 non-reducing, narrow48 N=41/48, large-N/
     try std.testing.expectEqual(@as(usize, 24), Fake.last_fn);
     try std.testing.expectEqual(@as(u32, (2560 + 255) / 256), Fake.last_grid_x);
     try std.testing.expectEqual(@as(u32, 3), Fake.last_grid_y);
+}
+
+test "bf16 quarter tiles and narrow-N prompt cluster-K unfuse guard half_below == 0" {
+    const Fake = struct {
+        var last_fn: usize = 0;
+        var grid: [3]u32 = .{ 0, 0, 0 };
+        var block_x: u32 = 0;
+        var shared: u32 = 0;
+        var cluster_z: u32 = 0;
+        var sk: i32 = 0;
+        fn run(h: abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, sm: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+            last_fn = @intFromPtr(h);
+            grid = .{ gx, gy, gz };
+            block_x = bx;
+            shared = sm;
+            cluster_z = 0;
+            sk = @as(*const i32, @ptrCast(@alignCast(args.?[9].?))).*;
+            return abi.success;
+        }
+        fn ex(c: *const abi.LaunchConfig, h: abi.Function, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+            last_fn = @intFromPtr(h);
+            grid = .{ c.grid_x, c.grid_y, c.grid_z };
+            block_x = c.block_x;
+            shared = c.shared_bytes;
+            cluster_z = 0;
+            if (c.attrs) |attrs| for (attrs[0..c.num_attrs]) |at| if (at.id == .cluster_dimension) {
+                cluster_z = at.value.cluster_dim.z;
+            };
+            sk = @as(*const i32, @ptrCast(@alignCast(args.?[9].?))).*;
+            return abi.success;
+        }
+        fn fun(d: *const Driver, id: usize) Function {
+            return .{ .d = d, .handle = @ptrFromInt(id) };
+        }
+    };
+    var d: Driver = undefined;
+    d.api.cuLaunchKernel = Fake.run;
+    d.api.cuLaunchKernelEx = Fake.ex;
+    const base_f = Fake.fun(&d, 10);
+    const cl64_f = Fake.fun(&d, 15);
+    const half_f = Fake.fun(&d, 20);
+    const qtr_f = Fake.fun(&d, 30);
+    const qtr_cl = Fake.fun(&d, 31);
+    var l: Lane = .{
+        .mod = .{ .d = &d, .handle = @ptrFromInt(1) },
+        .fns = @splat(@splat(base_f)),
+        .f32_fns = @splat(@splat(base_f)),
+        .reduce = @splat(base_f),
+        .half = @splat(@splat(@splat(half_f))),
+        .half_below = qmmf.half_below_wide,
+        .quarter = .{ .{ qtr_f, qtr_cl }, .{ qtr_f, qtr_cl } },
+        .quarter_below = qmmf.quarter_below_default,
+        .clusters = true,
+    };
+    l.fns[4][5] = cl64_f; // BF16 BM=64 cluster
+    const s: Stream = .{ .d = &d, .handle = null };
+
+    // Narrow BF16 decode takes 16-col quarter tile (2 warps, 16384 B shared, cluster z=sk)
+    const w_q = try pinned(.{ .mode = .bf16, .codes = 0x100, .scales = 0, .n = 48, .k = 5120, .npad = 128 }, 8);
+    try l.matmul(s, 0x100, w_q.k, 1, w_q, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 31), Fake.last_fn);
+    try std.testing.expectEqual([3]u32{ 3, 1, 8 }, Fake.grid);
+    try std.testing.expectEqual(@as(u32, 64), Fake.block_x);
+    try std.testing.expectEqual(@as(u32, 16384), Fake.shared);
+    try std.testing.expectEqual(@as(u32, 8), Fake.cluster_z);
+
+    // Narrow-N prompt with clusters unfuses with identical p.sk (bit-exact cluster reduction)
+    const w_p = try pinned(.{ .mode = .bf16, .codes = 0x100, .scales = 0, .n = 256, .k = 5120, .npad = 256 }, 8);
+    try l.matmul(s, 0x100, w_p.k, 256, w_p, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 15), Fake.last_fn);
+    try std.testing.expectEqual([3]u32{ 16, 1, 8 }, Fake.grid);
+    try std.testing.expectEqual(@as(u32, 8), Fake.cluster_z);
+    try std.testing.expectEqual(@as(i32, 8), Fake.sk);
+
+    // Low-SM GPUs (< 96 SMs, e.g. 48-SM GB10) keep quarter_below == 0 and pdl == false, so prompt unfuse stays off
+    l.half_below = qmmf.half_below_default;
+    l.quarter_below = 0;
+    try std.testing.expect(!l.pdl);
+    try l.matmul(s, 0x100, w_p.k, 256, w_p, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 10), Fake.last_fn);
+    try std.testing.expectEqual(@as(u32, 0), Fake.cluster_z);
+
+    // half_below == 0 disables both quarter tiles and prompt unfuse even with non-zero quarter_below
+    l.quarter_below = qmmf.quarter_below_default;
+    l.half_below = 0;
+    try l.matmul(s, 0x100, w_q.k, 1, w_q, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 10), Fake.last_fn);
+    try std.testing.expectEqual(@as(u32, 128), Fake.block_x);
+    try l.matmul(s, 0x100, w_p.k, 256, w_p, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 10), Fake.last_fn);
+    try std.testing.expectEqual(@as(u32, 0), Fake.cluster_z);
+
+    // bf16_prompt_k64 yields to cluster-K unfuse only when quarter_below != 0 (not on < 96 SM GPUs)
+    l.bf16_prompt_k64 = Fake.fun(&d, 40);
+    l.half_below = qmmf.half_below_wide;
+    l.quarter_below = qmmf.quarter_below_default;
+    try l.matmul(s, 0x100, w_p.k, 256, w_p, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 15), Fake.last_fn);
+    l.half_below = qmmf.half_below_default;
+    l.quarter_below = 0;
+    try l.matmul(s, 0x100, w_p.k, 256, w_p, 0x200, 0);
+    try std.testing.expectEqual(@as(usize, 40), Fake.last_fn);
 }

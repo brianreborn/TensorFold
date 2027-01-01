@@ -19,6 +19,8 @@ const dspark_emit = @import("dspark_emit.zig");
 const sessions = kv.sessions;
 const Store = sessions.Store;
 const Blob = sessions.disk.Blob;
+const Spill = sessions.restore.Spill;
+const Admission = sessions.restore.Admission;
 
 pub const Error = error{ NoPool, BadBlob, SlotNotActive };
 
@@ -28,6 +30,8 @@ pub const Options = struct {
     disk: ?[]const u8 = null,
     disk_budget: u64 = 64 << 30,
     disk_min_tokens: u64 = 1024,
+    /// TF_SESSIONS_DISK_URING (default 1): batched ids reads on one io_uring
+    uring: bool = true,
     /// TF_DSV41_SESSION_RESIDENT / _RESIDENT_GIB: idle chats and bytes kept in RAM (null: unlimited; 0: none idle)
     resident: ?u32 = null,
     resident_bytes: ?u64 = null,
@@ -36,8 +40,8 @@ pub const Options = struct {
     staging_mib: u32 = 128,
     skip_covered: bool = false,
     delta: bool = false,
-    /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
-    several: bool = false,
+    /// TF_DSV41_SESSION_SLOTS (default 1): keep prefix-cache sessions active with several live slots too.
+    several: bool = true,
 };
 
 fn flag(name: [:0]const u8) !bool {
@@ -64,13 +68,14 @@ pub fn optionsFromEnv() !Options {
     o.disk = try @import("sys").environment.path("TF_DSV41_SESSION_DISK", @import("sys").environment.Process.get(.{}, "TF_DSV41_SESSION_DISK"));
     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_DISK_GIB", null)) |v| o.disk_budget = @intFromFloat(v * (1 << 30));
     o.disk_min_tokens = try @import("sys").environment.read(u64, "TF_DSV41_SESSION_DISK_MIN", o.disk_min_tokens);
+    o.uring = try @import("sys").environment.read(bool, "TF_SESSIONS_DISK_URING", o.uring);
     o.resident = try @import("sys").environment.read(?u32, "TF_DSV41_SESSION_RESIDENT", o.resident);
     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_RESIDENT_GIB", null)) |v| o.resident_bytes = @intFromFloat(v * (1 << 30));
     if (try @import("sys").environment.read(?u64, "TF_DSV41_SESSION_RAM_MIB", null)) |v| o.ram_bytes = v << 20;
     o.staging_mib = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_STAGING_MIB", o.staging_mib);
     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
     o.delta = try flag("TF_DSV41_SESSION_DELTA");
-    o.several = try flag("TF_DSV41_SESSION_SLOTS");
+    o.several = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_SLOTS", o.several);
     return o;
 }
 
@@ -136,14 +141,14 @@ pub const Sessions = struct {
                 s.bounded_bytes += len;
             }
         }
-        // CED replay: the stash ring (planned in replay mode only; one ring: a prompt's prefill runs on one slot alone)
-        for (ced.roles) |role| if (plan.sizes.get(role)) |len| {
+        // CED replay's stash ring (a prompt's prefill runs on one slot alone); a cone call's entries carry none
+        const replay = pf.state(f).mode == .replay;
+        if (replay) for (ced.roles) |role| if (plan.sizes.get(role)) |len| {
             if (f.runner.addressOf(role) == null) return error.Unbound;
             try list.append(na, .{ .role = role, .len = len });
             s.bounded_bytes += len;
         };
         // full mode with drafts: the drafter's rings; replay mode: the decoder replay rewrites what the drafter reads
-        const replay = pf.state(f).mode == .replay;
         if (!replay and shape.ds_blocks > 0) {
             const rr: u64 = @intCast(dspark_emit.ringRows(f.cfg));
             for (plan.sizes.keys(), plan.sizes.values()) |role, size| {
@@ -184,7 +189,7 @@ pub const Sessions = struct {
             var full: [32]u8 = undefined;
             h.final(&full);
             // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
-            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20 });
+            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
         }
         errdefer if (s.disk) |dd| dd.close();
         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
@@ -230,16 +235,12 @@ pub const Sessions = struct {
         _ = try s.restoreAs(id, want, if (ids.len > 0) p else null);
     }
 
-    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, spilled ids...]).
+    /// A follower: the leader's admission (op_sess_admit's message: the operation, then restore.zig's Admission).
     fn admitFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
         const s: *Sessions = @ptrCast(@alignCast(ptr));
-        if (msg.len < 3) return error.BadPlan;
-        const n: usize = @intCast(msg[2]);
-        if (msg.len != 3 + n) return error.BadPlan;
-        var ids: std.ArrayList(u32) = .empty;
-        defer ids.deinit(s.gpa);
-        for (msg[3..]) |x| try ids.append(s.gpa, @intCast(x));
-        try s.applyAdmit(@intCast(msg[1]), ids.items);
+        const a = try Admission.decode(s.gpa, msg[1..]);
+        defer a.free(s.gpa);
+        try s.applyAdmit(a);
     }
 
     pub fn drain(s: *Sessions) !void {
@@ -402,9 +403,9 @@ pub const Sessions = struct {
     /// sessions.Entry.kind: a prompt's replay point (a turn's end is 0)
     const prompt_kind: u32 = 1;
 
-    /// The entries' tag (sessions.Tag's CED field): replay entries never resume full ones, nor full ones replay's.
-    fn tag(s: *const Sessions) u32 {
-        return if (pf.state(s.f).mode == .replay) ced.tag else ced.tag_fast;
+    /// The entries' tag (sessions.Tag's CED field): replay's, cone's and full mode's entries never resume one another.
+    pub fn tag(s: *const Sessions) u32 {
+        return @import("cone.zig").tagOf(pf.state(s.f).mode);
     }
 
     /// The slot empty, its pages back (a session entry may hold them), its reservation gone.
@@ -437,12 +438,27 @@ pub const Sessions = struct {
 
     pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: sessions.store.Miss = .{} };
 
-    /// The round planner's admission into the empty slot: `spills` evicted, `hit` restored, `miss` the account (#3686).
-    pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, miss: sessions.store.Miss) !Resumed {
+    /// The round planner's admission: `spills` evicted, `hit` restored, `held` what its round resumes, `miss` why not.
+    pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, held: []const u32, miss: sessions.store.Miss) !Resumed {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
         s.stats.admits += 1;
-        try s.f.sendSessAdmit(need, spills);
-        try s.applyAdmit(need, spills);
+        const named = try s.gpa.alloc(Spill, spills.len);
+        defer s.gpa.free(named);
+        for (spills, named) |id, *x| {
+            x.* = .{ .id = id, .want = .{ .pos = s.store.entry(id).pos, .key = s.store.entry(id).key } };
+        }
+        const files = try s.gpa.alloc(fwd.Forward.Want, held.len);
+        defer s.gpa.free(files);
+        var n: usize = 0;
+        for (held) |id| {
+            const e = s.store.entry(id);
+            if (!e.live or e.ram) continue;
+            files[n] = .{ .pos = e.pos, .key = e.key };
+            n += 1;
+        }
+        const a: Admission = .{ .need = need, .spills = named, .files = files[0..n] };
+        try s.f.sendSessAdmit(a);
+        try s.applyAdmit(a);
         s.ds_valid[s.cur()] = 0;
         var r = try s.resumeHit(prompt, hit);
         r.miss = miss;
@@ -461,11 +477,10 @@ pub const Sessions = struct {
         return .{ .at = h.pos };
     }
 
-    fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
-        for (spills) |id| _ = try s.store.evict(id);
-        try s.store.settleAll();
-        s.stats.spills += spills.len;
-        s.kx.slot.reserve(need);
+    fn applyAdmit(s: *Sessions, a: Admission) !void {
+        try s.store.makeRoom(a);
+        s.stats.spills += a.spills.len;
+        s.kx.slot.reserve(a.need);
     }
 
     /// Entry `id` into the empty slot, agreed (lockstep.zig); false: not back on some rank, so a miss everywhere.
@@ -487,10 +502,7 @@ pub const Sessions = struct {
             s.hist[s.cur()].clearRetainingCapacity();
             s.ds_valid[s.cur()] = 0;
             // a cache miss from here: the entry out of RAM and its file deleted, on every rank alike
-            if (s.store.index.has(id)) {
-                if (s.store.entry(id).ram) try s.store.drop(id);
-                if (s.store.entry(id).live) try s.store.forget(id);
-            }
+            try s.store.forgetDamaged(id, want);
             s.stats.damaged += 1;
             if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the entry of {d} tokens did not come back; its prompt prefills from 0", .{ s.cur(), pos });
             return false;
@@ -500,8 +512,9 @@ pub const Sessions = struct {
     }
 
     /// This rank's restore of `id`: pages and bounded state (RAM or NVMe), the position, the slot's history.
-    fn restoreOn(s: *Sessions, id: u32, want: ?fwd.Forward.Want, ids: ?[]const u32) !void {
-        if (want) |w| try w.check(&s.store.index, id);
+    fn restoreOn(s: *Sessions, named: u32, want: ?fwd.Forward.Want, ids: ?[]const u32) !void {
+        // the leader's id is its own: find the entry by identity; missing here is a miss every rank agrees on
+        const id = if (want) |w| w.resolve(&s.store.index, named) orelse return error.NotTheEntry else named;
         const e = s.store.entry(id);
         const pos = e.pos;
         if (e.ram) {

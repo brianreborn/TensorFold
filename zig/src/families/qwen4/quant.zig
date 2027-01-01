@@ -7,12 +7,12 @@ pub const Exl3Codebook = enum { inst3, mcg, mul1 };
 pub const Recipe = struct { format: Format = .bf16, group: usize = 0 };
 pub const Config = struct {
     block: f.Object = .empty,
-    mode: enum { bf16, mlx, modelopt, fp8_block, exl3 } = .bf16,
+    mode: enum { bf16, mlx, modelopt, fp8_block, exl3, utq } = .bf16,
     exl3_codebook: Exl3Codebook = .mul1,
     default: Recipe = .{},
 
     pub fn validateUsed(c: Config, projections: std.StringHashMapUnmanaged(void), p: *f.Problem) !void {
-        if (c.mode == .bf16 or c.mode == .exl3 or c.mode == .fp8_block) return;
+        if (c.mode == .bf16 or c.mode == .exl3 or c.mode == .fp8_block or c.mode == .utq) return;
         const block = if (c.mode == .modelopt) blk: {
             const v = c.block.get("quantized_layers") orelse return;
             break :blk try f.object(v, "quantized_layers", p);
@@ -23,8 +23,31 @@ pub const Config = struct {
         }
     }
 
+    fn matchesSuffix(name: []const u8, suffix: []const u8) bool {
+        if (std.mem.eql(u8, name, suffix)) return true;
+        return name.len > suffix.len and name[name.len - suffix.len - 1] == '.' and std.mem.endsWith(u8, name, suffix);
+    }
+
     pub fn of(c: Config, name: []const u8, p: *f.Problem) !Recipe {
-        if (c.mode == .bf16 or c.mode == .exl3) return .{};
+        if (c.mode == .bf16 or c.mode == .utq) return .{};
+        if (c.mode == .exl3) {
+            if (c.default.format == .bf16) return .{};
+            const wanted_exl3 = keys.canonical(name);
+            // Keep token lookup table and tiny MoE router gates in BF16.
+            if (matchesSuffix(wanted_exl3, "embed_tokens") or
+                matchesSuffix(wanted_exl3, "mlp.gate") or
+                matchesSuffix(wanted_exl3, "mlp.shared_expert_gate"))
+                return .{};
+            if (c.block.get("backbone_exclude")) |v| {
+                if (v != .array) return p.reject("backbone_exclude");
+                for (v.array.items) |item| {
+                    if (item != .string) return p.reject("backbone_exclude");
+                    const s = keys.canonical(item.string);
+                    if (matchesSuffix(wanted_exl3, s)) return .{};
+                }
+            }
+            return c.default;
+        }
         const wanted = keys.canonical(name);
         if (c.mode == .fp8_block) {
             return if (try isExcluded(c.block, &.{ "modules_to_not_convert", "ignore", "exclude_modules" }, wanted, p)) .{} else c.default;
@@ -108,6 +131,10 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
         if (v != .null) return p.reject(key);
     };
     const method = o.get("quant_method");
+    if (method != null and f.word(method.?, "utq")) {
+        if (o.get("format")) |v| if (v != .null and !f.word(v, "utq.v1")) return p.reject("quantization_config.format");
+        return .{ .mode = .utq };
+    }
     if (method != null and f.word(method.?, "exl3")) {
         const cb = o.get("codebook") orelse return p.reject("quantization_config.codebook");
         const codebook: Exl3Codebook = if (f.word(cb, "mul1"))
@@ -118,9 +145,17 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
             .inst3
         else
             return p.reject("quantization_config.codebook");
-        if (o.get("out_scales")) |v| if (v != .null and !f.word(v, "always") and !f.word(v, "auto") and !f.word(v, "never"))
+        if (o.get("out_scales")) |v| if (v != .null and v != .bool and !f.word(v, "always") and !f.word(v, "auto") and !f.word(v, "never"))
             return p.reject("quantization_config.out_scales");
-        return .{ .mode = .exl3, .exl3_codebook = codebook };
+        var default: Recipe = .{};
+        if (o.get("backbone_bits")) |bv| if (bv != .null) {
+            const bb = try f.int(o, "backbone_bits", p);
+            if (bb != 4 and bb != 8) return p.reject("backbone_bits");
+            const bg = try f.natural(o, "backbone_group_size", 64, p);
+            if (bg != 32 and bg != 64 and bg != 128) return p.reject("backbone_group_size");
+            default = .{ .format = if (bb == 4) .mlx4 else .mlx8, .group = bg };
+        };
+        return .{ .block = o, .mode = .exl3, .exl3_codebook = codebook, .default = default };
     }
     if (method != null and f.word(method.?, "fp8")) {
         try f.known(o, &.{ "quant_method", "weight_block_size", "activation_scheme", "weight_per_tensor", "act_per_tensor", "modules_to_not_convert", "modules_to_convert", "fmt" }, p);

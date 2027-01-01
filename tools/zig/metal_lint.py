@@ -31,8 +31,10 @@ memcpy memset mem_flags
 """.split())
 STANDARD |= set("divide signbit ldexp atomic_thread_fence __metal_exp __metal_fabs get_destination_cooperative_tensor get_left_input_cooperative_tensor get_right_input_cooperative_tensor".split())
 MEMBERS = set("load store run slice get_extents get_rank get_dim_size get_shape thread_elements get_multidimensional_index read write sample get_width get_height".split())
+MEMBERS |= {"get_capacity", "is_valid_element"}
 STANDARD.add("ilogb")
 STANDARD.add("nextafter")
+STANDARD.add("unpack")
 STANDARD_TYPES = set("tensor tensor_view simdgroup_matrix simdgroup_float8x8 simdgroup_half8x8 simdgroup_bfloat8x8 vec array matmul2d_descriptor dextents extents atomic_uint atomic_int atomic_ulong atomic_long atomic_float atomic_bool vote_t".split())
 KEYWORDS = set("if for while switch return sizeof alignof decltype static_assert static_cast reinterpret_cast const_cast dynamic_cast constexpr else _Pragma __attribute__ coherent alignas".split())
 QUALIFIERS = set("const constexpr static inline volatile device constant thread threadgroup packed signed unsigned typename class struct".split())
@@ -93,15 +95,22 @@ def declarations(tokens, types, type_hits=None):
     if type_hits is None:
         type_hits = {}
     for i, word in enumerate(tokens[:-1]):
-        if word not in types:
+        if word == "decltype" and tokens[i + 1] == "(":
+            depth, j = 1, i + 2
+            while j < len(tokens) and depth:
+                depth += (tokens[j] == "(") - (tokens[j] == ")")
+                j += 1
+        elif word not in types:
             hit = type_hits.get(word)
             if hit is None:
                 hit = bool(TYPE.fullmatch(word))
                 type_hits[word] = hit
             if not hit:
                 continue
-        j = i + 1
-        if tokens[j] == "<":
+            j = i + 1
+        else:
+            j = i + 1
+        if j < len(tokens) and tokens[j] == "<":
             j = angle(tokens, j) + 1
         while j < len(tokens) and (tokens[j] in QUALIFIERS or tokens[j] in ("*", "&")):
             j += 1
@@ -240,9 +249,10 @@ def lint(text, metal_version=400):
             continue
         owner = owners[i]
         if word == "threadgroup":
+            view_argument = i >= 2 and tokens[i - 1] == "<" and tokens[i - 2] in ("tensor", "tensor_view")
             end = next((j for j in range(i + 1, n_tok) if tokens[j] in (";", "=")), n_tok)
             declaration = tokens[i + 1:end]
-            if (owner is None or not owner[5]) and not any(v in declaration for v in ("*", "&")):
+            if not view_argument and (owner is None or not owner[5]) and not any(v in declaration for v in ("*", "&")):
                 # Address-space parameters and aliases do not allocate threadgroup storage.
                 if owner is not None or not any(f[1] < i < f[2] for f in functions):
                     note(i, "threadgroup-scope", "threadgroup")
@@ -254,7 +264,11 @@ def lint(text, metal_version=400):
             if closing > call_at:
                 call_at = closing + 1
         if call_at < n_tok and tokens[call_at] == "(" and i not in declared_functions:
-            if word not in known_calls and not (i > 0 and tokens[i - 1] in (".", "->") and word in MEMBERS) and not is_type(word):
+            member_call = i > 0 and word in MEMBERS and (
+                tokens[i - 1] in (".", "->") or
+                (tokens[i - 1] == "template" and i > 1 and tokens[i - 2] in (".", "->"))
+            )
+            if word not in known_calls and not member_call and not is_type(word):
                 declaration = i > 0 and (tokens[i - 1] in types or is_type(tokens[i - 1]))
                 constructor = owner and word in symbols[owner[3]] and i > 0 and tokens[i - 1] in (">", ">>", ",")
                 if not declaration and not constructor:

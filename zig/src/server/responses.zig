@@ -82,8 +82,19 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
 pub fn postGated(srv: *Server, conn: *Conn, a: Allocator, held: ?*request_gate.Held) void {
     var cx: Cx = .{ .a = a };
     const r = incoming.request(srv, conn, a, &cx) orelse return;
+    finishPost(srv, conn, a, &cx, r, held);
+}
+
+/// POST /v1/responses on an already-parsed JSON body.
+pub fn postParsed(srv: *Server, conn: *Conn, a: Allocator, body: Value, held: ?*request_gate.Held) void {
+    var cx: Cx = .{ .a = a };
+    const r = incoming.fromBody(srv, conn, a, &cx, body) orelse return;
+    finishPost(srv, conn, a, &cx, r, held);
+}
+
+fn finishPost(srv: *Server, conn: *Conn, a: Allocator, cx: *Cx, r: incoming.Request, held: ?*request_gate.Held) void {
     if (r.t.background) return background.create(srv, conn, a, r.body, r.t, held);
-    switch (turn(srv, a, conn, &cx, r.body, r.t, @import("responses_sink.zig").sse(conn), .{})) {
+    switch (turn(srv, a, conn, cx, r.body, r.t, @import("responses_sink.zig").sse(conn), .{})) {
         .streamed => {},
         .refused => |x| routes.sendValue(conn, a, x.status, x.payload),
         .whole => |final| routes.sendValue(conn, a, 200, final),
@@ -118,7 +129,7 @@ pub fn turn(srv: *Server, a: Allocator, conn: *Conn, cx: *Cx, body: Value, t: tr
     var out: Wire = .{ .reply = &reply };
     cancel_ids.alias = base.get("id").?.string; // the cancel route takes the response's id too
     defer cancel_ids.alias = null;
-    openai.runNamed(srv, a, out.out(), .{ .conn = conn }, true, t.chat, t.format, true, false);
+    openai.runNamed(srv, a, out.out(), .{ .conn = conn }, true, t.chat, t.format, true, false, false);
     if (out.opened or conn.broken) return .{ .streamed = reply.final };
     const status = out.status orelse return .{ .streamed = null };
     if (status != 200) return .{ .refused = .{ .status = status, .payload = out.payload } };
@@ -205,6 +216,7 @@ pub const Reply = struct {
     items: std.ArrayList(*json.Object) = .empty,
     current: ?*json.Object = null,
     buffers: std.ArrayList(std.ArrayList(u8)) = .empty,
+    logprob_bufs: std.ArrayList(std.ArrayList(Value)) = .empty, // each item's carried logprob rows; the owner's "logprobs" holds the live slice
     done: std.ArrayList(bool) = .empty,
     calls: std.AutoArrayHashMapUnmanaged(i64, *json.Object) = .empty,
     seq: u64 = 0,
@@ -288,6 +300,7 @@ pub const Reply = struct {
         }
         r.items.append(r.a, item) catch return error.Closed;
         r.buffers.append(r.a, .empty) catch return error.Closed;
+        r.logprob_bufs.append(r.a, .empty) catch return error.Closed;
         r.done.append(r.a, false) catch return error.Closed;
         r.current = item;
         try r.event("response.output_item.added", &.{ .{ "output_index", try r.int(r.items.items.len - 1) }, .{ "item", .{ .object = item } } });
@@ -355,7 +368,7 @@ pub const Reply = struct {
         const item = if (reuse) r.current.? else try r.open(kind, "", "");
         const part = item.get("content").?.array[0].object;
         try r.put(part, "text", .{ .string = try r.append(item, text) });
-        const entries: Value = .{ .array = if (rows) |list| try r.carry(part, list) else &.{} };
+        const entries: Value = .{ .array = if (rows) |list| try r.carry(r.index(item), part, list) else &.{} };
         const where_id = item.get("id").?;
         const where_index = try r.int(r.index(item));
         if (std.mem.eql(u8, kind, "message")) {
@@ -366,9 +379,10 @@ pub const Reply = struct {
     }
 
     /// `list` appended to what `owner` already carries; returns `list`.
-    fn carry(r: *Reply, owner: *json.Object, list: []Value) E![]Value {
-        const had = if (owner.get("logprobs")) |v| v.array else &.{};
-        try r.put(owner, "logprobs", .{ .array = std.mem.concat(r.a, Value, &.{ had, list }) catch return error.Closed });
+    fn carry(r: *Reply, at: usize, owner: *json.Object, list: []Value) E![]Value {
+        const buffer = &r.logprob_bufs.items[at];
+        buffer.appendSlice(r.a, list) catch return error.Closed;
+        try r.put(owner, "logprobs", .{ .array = buffer.items });
         return list;
     }
 
@@ -418,7 +432,7 @@ pub const Reply = struct {
             added.append(r.a, .{ .item = item, .owner = item, .rows = list }) catch return error.Closed;
         };
         for (added.items) |one| {
-            _ = try r.carry(one.owner, one.rows);
+            _ = try r.carry(r.index(one.item), one.owner, one.rows);
             const where = try r.int(r.index(one.item));
             const entries: Value = .{ .array = one.rows };
             if (one.item == one.owner) {

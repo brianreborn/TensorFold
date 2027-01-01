@@ -43,6 +43,7 @@ pub const GateUp = extern struct {
     k: c_int,
     topk: c_int,
     pad: c_int = 0,
+    row_ptrs: u64 = 0,
 };
 
 /// Mirrors RelDown: the grouped pairs' codes [pairs, k] and scales, w2 and its scales; bf16 partials [pairs, n].
@@ -57,12 +58,29 @@ pub const Down = extern struct {
     part: u64,
     n: c_int,
     k: c_int,
+    row_ptrs: u64 = 0,
 };
 
 /// Mirrors RelCombine: grouped partials, pair_of, the shared expert's bf16 rows (optional) into y.
 pub const Combine = extern struct {
     part: u64,
     pair_of: u64,
+    shared: u64 = 0,
+    shared_ld: i64 = 0,
+    y: u64,
+    y_ld: i64,
+    y_col: i64 = 0,
+    m: c_int,
+    n: c_int,
+    topk: c_int,
+    f32: c_int = 0,
+};
+
+/// Mirrors RelTfq6Combine: ey [m, topk, n] bf16 weighted by wts + optional shared [m, n] into y.
+pub const Tfq6Combine = extern struct {
+    ey: u64,
+    wts: u64,
+    wts_ld: i64,
     shared: u64 = 0,
     shared_ld: i64 = 0,
     y: u64,
@@ -88,8 +106,8 @@ pub const Swiglu = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Group) == 72 and @sizeOf(GateUp) == 176 and @sizeOf(Down) == 72);
-    std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Swiglu) == 64);
+    std.debug.assert(@sizeOf(Group) == 72 and @sizeOf(GateUp) == 184 and @sizeOf(Down) == 80);
+    std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Tfq6Combine) == 80 and @sizeOf(Swiglu) == 64);
 }
 
 pub const group_threads = 1024;
@@ -113,39 +131,48 @@ pub const Scratch = struct {
 
 /// A staged pair tile (release_moe_tile.cuh's ExCfg): pairs and threads a CTA, dynamic shared bytes.
 pub const Tile = struct { pairs: u32, cols: u32, threads: u32, smem: u32 };
-pub const Size = enum { decode, prompt };
+pub const Size = enum { slim, decode, prompt };
 
-/// nb matrices (2: gate/up, 1: down): 16 pairs x 32 columns (decode) or 64 x 64 (prompt), 4 stages of 4 K groups.
+/// nb matrices (2: gate/up, 1: down): slim KG=8 decode (4/8 x 32, 2/3 stages) or 64 x 64 prompt (4 stages of 4).
 pub fn tile(nb: u32, size: Size) Tile {
-    const bm: u32 = if (size == .decode) 16 else 64;
-    const bn: u32 = if (size == .decode) 32 else 64;
-    const kg: u32 = 4;
-    const stage = (bm * 32 * kg + nb * bn * 16 * kg + bm * kg + nb * bn * kg + 127) & ~@as(u32, 127);
-    return .{ .pairs = bm, .cols = bn, .threads = if (size == .decode) 32 else 128, .smem = 4 * stage + bm * 16 };
+    if (size == .prompt) {
+        const stage = (64 * 32 * 4 + nb * 64 * 16 * 4 + 64 * 4 + nb * 64 * 4 + 127) & ~@as(u32, 127);
+        return .{ .pairs = 64, .cols = 64, .threads = 128, .smem = 4 * stage + 64 * 16 };
+    }
+    const bm: u32 = if (nb == 2 and size == .slim) 4 else 8;
+    const bn: u32 = 32;
+    const kg: u32 = 8;
+    const st: u32 = if (nb == 2) 2 else 3;
+    const stage = (bm * 32 * kg + nb * bn * 16 * kg + (bm + nb * bn) * kg + 127) & ~@as(u32, 127);
+    return .{ .pairs = bm, .cols = bn, .threads = 32, .smem = st * stage + bm * 16 };
 }
 
-/// The staged tile a routed launch takes: 16 pairs while a held slot averages at most 16 pairs, else 64.
+/// The staged tile a routed launch takes: slim (m <= 4) or decode while held slots average <= 16 pairs, else prompt.
 pub fn sizeOf(m: usize, topk: usize, nslots: usize) Size {
-    return if (m * topk <= 16 * nslots) .decode else .prompt;
+    if (m * topk > 16 * nslots) return .prompt;
+    return if (m <= 4) .slim else .decode;
 }
 
 pub const Functions = struct {
     group: cuda.Function,
-    /// [decode, prompt, warp]: the staged tiles and the stage-free warp form (bit-equal)
-    gateup: [3]cuda.Function,
-    down: [3]cuda.Function,
+    /// [slim, decode, prompt, warp]: the staged tiles and the stage-free warp form (bit-equal)
+    gateup: [4]cuda.Function,
+    down: [4]cuda.Function,
     combine: cuda.Function,
+    tfq6_combine: cuda.Function,
     swiglu: cuda.Function,
 
     pub fn resolve(m: cuda.Module) !Functions {
+        const dn = try m.function("tf_dsv41_rel_down");
         const f: Functions = .{
             .group = try m.function("tf_dsv41_rel_group"),
-            .gateup = .{ try m.function("tf_dsv41_rel_gateup"), try m.function("tf_dsv41_rel_gateup_prompt"), try m.function("tf_dsv41_rel_gateup_warp") },
-            .down = .{ try m.function("tf_dsv41_rel_down"), try m.function("tf_dsv41_rel_down_prompt"), try m.function("tf_dsv41_rel_down_warp") },
+            .gateup = .{ try m.function("tf_dsv41_rel_gateup_slim"), try m.function("tf_dsv41_rel_gateup"), try m.function("tf_dsv41_rel_gateup_prompt"), try m.function("tf_dsv41_rel_gateup_warp") },
+            .down = .{ dn, dn, try m.function("tf_dsv41_rel_down_prompt"), try m.function("tf_dsv41_rel_down_warp") },
             .combine = try m.function("tf_dsv41_rel_combine"),
+            .tfq6_combine = try m.function("tf_dsv41_rel_tfq6_combine"),
             .swiglu = try m.function("tf_dsv41_rel_swiglu_actq"),
         };
-        for ([_]Size{ .decode, .prompt }) |size| for ([_]u32{ 2, 1 }, [_]cuda.Function{ f.gateup[@backingInt(size)], f.down[@backingInt(size)] }) |nb, fun| {
+        for ([_]Size{ .slim, .decode, .prompt }) |size| for ([_]u32{ 2, 1 }, [_]cuda.Function{ f.gateup[@backingInt(size)], f.down[@backingInt(size)] }) |nb, fun| {
             const t = tile(nb, size);
             if (t.smem > 48 * 1024) try fun.allowDynamicShared(t.smem);
         };
@@ -185,10 +212,10 @@ pub const Ops = struct {
         if (n <= 0 or k <= 0 or @rem(n, 32) != 0 or @rem(k, 32) != 0) return error.Shape;
     }
 
-    /// A routed launch of `funs` (decode, prompt, warp) over the tiles of m rows; `how` (tests) picks other grids.
-    fn routed(o: Ops, funs: [3]cuda.Function, args: *cuda.Args, nb: u32, m: usize, topk: usize, nslots: usize, n: usize, how: Launch) !void {
+    /// Routed launch of `funs` (slim, decode, prompt, warp) over m rows; `how` (tests) picks other grids.
+    fn routed(o: Ops, funs: [4]cuda.Function, args: *cuda.Args, nb: u32, m: usize, topk: usize, nslots: usize, n: usize, how: Launch) !void {
         switch (how) {
-            .warps => |grid| return cuda.launch.launch(funs[2], .{ .grid = .{ .x = grid }, .block = .{ .x = tile_threads } }, o.s, args),
+            .warps => |grid| return cuda.launch.launch(funs[3], .{ .grid = .{ .x = grid }, .block = .{ .x = tile_threads } }, o.s, args),
             else => {},
         }
         const size = sizeOf(m, topk, nslots);
@@ -223,6 +250,15 @@ pub const Ops = struct {
         try cuda.launch.launch(o.f.combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 
+    pub fn tfq6Combine(o: Ops, p: Tfq6Combine) !void {
+        if (p.m <= 0 or p.n <= 0 or p.topk <= 0 or p.ey == 0 or p.wts == 0 or p.wts_ld < p.topk or p.y == 0 or p.y_col < 0 or p.y_ld < p.y_col + p.n) return error.Shape;
+        if (p.shared != 0 and p.shared_ld < p.n) return error.Shape;
+        var args: cuda.Args = .{};
+        args.add(p);
+        const total = @as(u64, @intCast(p.m)) * @as(u64, @intCast(p.n));
+        try cuda.launch.launch(o.f.tfq6_combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
+    }
+
     pub fn swigluActq(o: Ops, p: Swiglu) !void {
         if (p.m <= 0 or p.n <= 0 or @rem(p.n, 32) != 0 or p.gate_ld < p.n or p.up_ld < p.n) return error.Shape;
         var args: cuda.Args = .{};
@@ -236,13 +272,16 @@ pub const Ops = struct {
 pub fn checkGateUp(p: GateUp) !void {
     try Ops.checkTiles(p.n, p.k);
     if (p.x_ld < p.k or @rem(p.x_ld, 16) != 0 or (p.x + p.x_off) % 16 != 0 or p.xs_ld < @divExact(p.k, 32)) return error.Shape;
-    if (p.w1 % 16 != 0 or p.w3 % 16 != 0 or p.w1 == 0 or p.w3 == 0 or p.s1 == 0 or p.s3 == 0) return error.Shape;
+    if (p.row_ptrs != 0) {
+        if (p.row_ptrs % 8 != 0 or p.w1 % 16 != 0 or p.w3 % 16 != 0 or p.s1 == 0 or p.w3 == 0 or p.s3 == 0) return error.Shape;
+    } else if (p.w1 % 16 != 0 or p.w3 % 16 != 0 or p.w1 == 0 or p.w3 == 0 or p.s1 == 0 or p.s3 == 0) return error.Shape;
 }
 
 /// Down's: whole groups, 16-byte code rows and weight rows.
 pub fn checkDown(p: Down) !void {
     try Ops.checkTiles(p.n, p.k);
     if (p.x % 16 != 0 or p.w2 % 16 != 0 or p.w2 == 0 or p.s2 == 0) return error.Shape;
+    if (p.row_ptrs != 0 and p.row_ptrs % 8 != 0) return error.Shape;
 }
 
 /// Combine's: rows and columns, an output column offset at or past 0 inside its row stride.
@@ -282,6 +321,17 @@ test "release experts: refusals of misaligned weights and code rows, and of a co
     try std.testing.expectError(error.Shape, checkCombine(c));
     c.y_ld = 5128;
     try checkCombine(c);
+    var gu_ssd = gu;
+    gu_ssd.row_ptrs = 64;
+    gu_ssd.w1 = 0;
+    try checkGateUp(gu_ssd);
+    gu_ssd.row_ptrs = 68;
+    try std.testing.expectError(error.Shape, checkGateUp(gu_ssd));
+    var dn_ssd = dn;
+    dn_ssd.row_ptrs = 64;
+    try checkDown(dn_ssd);
+    dn_ssd.row_ptrs = 68;
+    try std.testing.expectError(error.Shape, checkDown(dn_ssd));
 }
 
 test "release experts: the warp tiles cover every active slot's column blocks; shapes refused" {
@@ -290,10 +340,14 @@ test "release experts: the warp tiles cover every active slot's column blocks; s
     try std.testing.expectEqual(@as(u64, 3 * 18), tileWarps(1, 3, 128, 576));
     try std.testing.expectError(error.Shape, Ops.checkTiles(570, 5120));
     try std.testing.expectEqual(@as(usize, 2048 * 6), Scratch.of(2048, 6, 384).pairs);
-    try std.testing.expectEqual(@as(u32, 26368), tile(2, .decode).smem);
+    try std.testing.expectEqual(@as(u32, 19776), tile(2, .slim).smem);
+    try std.testing.expectEqual(@as(u32, 21888), tile(2, .decode).smem);
     try std.testing.expectEqual(@as(u32, 69632), tile(2, .prompt).smem);
-    try std.testing.expectEqual(@as(u32, 17664), tile(1, .decode).smem);
+    try std.testing.expectEqual(@as(u32, 19712), tile(1, .slim).smem);
+    try std.testing.expectEqual(@as(u32, 19712), tile(1, .decode).smem);
     try std.testing.expectEqual(@as(u32, 52224), tile(1, .prompt).smem);
+    try std.testing.expectEqual(Size.slim, sizeOf(4, 6, 384));
+    try std.testing.expectEqual(Size.decode, sizeOf(5, 6, 384));
     try std.testing.expectEqual(Size.decode, sizeOf(16, 6, 384));
     try std.testing.expectEqual(Size.prompt, sizeOf(2048, 6, 384));
 }

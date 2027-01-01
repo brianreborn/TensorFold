@@ -8,6 +8,7 @@ const loader = @import("loader.zig");
 test {
     _ = @import("config.zig");
     _ = @import("route_window.zig");
+    _ = @import("greedy_key.zig");
     _ = @import("serve_snapshot_layout.zig");
     _ = @import("attention_slots.zig");
     _ = @import("mla_attention.zig");
@@ -15,7 +16,10 @@ test {
     _ = @import("rope.zig");
     _ = @import("rank_weights.zig");
     _ = @import("cuda_model.zig");
+    _ = @import("cuda_model_load.zig");
     _ = @import("index_recall.zig");
+    _ = @import("cache_slots.zig");
+    _ = @import("lookup_rows.zig");
     _ = @import("forward.zig");
     _ = @import("exl3_weights.zig");
     _ = @import("mla_weights.zig");
@@ -24,6 +28,7 @@ test {
     _ = @import("nvfp4_weights_test.zig");
     _ = @import("fp8_pack_test.zig");
     _ = @import("vision_config_test.zig");
+    _ = @import("vision_prompt.zig");
     _ = @import("hc_cuda.zig");
     _ = @import("ihc_fused_cuda.zig");
     _ = @import("route_cuda.zig");
@@ -57,13 +62,13 @@ test "Engram gathers the selected affine rows in token and head order" {
     const table: engram_rows.Table = .{
         .map = .{ .bytes = std.mem.asBytes(&lookup), .pad = 0 },
         .hash = .{ .multipliers = .{ 3, 5, 7 }, .primes = @splat(2), .offsets = offsets },
-        .affine = .{
+        .storage = .{ .affine = .{
             .words = tensor(.u32, n, 4, std.mem.asBytes(&words)),
             .scales = tensor(.bf16, n, 1, std.mem.asBytes(&scales)),
             .biases = tensor(.bf16, n, 1, std.mem.asBytes(&biases)),
             .bits = 4,
             .group = 32,
-        },
+        } },
         .width = 32,
     };
     const a = std.testing.allocator;
@@ -76,6 +81,33 @@ test "Engram gathers the selected affine rows in token and head order" {
         const from_first = i / 32 < engram.columns;
         const on = from_first == (head < engram.heads);
         try std.testing.expectEqual(@as(u16, if (on) 0x4150 else 0), word); // BF16 13.0 or 0.0
+    }
+    try std.testing.expectError(error.BadEngramOutput, table.gather(a, &.{window0}, out[1..]));
+}
+
+test "Engram gathers direct BF16 rows in token and head order" {
+    const n = engram.columns * 2;
+    var rows: [n][32]u16 = undefined;
+    var offsets: [engram.columns]u32 = undefined;
+    for (&rows, 0..) |*row, i| row.* = @splat(if (i % 2 == 0) 0x3f80 else 0x4150);
+    for (&offsets, 0..) |*offset, i| offset.* = @intCast(i * 2);
+    const lookup = [2]u32{ 0, 1 };
+    const table: engram_rows.Table = .{
+        .map = .{ .bytes = std.mem.asBytes(&lookup), .pad = 0 },
+        .hash = .{ .multipliers = .{ 3, 5, 7 }, .primes = @splat(2), .offsets = offsets },
+        .storage = .{ .bf16 = tensor(.bf16, n, 32, std.mem.asBytes(&rows)) },
+        .width = 32,
+    };
+    const a = std.testing.allocator;
+    const window0 = [3]u32{ 1, 0, 1 };
+    const window1 = [3]u32{ 0xffffffff, 0, 1 };
+    var out: [2 * engram.columns * 32]u16 = undefined;
+    try table.gather(a, &.{ window0, window1 }, &out);
+    for (out, 0..) |word, i| {
+        const head = (i / 32) % engram.columns;
+        const from_first = i / 32 < engram.columns;
+        const on = from_first == (head < engram.heads);
+        try std.testing.expectEqual(@as(u16, if (on) 0x4150 else 0x3f80), word);
     }
     try std.testing.expectError(error.BadEngramOutput, table.gather(a, &.{window0}, out[1..]));
 }
@@ -329,4 +361,71 @@ test "a packed U32 affine weight without its scales and biases is refused" {
         .{ .name = "model.layers.0.self_attn.compressed_indexer.query_projection.weight", .dtype = "U32", .shape = &.{1}, .bytes = &auxiliary_wide_data },
     };
     try std.testing.expectError(error.UnusedHy4Tensors, finishEntries(a, io, &entries, model));
+}
+
+test "Metal upload releases the head and each block before reading the next shared-shard weights" {
+    const plan = @import("metal_upload.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{
+        "head",                                                              "block0",                                                            "block1",
+        "model.layers.1.engram_layer.lookup_table",                          "model.layers.1.engram_layer.multi_head_embedding.embedding.weight", "model.layers.1.engram_layer.multi_head_embedding.embedding.scales",
+        "model.layers.1.engram_layer.multi_head_embedding.embedding.biases",
+    };
+    const values = [_]u8{ 11, 22, 33, 44, 55, 66, 77 };
+    const fixture = core.checkpoint_fixture;
+    var entries: [names.len]fixture.Entry = undefined;
+    for (&entries, names, 0..) |*entry, name, i| entry.* = .{ .name = name, .dtype = "U8", .shape = &.{1}, .bytes = values[i..][0..1] };
+    try fixture.write(a, io, tmp.dir, "model.safetensors", &entries);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var ck = try core.Checkpoint.openModel(a, io, dir);
+    defer ck.close();
+    const Fixture = struct {
+        ck: *core.Checkpoint,
+        released: usize = 0,
+        const Copy = struct {
+            byte: u8,
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub fn uploadHead(self: *@This()) !Copy {
+            return self.copy(0);
+        }
+        pub fn uploadBlock(self: *@This(), i: u32) !Copy {
+            return self.copy(i + 1);
+        }
+        fn copy(self: *@This(), i: usize) !Copy {
+            try std.testing.expectEqual(i, self.released);
+            return .{ .byte = (try self.ck.get(names[i])).bytes[0] };
+        }
+        pub fn releaseExcept(self: *@This(), keep: []const []const u8) void {
+            std.testing.expectEqual(@as(usize, 4), keep.len) catch @panic("missing Engram dependency");
+            for (keep, names[3..]) |bytes, name| {
+                const stored = self.ck.get(name) catch @panic("missing Engram tensor");
+                std.testing.expectEqual(stored.bytes.ptr, bytes.ptr) catch @panic("wrong retained range");
+            }
+            self.ck.releaseExcept(keep);
+            self.released += 1;
+        }
+    };
+    const keep = try plan.retained(a, &ck, &.{2}, true, false);
+    defer a.free(keep);
+    const bf16_keep = try plan.retained(a, &ck, &.{2}, true, true);
+    defer a.free(bf16_keep);
+    try std.testing.expectEqual(@as(usize, 2), bf16_keep.len);
+    try std.testing.expectEqual(keep[0].ptr, bf16_keep[0].ptr);
+    try std.testing.expectEqual(keep[1].ptr, bf16_keep[1].ptr);
+    const copied_tables = try plan.retained(a, &ck, &.{2}, false, false);
+    defer a.free(copied_tables);
+    try std.testing.expectEqual(@as(usize, 1), copied_tables.len);
+    try std.testing.expectEqual(keep[0].ptr, copied_tables[0].ptr);
+    var recording: Fixture = .{ .ck = &ck };
+    var head: Fixture.Copy = undefined;
+    var blocks: [2]Fixture.Copy = undefined;
+    try plan.run(&recording, keep, &recording, &head, blocks[0..]);
+    try std.testing.expectEqual(@as(usize, 3), recording.released);
+    try std.testing.expectEqualSlices(u8, values[0..3], &.{ head.byte, blocks[0].byte, blocks[1].byte });
+    for (keep, values[3..]) |bytes, expected| try std.testing.expectEqual(expected, bytes[0]);
 }

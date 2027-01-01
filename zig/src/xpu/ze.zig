@@ -13,6 +13,7 @@ pub const Api = struct {
     zeCommandQueueCreate: *const fn (H, H, *const QueueDesc, *H) callconv(.c) u32,
     zeCommandQueueExecuteCommandLists: *const fn (H, u32, [*]H, H) callconv(.c) u32,
     zeCommandQueueSynchronize: *const fn (H, u64) callconv(.c) u32,
+    zeCommandQueueDestroy: *const fn (H) callconv(.c) u32,
     zeCommandListCreate: *const fn (H, H, *const ListDesc, *H) callconv(.c) u32,
     zeCommandListCreateImmediate: *const fn (H, H, *const QueueDesc, *H) callconv(.c) u32,
     zeCommandListClose: *const fn (H) callconv(.c) u32,
@@ -111,6 +112,9 @@ pub const GraphApi = struct {
     zeCommandListEndGraphCaptureExt: *const fn (H, ?*const anyopaque, *H) callconv(.c) u32,
     zeGraphInstantiateExt: *const fn (H, ?*const anyopaque, *H) callconv(.c) u32,
     zeCommandListAppendGraphExt: *const fn (H, H, ?*const anyopaque, H, u32, ?[*]H) callconv(.c) u32,
+    zeGraphDestroyExt: *const fn (H) callconv(.c) u32,
+    zeExecutableGraphDestroyExt: *const fn (H) callconv(.c) u32,
+    zeCommandListIsGraphCaptureEnabledExt: *const fn (H) callconv(.c) u32,
 };
 
 pub const DeviceProperties = extern struct {
@@ -150,6 +154,10 @@ pub const queue_in_order: u32 = 1 << 1;
 pub const ListDesc = extern struct { stype: u32 = 0xf, pNext: ?*const anyopaque = null, ordinal: u32 = 0, flags: u32 = 0 };
 pub const list_in_order: u32 = 1 << 3;
 pub const DeviceAllocDesc = extern struct { stype: u32 = 0x15, pNext: ?*const anyopaque = null, flags: u32 = 0, ordinal: u32 = 0 };
+/// ZE_extension_memory_compression_hints descriptor (stype 0x1000b) chained on DeviceAllocDesc.pNext.
+pub const MemoryCompressionHintsExtDesc = extern struct { stype: u32 = 0x1000b, pNext: ?*const anyopaque = null, flags: u32 = compression_uncompressed };
+/// ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED: keep P2P spin buffers and epoch flags out of render compression.
+pub const compression_uncompressed: u32 = 1 << 1;
 pub const HostAllocDesc = extern struct { stype: u32 = 0x16, pNext: ?*const anyopaque = null, flags: u32 = 0 };
 pub const ModuleDesc = extern struct {
     stype: u32 = 0x1b,
@@ -213,17 +221,19 @@ pub const Gpu = struct {
     owned: Owned = .{}, // what close() gives back
 
     /// Every allocation, kernel, module, list and event made through this Gpu, destroyed by close().
-    const Owned = struct {
+    pub const Owned = struct {
         mems: std.AutoHashMapUnmanaged(usize, void) = .empty,
         kernels: std.ArrayList(H) = .empty,
         modules: std.ArrayList(H) = .empty,
         lists: std.ArrayList(H) = .empty,
+        reg_lists: std.ArrayList(H) = .empty,
+        queues: std.ArrayList(H) = .empty,
         events: std.ArrayList(H) = .empty,
         pools: std.ArrayList(H) = .empty,
     };
     const own_alloc = std.heap.c_allocator;
 
-    fn keep(list: *std.ArrayList(H), h: H, destroy: *const fn (H) callconv(.c) u32) Error!H {
+    pub fn keep(list: *std.ArrayList(H), h: H, destroy: *const fn (H) callconv(.c) u32) Error!H {
         list.append(own_alloc, h) catch {
             _ = destroy(h);
             return error.OutOfMemory;
@@ -251,7 +261,7 @@ pub const Gpu = struct {
     /// Drains all peer command lists first, then frees resources across the group and closes the shared context.
     pub fn closePeers(gpus: []Gpu) void {
         if (gpus.len == 0) return;
-        for (gpus) |*g| for (g.owned.lists.items) |l| if (g.api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)) != 0) {
+        for (gpus) |*g| if (!@import("ze_commands.zig").drain(&g.api, &g.owned)) {
             std.log.warn("XPU: a command list did not drain at closePeers; memory and context stay until the process ends", .{});
             return;
         };
@@ -269,19 +279,21 @@ pub const Gpu = struct {
     }
 
     fn releasePeer(api: *const Api, context: H, o: *Owned, destroy_ctx: bool) bool {
-        for (o.lists.items) |l| if (api.zeCommandListHostSynchronize(l, std.math.maxInt(u64)) != 0) {
+        if (!@import("ze_commands.zig").drain(api, o)) {
             std.log.warn("XPU: a command list did not drain at close; its memory and context stay until the process ends", .{});
             return false;
-        };
+        }
         for (o.events.items) |e| _ = api.zeEventDestroy(e);
         for (o.pools.items) |p| _ = api.zeEventPoolDestroy(p);
         for (o.kernels.items) |k| _ = api.zeKernelDestroy(k);
         for (o.modules.items) |m| _ = api.zeModuleDestroy(m);
         for (o.lists.items) |l| _ = api.zeCommandListDestroy(l);
+        for (o.reg_lists.items) |l| _ = api.zeCommandListDestroy(l);
+        for (o.queues.items) |q| _ = api.zeCommandQueueDestroy(q);
         var it = o.mems.keyIterator();
         while (it.next()) |p| _ = api.zeMemFree(context, @ptrFromInt(p.*));
         o.mems.deinit(own_alloc);
-        inline for (.{ &o.kernels, &o.modules, &o.lists, &o.events, &o.pools }) |l| l.deinit(own_alloc);
+        inline for (.{ &o.kernels, &o.modules, &o.lists, &o.reg_lists, &o.queues, &o.events, &o.pools }) |l| l.deinit(own_alloc);
         if (destroy_ctx) _ = api.zeContextDestroy(context);
         return true;
     }
@@ -434,6 +446,15 @@ pub const Gpu = struct {
         return g.keepMem(p.?);
     }
 
+    pub fn deviceAllocUncompressed(g: *Gpu, size: usize) Error!*anyopaque {
+        const hint: MemoryCompressionHintsExtDesc = .{};
+        const desc: DeviceAllocDesc = .{ .pNext = &hint };
+        var p: ?*anyopaque = null;
+        const rc = g.api.zeMemAllocDevice(g.context, &desc, size, 4096, g.device, &p);
+        if (rc != 0 or p == null) return g.deviceAlloc(size);
+        return g.keepMem(p.?);
+    }
+
     pub fn hostAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocHost(g.context, &.{}, size, 4096, &p));
@@ -458,6 +479,13 @@ pub const Gpu = struct {
         try check(g.api.zeCommandListCreateImmediate(g.context, g.device, &.{ .ordinal = ordinal, .flags = 0, .mode = 2, .priority = 0 }, &l));
         return keep(&g.owned.lists, l, g.api.zeCommandListDestroy);
     }
+
+    pub const regularQueue = @import("ze_commands.zig").regularQueue;
+    pub const regularList = @import("ze_commands.zig").regularList;
+    pub const closeList = @import("ze_commands.zig").closeList;
+    pub const execList = @import("ze_commands.zig").execList;
+    pub const syncQueue = @import("ze_commands.zig").syncQueue;
+    pub const destroyList = @import("ze_commands.zig").destroyList;
 
     pub fn module(g: *Gpu, bin: []const u8) Error!H {
         var m: H = null;
@@ -486,9 +514,18 @@ pub const Gpu = struct {
 
     /// Host-visible timestamped events (GPU time of each kernel).
     pub fn events(g: *Gpu, comptime n: usize) Error![n]H {
+        return g.eventsWithFlags(n, pool_host_visible | pool_kernel_timestamp);
+    }
+
+    /// Host-visible events without kernel timestamps (lower signal overhead for DMA pipelines).
+    pub fn eventsHost(g: *Gpu, comptime n: usize) Error![n]H {
+        return g.eventsWithFlags(n, pool_host_visible);
+    }
+
+    fn eventsWithFlags(g: *Gpu, comptime n: usize, flags: u32) Error![n]H {
         @setEvalBranchQuota(100000);
         var pool: H = null;
-        try check(g.api.zeEventPoolCreate(g.context, &.{ .flags = pool_host_visible | pool_kernel_timestamp, .count = n }, 1, @ptrCast(&g.device), &pool));
+        try check(g.api.zeEventPoolCreate(g.context, &.{ .flags = flags, .count = n }, 1, @ptrCast(&g.device), &pool));
         _ = try keep(&g.owned.pools, pool, g.api.zeEventPoolDestroy);
         var out: [n]H = @splat(null);
         for (&out, 0..) |*e, i| {

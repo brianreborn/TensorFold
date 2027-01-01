@@ -126,6 +126,12 @@ const qwen27 = [_]Record{
         .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
     },
     .{
+        .launch = .{ .name = "attn_decode1", .symbol = "attn_decode1", .image = "decode", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
+        .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
+    },
+    nativeRecord("drafter128", "dscore4", 16, 0, 16),
+    nativeRecord("drafter128", "dchain_s", 64, 4096, 16),
+    .{
         .launch = .{ .name = "attn_merge", .symbol = "attn_merge", .image = "decode", .format = glue, .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 },
         .usage = .{.{ .threads = .{ 16, 1, 1 }, .sub_group = 16, .grf = 256 }},
     },
@@ -159,8 +165,8 @@ const qwen27 = [_]Record{
     prefRecord("attn_merge2", 0),
 };
 
-/// Every registered launch: the Qwen3.8-27B glue and attention, then Inkling 2's attention (xpu_records_inkling2.zig).
-pub const records = qwen27 ++ @import("xpu_records_inkling2.zig").records;
+/// Every registered launch: the Qwen3.8-27B glue and attention, then Inkling 2's (xpu_records_inkling2*.zig).
+pub const records = qwen27 ++ @import("xpu_records_inkling2.zig").records ++ @import("xpu_records_inkling2_glue.zig").records ++ @import("xpu_records_inkling2_loop.zig").records ++ @import("xpu_records_inkling2_experts.zig").records ++ @import("xpu_records_inkling2_dspark.zig").records ++ @import("xpu_records_inkling2_vision.zig").records;
 
 /// XPU_ATTN_PREF's decode-image launches (attn_pref's 8-query tile: 4096 SLM bytes); no Intel GPU receipt yet.
 fn prefRecord(comptime symbol: []const u8, slm: u32) Record {

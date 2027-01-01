@@ -1,5 +1,7 @@
 """Unit tests for tools/ci_local.py step planning, redaction, and Zig gating."""
+import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import ci_local
@@ -14,6 +16,18 @@ class CiLocalTests(unittest.TestCase):
         self.assertIn("<home>", redacted)
         self.assertIn("<ip>", redacted)
         self.assertIn("127.0.0.1", redacted)
+
+    def test_redact_text_masks_an_ip_with_a_zero_padded_octet(self):
+        for octets in (("192", "168", "001", "7"), ("10", "0", "0", "05")):
+            with self.subTest(octets):
+                redacted = ci_local.redact_text("bound to " + ".".join(octets) + " port 8080")
+                self.assertEqual(redacted, "bound to <ip> port 8080")
+        kept = "zig 999.1.1.1 at 127.0.0.1 with CUDA " + ".".join(("13", "3", "1", "008"))
+        self.assertEqual(ci_local.redact_text(kept), kept)
+
+    def test_fast_plan_checks_documentation_links(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn("tools/doc_links.py", [step.argv[1] for step in ci_local.fast_steps(root, None)])
 
     def test_os_host_plans_match_expected_platform_steps(self):
         linux_names = [s.name for s in ci_local.host_zig_steps("linux", "zig")]
@@ -48,6 +62,25 @@ class CiLocalTests(unittest.TestCase):
             results = ci_local.run_plan(root, [step], None, "0.17.0", dry_run=True)
         mock_run.assert_not_called()
         self.assertEqual(results[0].status, "PLAN")
+
+    @unittest.skipUnless(os.name == "posix", "the stand-in zig is a shell script")
+    def test_relative_zig_path_still_runs_steps_from_the_repo_root(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d, "bin", "zig")
+            fake.parent.mkdir()
+            fake.write_text("#!/bin/sh\necho 0.17.0\n")
+            fake.chmod(0o755)
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                zig_bin = ci_local.find_zig("bin/zig")
+                step = ci_local.Step("zig-version", (zig_bin, "version"), needs_zig=True)
+                results = ci_local.run_plan(root, [step], zig_bin, "0.17.0")
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(zig_bin, str(fake.resolve()))
+        self.assertEqual(results[0].status, "PASS")
 
 
 if __name__ == "__main__":

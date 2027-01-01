@@ -72,6 +72,7 @@ pub const Forward = struct {
     /// TF_DSV41_BIAS_VL loaded (every rank): image rows route with gate.bias_vl ("L<i>.moe.bias_vl")
     image_bias: bool = false,
     vision: ?*anyopaque = null, // vision_rows.Rows
+    ssd_experts: ?*@import("ssd_expert_cuda.zig").State = null,
     ids_own: std.ArrayList(u32) = .empty,
     /// the backbone layers the forward runs (all of them unless a gate runs a prefix)
     layers: ?[]const u32 = null,
@@ -142,6 +143,7 @@ pub const Forward = struct {
     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
         var o = opts;
         o.format = cfg.format; // the projection bodies follow the checkpoint's storage (EXL3 or the release's)
+        o.tfq6_moe = cfg.tfq6_moe;
         return .{ .gpa = gpa, .cfg = cfg, .widths = widths, .opts = o, .runner = runner, .comm = comm, .arena = std.heap.ArenaAllocator.init(gpa) };
     }
 
@@ -159,6 +161,7 @@ pub const Forward = struct {
     pub fn drain(f: *Forward) !void {
         if (f.init_owners.items.len > 0) try f.runner.d.synchronize();
         try f.runner.stream.synchronize();
+        if (f.ssd_experts) |s| s.releaseAfterSync();
         try f.ids_stage.wait();
         try f.uploads.wait();
         for (&f.rows_stage) |*x| try x.wait();
@@ -170,6 +173,7 @@ pub const Forward = struct {
     }
     pub fn deinitAfterDrain(f: *Forward) void {
         if (f.layer_hash) |w| w.close();
+        if (f.ssd_experts) |s| s.deinit(f.gpa);
         @import("construction.zig").deinit(f);
         f.ids_stage.close() catch unreachable;
         f.uploads.close() catch unreachable;

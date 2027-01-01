@@ -17,8 +17,9 @@ pub const Layer = struct {
     exl3: ?exl3.Experts = null,
     tfq3: ?cuda.tfq3.MoeLayer = null,
     tfq5: ?cuda.tfq5.MoeLayer = null,
+    tfq6: ?cuda.tfq6.MoeLayer = null, // every expert at the rank's width, beside a ModelOpt checkpoint (cuda_tfq6)
     count: usize,
-    shared_gu: projection.Proj, // as the checkpoint stores them: bf16, block FP8 or the MTP's MXFP8
+    shared_gu: projection.Proj, // as the checkpoint stores them: bf16, block FP8 or MXFP8
     shared_down: projection.Proj,
     shared: usize,
     top_k: usize,
@@ -33,6 +34,7 @@ pub const Scratch = struct {
     pick: u64, // i32 [rows][top_k + 1]
     wts: u64, // fp32 [rows][top_k + 1]
     plan: cuda.grouped.Plan,
+    remapped_picks: struct { ptr: u64, len: usize } = .{ .ptr = 0, .len = 0 },
     eact: u64, // bf16 [rows (top_k + 1)][width]
     ey: u64, // [rows][top_k + 1][dims]: fp32, bf16 in a prompt chunk
     sgu: u64, // bf16 [rows][2 shared]
@@ -49,7 +51,10 @@ pub const Kernels = struct {
     experts: *const experts.Kernels,
     exl3: *const exl3.Kernels,
     tfq3: ?*const cuda.tfq3.Kernels = null,
+    tfq3_prompt: ?cuda.tfq3.Prompt.Kernels = null,
+    tfq3_grouped: bool = false, // TF_GLM_TFQ3_GROUPED_MOE=1 (opt-in): grouped TFQ3 MoE prefill
     tfq5: ?*const cuda.tfq5.Kernels = null,
+    tfq6: ?*const cuda.tfq6.Kernels = null,
     put_slot: cuda.Function,
     prof: ?*prof_mod.Prof = null,
     direct: bool = false, // TF_GLM_MOE_DIRECT=1 (opt-in): see `direct`
@@ -88,6 +93,10 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     defer if (k.prof) |p| p.mark(stream, .routed);
     if (flat) return exl3.runDirect(k.exl3, stream, l.exl3.?, s.x3, x, x_stride, rows, l.count, d, l.routed.width, l.routed.limit);
     if (l.exl3) |w| return exl3.run(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact);
+    if (l.tfq6) |tl| {
+        const tk = k.tfq6 orelse return error.FormatNotLoaded;
+        return tk.moe(stream, tl, x, x_stride, s.pick, @intCast(slots), s.ey, @intCast(slots), rows, @intCast(l.top_k), l.routed.limit, .swiglu_clamp, false, true);
+    }
     if (l.tfq5) |tl| {
         const tk = k.tfq5 orelse return error.FormatNotLoaded;
         var picks_ptr = s.pick;
@@ -99,12 +108,41 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     }
     if (l.tfq3) |tl| {
         const tk = k.tfq3 orelse return error.FormatNotLoaded;
+        const grouped = if (prompt and rows >= cuda.tfq3.Prompt.min_rows and !tl.has_tfq4) k.tfq3_prompt else null;
         var picks_ptr = s.pick;
         if (tl.expert_first != 0 or tl.experts < l.count) {
+            const pairs = rows * slots;
+            if (grouped != null and pairs > s.remapped_picks.len) return error.Tfq3ScratchNotReserved;
+            // Grouped routing reads these picks while it writes plan.members.
+            picks_ptr = if (grouped != null) s.remapped_picks.ptr else s.plan.members;
             try stream.d.check(stream.d.api.cuMemsetD8Async(s.ey, 0, rows * slots * d * 4, stream.handle), "cuMemsetD8Async");
-            try cuda.tfq3_tp.remapOwnPicks(tk, stream, s.pick, s.plan.members, rows * slots, tl.expert_first, tl.experts);
-            picks_ptr = s.plan.members;
+            try cuda.tfq3_tp.remapOwnPicks(tk, stream, s.pick, picks_ptr, pairs, tl.expert_first, tl.experts);
         }
+        if (k.tfq3_grouped and grouped != null) return tk.moeGrouped(stream, tl, x, x_stride, picks_ptr, @intCast(slots), s.ey, @intCast(slots), rows, @intCast(l.top_k), l.routed.limit, 0, true, .{
+            .router = &k.experts.router,
+            .plan = s.plan,
+            .act_rot = s.eact,
+            .act_rot_elems = rows * slots * l.routed.width,
+            .route_experts = @intCast(l.count + 1),
+        });
+        if (grouped) |kernels| return kernels.run(tk.fwht_x, k.experts.router, stream, tl, s.plan, .{
+            .xrot = (tk.xrot orelse return error.Tfq3ScratchNotReserved).ptr,
+            .xrot_elems = tk.xrot_elems,
+            .act_rot = (tk.act_rot orelse return error.Tfq3ScratchNotReserved).ptr,
+            .act_rot_elems = tk.act_rot_elems,
+        }, .{
+            .x_bf16 = x,
+            .x_stride_bf16 = x_stride,
+            .picks = picks_ptr,
+            .pick_stride = @intCast(slots),
+            .out = s.ey,
+            .out_slot_stride = @intCast(slots),
+            .rows = rows,
+            .top_k = @intCast(l.top_k),
+            .limit = l.routed.limit,
+            .act_mode = 0,
+            .out_f32 = true,
+        });
         return tk.moe(stream, tl, x, x_stride, picks_ptr, @intCast(slots), s.ey, @intCast(slots), rows, @intCast(l.top_k), l.routed.limit, 0, true);
     }
     const plan: experts.Plan = .{ .route = s.plan, .slots = slots, .experts = l.count + 1, .prompt = prompt, .fact = !prompt and k.experts.factored(rows) and l.routed.format == .nvfp4 };
@@ -118,7 +156,7 @@ pub fn shared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_s
     const d = l.routed.dims;
     const slots = l.top_k + 1;
     const n = hi - lo;
-    const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null;
+    const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null and l.tfq6 == null;
     const eb: usize = if (bf16_slots) 2 else 4;
     try project(k, stream, l, s, x, x_stride, lo, hi);
     if (direct(k, l, hi, prompt)) {
@@ -143,7 +181,7 @@ pub fn project(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_
 
 /// The already-filled slot rows, summed in slot order into out fp32 (any range, same bits).
 pub fn combine(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
-    const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null;
+    const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null and l.tfq6 == null;
     const eb: usize = if (bf16_slots) 2 else 4;
     try glue.combine(k.set, stream, s.ey + lo * (l.top_k + 1) * l.routed.dims * eb, !bf16_slots, s.wts + lo * (l.top_k + 1) * 4, out, hi - lo, l.routed.dims, l.top_k + 1);
 }
@@ -169,6 +207,17 @@ pub fn separate(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, rows: usi
         return glue.combineTail(k.set, stream, y, s.sy, s.wts, out, rows, d, l.top_k + 1);
     }
     try glue.combineShared(k.set, stream, s.ey, s.sy, s.wts, out, rows, d, l.top_k + 1);
+}
+
+test "CUDA TFQ3: GLM grouped MoE and fused dense SwiGLU remain opt-in (default off)" {
+    const k: Kernels = .{
+        .set = .{ .glue = undefined },
+        .experts = undefined,
+        .exl3 = undefined,
+        .put_slot = undefined,
+    };
+    try std.testing.expect(!k.tfq3_grouped);
+    try std.testing.expect(!k.set.tfq3_grouped);
 }
 
 test {

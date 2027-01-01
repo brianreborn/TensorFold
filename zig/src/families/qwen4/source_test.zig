@@ -264,7 +264,7 @@ test "Qwen4 native resource sources: every registered launch resolves its actual
         try std.testing.expect(std.mem.indexOf(u8, text, reservation) != null);
         seen += 1;
     };
-    try std.testing.expectEqual(@as(usize, 240), seen);
+    try std.testing.expectEqual(@as(usize, 311), seen);
     for (@import("gdn_control_source.zig").cuda_names ++ @import("ple_control_source.zig").names ++ [_][:0]const u8{ "qwen4_dense_act_bad_nan", "qwen4_dense_act_bad_repeat", "qwen4_dense_act_bad_tail" }) |symbol| {
         var matches: usize = 0;
         for (registry.cuda_pending) |record| if (std.mem.eql(u8, record.launch.symbol, symbol)) {
@@ -305,6 +305,23 @@ test "Qwen4 native resource sources: expert blocks and grouped router resolve Ex
     for ([_][]const u8{ "threadgroup float vals[256];", "threadgroup uint part[1024];", "threadgroup float chosen[q4_top];" }) |decl|
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, tfq6.group_source, decl));
     try std.testing.expectEqual(@as(usize, 8), @import("moe_geometry.zig").top);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, tfq6.block_source[tfq6.source.len..], "threadgroup "));
+    // The blocks' only threadgroup words: the dot's staged activations, as its record counts them.
+    const blocks_text = tfq6.block_source[tfq6.source.len..];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, blocks_text, "threadgroup float4 xs[TFQ6_MOE_TILE_BM][32];"));
+    for (registry.all_metal) |record| if (std.mem.eql(u8, record.name, "qwen4-native blocks tfq6_block_dot"))
+        try std.testing.expectEqual(@as(usize, 16 * 32 * 16), record.tg_memory);
     try std.testing.expectError(error.UnknownQwen4Launch, limits.source(a, "qwen4-native blocks bad_nan tfq6_block_dot"));
+}
+
+test "Qwen4 MTP cache writes retain the key, value, index and pooled buffers with zero query heads" {
+    const q = @import("cuda_attention.zig");
+    const g: q.Geometry = .{ .heads = 16, .kv = 2, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 8, .top = 128 };
+    var p: q.Call = .{ .rows = 128, .start = 4094, .capacity = 8192, .eps = 1e-6, .gate = false };
+    const full = try q.sizes(g, p);
+    p.cache_only = true;
+    const compact = try q.sizes(g, p);
+    try std.testing.expectEqual(128 * (2 * 2 * 256 + 5 * 128) * 2, compact.bytes[0]);
+    inline for (.{ 8, 9, 11, 12 }) |i| try std.testing.expectEqual(full.bytes[i], compact.bytes[i]);
+    p.start = p.capacity - p.rows + 1;
+    try std.testing.expectError(error.Qwen4AttentionShape, q.sizes(g, p));
 }

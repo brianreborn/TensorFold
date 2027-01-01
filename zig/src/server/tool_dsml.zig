@@ -4,6 +4,7 @@ const json = @import("json");
 const reply_text = @import("reply_text.zig");
 const Value = json.Value;
 const tool_params = @import("tool_params.zig");
+const tool_closers = @import("tool_closers.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{ Invalid, OutOfMemory };
@@ -34,6 +35,22 @@ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
 /// Existing tool_calls and spaced calls, followed by the structural grammar's function_calls envelope.
 pub const spellings = [_]Spelling{ spelled(reply_text.calls[2], ""), spelled(reply_text.calls[4], " "), grammarSpelling() };
 
+/// A length stop can end a reply at the block opener, before its first invoke.
+pub fn bareOpener(content: []const u8) bool {
+    const trimmed = reply_text.pyStrip(content);
+    const spelling = openedBy(trimmed) orelse return false;
+    return trimmed.len == spelling.open.len;
+}
+
+const rewritten_head = spellings[0].open ++ "\n" ++ spellings[0].invoke_open;
+
+/// Whether a block the server rewrote opens `text`: closed, and without the newline DeepSeek writes after a name.
+pub fn rewritten(text: []const u8) bool {
+    if (!std.mem.startsWith(u8, text, rewritten_head)) return false;
+    const q = std.mem.indexOfScalarPos(u8, text, rewritten_head.len, '"') orelse return false;
+    return std.mem.startsWith(u8, text[q..], "\"><") and std.mem.indexOfPos(u8, text, q, spellings[0].close) != null;
+}
+
 /// xgrammar deepseek_v4_1_xml writes spaced parameter tags inside the canonical unspaced invokes.
 fn grammarSpelling() Spelling {
     var sp = spelled(reply_text.calls[5], "");
@@ -51,15 +68,31 @@ pub const Opener = struct { at: usize, spelling: *const Spelling };
 /// The first block opener of either spelling at or after ``from``.
 pub fn findOpen(text: []const u8, from: usize) ?Opener {
     var first: ?Opener = null;
-    for (&spellings) |*sp| if (from <= text.len) if (std.mem.indexOfPos(u8, text, from, sp.open)) |at| {
+    for (&spellings) |*sp| if (@import("tool_scan_work.zig").find(text, from, sp.open, false)) |at| {
         if (first == null or at < first.?.at) first = .{ .at = at, .spelling = sp };
     };
     return first;
 }
 
-/// Where the block ``o`` opens ends, past its own spelling's closer; null while it is not closed.
+/// Where the block ``o`` opens ends, past its spelling's closer outside its values; null while it is not closed.
 pub fn blockEnd(text: []const u8, o: Opener) ?usize {
-    return (find(text, o.spelling.close, o.at + o.spelling.open.len) orelse return null) + o.spelling.close.len;
+    const sp = o.spelling;
+    const past = tool_closers.pastValues(text, o.at + sp.open.len, sp.close, sp.param_open, sp.param_close, true);
+    return if (past == .at) past.at + sp.close.len else null;
+}
+
+/// Prose naming a block: no invoke after ``o``, an opener before its closer (or none once ``final``); null: wait.
+pub fn named(text: []const u8, o: Opener, from: usize, final: bool) ?bool {
+    var i = o.at + o.spelling.open.len;
+    while (i < text.len and reply_text.spaceAt(text, i) > 0) i += reply_text.spaceAt(text, i);
+    const lead = text[i..];
+    if (std.mem.startsWith(u8, lead, o.spelling.invoke_open)) return false;
+    if (!final and std.mem.startsWith(u8, o.spelling.invoke_open, lead)) return null; // it may still become one
+    const at = @max(from, o.at + o.spelling.open.len);
+    const next = findOpen(text, at);
+    const close = find(text, o.spelling.close, at);
+    if (next) |n| return close == null or n.at < close.?;
+    return if (close != null) false else if (final) true else null;
 }
 
 /// The spelling whose block opener ``text`` starts with.
@@ -82,8 +115,58 @@ fn find(hay: []const u8, needle: []const u8, from: usize) ?usize {
     return std.mem.indexOfPos(u8, hay, from, needle);
 }
 
+/// Reject nonfinite values at every nesting level, including overflow in inferred JSON.
+pub fn allFiniteFloats(v: Value) bool {
+    return switch (v) {
+        .float => |f| std.math.isFinite(f),
+        .array => |items| for (items) |item| {
+            if (!allFiniteFloats(item)) break false;
+        } else true,
+        .object => |obj| for (obj.values()) |item| {
+            if (!allFiniteFloats(item)) break false;
+        } else true,
+        else => true,
+    };
+}
+
 fn allSpace(s: []const u8) bool {
     return reply_text.pyStrip(s).len == 0;
+}
+
+pub const Aborted = union(enum) { no, wait, skip: usize };
+
+/// Returns the byte after an aborted orphan parameter opener (no ``="``), ``.wait`` if incomplete, or ``.no``.
+pub fn abortedParamEnd(text: []const u8, i: usize, sp: *const Spelling) Aborted {
+    if (sp.param_open.len < 3) return .no;
+    const prefix = sp.param_open[0 .. sp.param_open.len - 2]; // strips trailing ``="``
+    const rest = text[i..];
+    if (!std.mem.startsWith(u8, rest, prefix)) return .no;
+    if (std.mem.startsWith(u8, rest, sp.param_open)) return .no; // valid opener handled normally
+    const after = prefix.len;
+    if (after >= rest.len) return .wait;
+    if (rest[after] == '=' or rest[after] == '"') return .no; // malformed key/flag stays rejected
+    const lim = @min(rest.len, after + 64);
+    for (rest[after..lim], after..) |c, off| {
+        if (c == '>') return .{ .skip = i + off + 1 };
+        if (c == '=' or c == '"' or c == '\n' or c == '\r') return .no;
+    }
+    return if (rest.len < after + 64) .wait else .no;
+}
+
+fn onlySpaceOrAbortedParams(s: []const u8, sp: *const Spelling) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const sp_n = reply_text.spaceAt(s, i);
+        if (sp_n > 0) {
+            i += sp_n;
+            continue;
+        }
+        switch (abortedParamEnd(s, i, sp)) {
+            .skip => |next| i = next,
+            else => return false,
+        }
+    }
+    return true;
 }
 
 /// Every invoke of a block's inside in spelling ``sp``, or Invalid when anything in it is not a well-formed invoke.
@@ -96,7 +179,8 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call 
         const name_start = s + sp.invoke_open.len;
         const q = std.mem.indexOfScalarPos(u8, block, name_start, '"') orelse continue;
         if (!std.mem.startsWith(u8, block[q..], "\">")) continue;
-        const e = find(block, sp.invoke_close, q + 2) orelse continue;
+        const past = tool_closers.pastValues(block, q + 2, sp.invoke_close, sp.param_open, sp.param_close, true);
+        const e = if (past == .at) past.at else continue;
         if (!allSpace(block[at..s])) return error.Invalid;
         at = e + sp.invoke_close.len;
         pos = at;
@@ -111,8 +195,10 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call 
             const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
             const flag = body[nq..];
             const is_string = std.mem.startsWith(u8, flag, "\" string=\"true\">");
-            if (!is_string and !std.mem.startsWith(u8, flag, "\" string=\"false\">")) continue;
-            const v_start = nq + (if (is_string) "\" string=\"true\">".len else "\" string=\"false\">".len);
+            const typed = std.mem.startsWith(u8, flag, "\" string=\"false\">");
+            const bare = std.mem.startsWith(u8, flag, "\">");
+            if (!is_string and !typed and !bare) continue;
+            const v_start = nq + (if (is_string) "\" string=\"true\">".len else if (typed) "\" string=\"false\">".len else 2);
             const pe = find(body, sp.param_close, v_start) orelse continue;
             const value = body[v_start..pe];
             try residue.appendSlice(a, body[kept..ps]);
@@ -123,13 +209,19 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call 
             } else switch (try json.parseText(a, value)) {
                 .ok => |v| {
                     if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
+                    if (bare and !allFiniteFloats(v)) return error.Invalid;
                     try arguments.put(a, body[ns..nq], v);
                 },
-                .err => return error.Invalid,
+                .err => {
+                    if (!bare) return error.Invalid;
+                    try arguments.put(a, body[ns..nq], .{ .string = value });
+                },
             }
         }
         try residue.appendSlice(a, body[kept..]);
-        if (!allSpace(residue.items)) return error.Invalid;
+        if (!allSpace(residue.items)) {
+            if (arguments.count() == 0 or !onlySpaceOrAbortedParams(residue.items, sp)) return error.Invalid;
+        }
         try out.append(a, .{ .name = reply_text.pyStrip(block[name_start..q]), .arguments = .{ .object = arguments } });
     }
     if (out.items.len == 0 or !allSpace(block[at..])) return error.Invalid;

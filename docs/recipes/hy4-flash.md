@@ -11,7 +11,7 @@ output.
 |---|---|
 | Behaviour added | Native CUDA W8A16 serving of `tencent/Hy4-flash-FP8` (`model_type = hy_v4_flash`): text and `--vision` image serving (27-layer BF16 SigLIP2 ViT + 2×2 PatchMerger + 3D M-RoPE) across `TP=2` and `TP=4` (`TP=1` for per-layer checks), bit-identical BF16 KV cache, built-in 5-layer `DFly2` + copy speculative decoding, CUDA Graphs, `xgrammar` structured output, `HYTK` tools/reasoning |
 | Checkpoint | `tencent/Hy4-flash-FP8`: 148 shards, 2,199 tensors, 267.4 GiB |
-| Precision | **Full W8A16 weights**: e4m3 codes expanded to bf16 in the kernels, bf16 activations, fp32 sums; router, iHC, `hc_head`, RMSNorm interiors, RoPE, sinks, indexer pooling/scores, Engram gates, and `lm_head` stay fp32. `vit.*` SigLIP2 vision tower runs in checkpoint `bf16` with fp32 accumulation on rank 0 (`HYV4VLVisionModel` per-op `bf16` arithmetic, including `bf16(w * bf16(x * inv))` PatchMerger RMSNorm at width 1,152) and broadcasts encoded features to peers. `DFly2` optionally packs its draft-only `lm_head` view as 1x64 `FP8G` (`TF_HY4_DFLY_FP8_HEAD=1`) while target verification keeps exact `bf16`. KV cache is bit-identical `bf16` (`14,596 B/tok`). |
+| Precision | **Full W8A16 weights**: e4m3 codes expanded to bf16 in the kernels, bf16 activations, fp32 sums; router, iHC, `hc_head`, RMSNorm interiors, RoPE, sinks, indexer pooling/scores, Engram gates, and `lm_head` stay fp32. `vit.*` SigLIP2 vision tower runs in checkpoint `bf16` with fp32 accumulation on rank 0 (`HYV4VLVisionModel` per-op `bf16` arithmetic, including `bf16(w * bf16(x * inv))` PatchMerger RMSNorm at width 1,152) and broadcasts encoded features to peers. `DFly2` optionally packs its draft-only `lm_head` view as 1x64 `FP8G` (`TF_HY4_DFLY_FP8_HEAD=1`, default `1`) and `DFly2.1` optionally packs BF16 draft-layer projections as 1x64 `FP8G` (`TF_HY4_DFLY_FP8_LAYERS=1`, default `0`) while target verification keeps exact `bf16`. KV cache is bit-identical `bf16` (`14,596 B/tok`). |
 | Backend, GPUs | CUDA on `sm_121` (GB10, CUDA 13.0+) |
 | Ranks | 1 for per-layer checks; 2 (`TP=2` over a dual-port CX7 link) and 4 (`TP=4` over a switchless CX7 ring) to serve the full checkpoint |
 | Refused by name | Video parts, unsupported `vision_config` fields (`rope_2d_percent != 1.0`, `rope_2d_theta != 10000.0`, `vision_full_attention: true`), external `--drafter` (built-in `DFly2` loads from `model.dfly_layers.*`), other quantizations, other Engram seeds or maps, unknown layer kinds, world sizes other than 1, 2 or 4 |
@@ -61,7 +61,7 @@ output.
    For checkpoints with `"engram_fp8_embedding": true`, pack the four Engram tables once with `zig build hy4-engram-pack`
    and `./zig-out/bin/tf-hy4-engram-pack pack /path/to/Hy4-flash-FP8 /path/to/hy4-engram`, then pass
    `TF_HY4_ENGRAM_DIR=/path/to/hy4-engram`.
-   On a switchless 4-rank ConnectX-7 ring, add `TF_TP_ROCE_RELAY=1` and a ring `NCCL_GRAPH_FILE`; optionally set
+   On a switchless 4-rank ConnectX-7 ring, add `TF_CUDA_PEER_RING=1`, `TF_TP_ROCE_RELAY=1` and a ring `NCCL_GRAPH_FILE` on every rank; optionally set
    `TF_HY4_ENGRAM_MODE=resident` on `TP=4` to keep each rank's Engram slice resident in RAM.
 
 ## ModelOpt NVFP4 build
@@ -78,6 +78,18 @@ back exactly; a value with low bits is refused.
 TF_RANK_SECRET_FILE=/path/to/rank.key TF_TP_ROCE_FAST=1 TF_TP_MAILBOX_MAX_KB=1024 TF_HY4_ENGRAM_DIR=/path/to/hy4-engram-nv4 \
 ./zig-out/native/bin/tensorfold-native serve /path/to/Hy4-flash-NVFP4 --precision full --tp 2 --rank <0|1> --master <RANK0_IP> --context 32768 --parallel 8
 ```
+
+### Hy4.1-flash with routed experts in NVFP4
+
+[RadixArk/Hy4.1-flash-NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) keeps the dense MLP, shared experts,
+Engram embeddings and output head in BF16. Keep both `config.json` and `hf_quant_config.json` with the checkpoint.
+The existing CUDA kernels read the routed experts as W4A16. They do not apply the export's calibrated W4A4 activation
+scales. The text target runs without the bundled DFly2.1 drafter, whose fusion and logit correction differ from DFly2.
+
+For a TP4 text smoke test on a configured switchless NCCL ring, set `TF_CUDA_PEER_RING=1`, `TF_TP_ROCE_RELAY=1`,
+`TF_COMM_BACKEND=nccl` and `TF_HY4_ENGRAM_MODE=resident` on all ranks. Use the multi-rank launch above with
+`--precision full --no-drafts --spill-gib 0`. Disabling disk spill avoids a startup prompt probe on follower ranks.
+The throughput and parity figures below cover the original Hy4-flash release only.
 
 ## Measured throughput and parity on GB10 (`sm_121`)
 

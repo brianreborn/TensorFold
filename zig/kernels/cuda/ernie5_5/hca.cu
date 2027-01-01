@@ -154,6 +154,133 @@ __device__ __forceinline__ void vha_out_part(const __nv_bfloat16* __restrict__ o
     }
 }
 
+// Two gathered [cols][16] slots. Rotate only complete 512-wide HCA rows, with adjacent lanes holding a pair.
+template <bool Rotate, bool Raw = false>
+__device__ __forceinline__ void vha_gathered(const __nv_bfloat16* __restrict__ o,
+                                               const __nv_bfloat16* __restrict__ v,
+                                               const float* __restrict__ parts,
+                                               const float* __restrict__ freq, const int* __restrict__ pos,
+                                               __nv_bfloat16* __restrict__ out, long long cols, int d, int n) {
+    __shared__ float sv[VH * VR];
+    for (int k = threadIdx.x; k < n * VR; k += blockDim.x) sv[k] = __bfloat162float(v[k]);
+    __syncthreads();
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const long long row = i / d;
+    const int col = i % d;
+    const long long base = row * n * d + col;
+    const bool rope = Rotate && col >= NOPE;
+    float sn = 0.0f, cs = 1.0f;
+    if (rope) {
+        const long long at = static_cast<long long>(pos[0]) + row;
+        turn(__fmul_rn(freq[(col - NOPE) / 2], static_cast<float>(at)), &sn, &cs);
+    }
+    // reduce_kernel<true>, SK=2 and scale=1: start at rank zero's value, including its sign on zero.
+    float z[VR];
+    const float4* a = reinterpret_cast<const float4*>(parts + i * VR);
+    const float4* b = a + cols * (VR / 4);
+#pragma unroll
+    for (int j = 0; j < VR / 4; ++j) {
+        const float4 p = a[j], q = b[j];
+        z[4 * j] = __fmul_rn(__fadd_rn(p.x, q.x), 1.0f);
+        z[4 * j + 1] = __fmul_rn(__fadd_rn(p.y, q.y), 1.0f);
+        z[4 * j + 2] = __fmul_rn(__fadd_rn(p.z, q.z), 1.0f);
+        z[4 * j + 3] = __fmul_rn(__fadd_rn(p.w, q.w), 1.0f);
+    }
+    for (int h = 0; h < n; ++h) {
+        float y = 0.0f;
+#pragma unroll
+        for (int r = 0; r < VR; ++r) y = fmaf(sv[h * VR + r], z[r], y);
+        const long long at = base + static_cast<long long>(h) * d;
+        const float u = __fadd_rn(y, __bfloat162float(o[at]));
+        const __nv_bfloat16 rounded = __float2bfloat16_rn(u);
+        if (!rope) {
+            out[at] = rounded;
+            continue;
+        }
+        // H and NOPE are multiples of a warp. All lanes in each of the last two warps participate.
+        const float x = Raw ? u : __bfloat162float(rounded);
+        const float other = __shfl_xor_sync(all, x, 1);
+        const float c = __fmul_rn(x, cs), s = __fmul_rn(other, sn);
+        out[at] = __float2bfloat16_rn((col & 1) ? __fsub_rn(c, s) : __fadd_rn(c, s));
+    }
+}
+
+// Both halves of a token's heads (o0, o1: bf16 [tokens][32][d]), in place: vha_z_part and vha_gathered at once.
+template <bool Rotate>
+__device__ __forceinline__ void vha_halves(__nv_bfloat16* __restrict__ o0, __nv_bfloat16* __restrict__ o1,
+                                           const __nv_bfloat16* __restrict__ u, const __nv_bfloat16* __restrict__ v,
+                                           const float* __restrict__ freq, const int* __restrict__ pos,
+                                           long long cols, int d) {
+    __shared__ __align__(16) float su[VH * VR], sv[VH * VR];
+    for (int k = threadIdx.x; k < VH * VR; k += blockDim.x) {
+        su[k] = __bfloat162float(u[k]);
+        sv[k] = __bfloat162float(v[k]);
+    }
+    __syncthreads();
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    constexpr int n = VH / 2;
+    const long long row = i / d;
+    const int col = i % d;
+    const long long base = row * n * d + col;
+    const bool rope = Rotate && col >= NOPE;
+    float sn = 0.0f, cs = 1.0f;
+    if (rope) {
+        const long long at = static_cast<long long>(pos[0]) + row;
+        turn(__fmul_rn(freq[(col - NOPE) / 2], static_cast<float>(at)), &sn, &cs);
+    }
+    float z[VR], w[VR];
+#pragma unroll
+    for (int r = 0; r < VR; ++r) z[r] = w[r] = 0.0f;
+    const float4* us = reinterpret_cast<const float4*>(su);
+    const float4* vs = reinterpret_cast<const float4*>(sv);
+    for (int h = 0; h < n; ++h) {
+        const float a = __bfloat162float(o0[base + static_cast<long long>(h) * d]);
+        const float b = __bfloat162float(o1[base + static_cast<long long>(h) * d]);
+#pragma unroll
+        for (int j = 0; j < VR / 4; ++j) {
+            const float4 p = us[h * (VR / 4) + j], q = us[(h + n) * (VR / 4) + j];
+            z[4 * j] = fmaf(p.x, a, z[4 * j]);
+            z[4 * j + 1] = fmaf(p.y, a, z[4 * j + 1]);
+            z[4 * j + 2] = fmaf(p.z, a, z[4 * j + 2]);
+            z[4 * j + 3] = fmaf(p.w, a, z[4 * j + 3]);
+            w[4 * j] = fmaf(q.x, b, w[4 * j]);
+            w[4 * j + 1] = fmaf(q.y, b, w[4 * j + 1]);
+            w[4 * j + 2] = fmaf(q.z, b, w[4 * j + 2]);
+            w[4 * j + 3] = fmaf(q.w, b, w[4 * j + 3]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < VR; ++r) z[r] = __fmul_rn(__fadd_rn(z[r], w[r]), 1.0f);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        __nv_bfloat16* o = half ? o1 : o0;
+        for (int h = 0; h < n; ++h) {
+            float y = 0.0f;
+#pragma unroll
+            for (int j = 0; j < VR / 4; ++j) {
+                const float4 p = vs[(h + half * n) * (VR / 4) + j];
+                y = fmaf(p.x, z[4 * j], y);
+                y = fmaf(p.y, z[4 * j + 1], y);
+                y = fmaf(p.z, z[4 * j + 2], y);
+                y = fmaf(p.w, z[4 * j + 3], y);
+            }
+            const long long at = base + static_cast<long long>(h) * d;
+            const __nv_bfloat16 rounded = __float2bfloat16_rn(__fadd_rn(y, __bfloat162float(o[at])));
+            if (!rope) {
+                o[at] = rounded;
+                continue;
+            }
+            // H and NOPE are multiples of a warp, as in vha_gathered.
+            const float x = __bfloat162float(rounded);
+            const float other = __shfl_xor_sync(all, x, 1);
+            const float c = __fmul_rn(x, cs), s = __fmul_rn(other, sn);
+            o[at] = __float2bfloat16_rn((col & 1) ? __fsub_rn(c, s) : __fadd_rn(c, s));
+        }
+    }
+}
+
 enum TurnFault { back, forward, next_position };
 
 // Row blockIdx.x at pos[0] + row, thread t's dims 2t, 2t + 1 of its n heads: pair t - 224 turned back, bf16 once.
@@ -287,6 +414,48 @@ extern "C" __global__ void __launch_bounds__(256)
                             const float* __restrict__ zs, __nv_bfloat16* __restrict__ out, long long cols, int d,
                             int n) {
     ernie55h::vha_out_part(o, v, zs, out, cols, d, n);
+}
+
+// A rank reads both gathered parts in rank order instead of a materialized sum.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_vha_gathered(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ v,
+                            const float* __restrict__ parts, __nv_bfloat16* __restrict__ out,
+                            long long cols, int d, int n) {
+    ernie55h::vha_gathered<false>(o, v, parts, nullptr, nullptr, out, cols, d, n);
+}
+
+// The HCA rank's VHA outputs rounded to bf16, then their last 64 dimensions turned back.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_vha_gathered_back(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ v,
+                                 const float* __restrict__ parts, const float* __restrict__ freq,
+                                 const int* __restrict__ pos, __nv_bfloat16* __restrict__ out,
+                                 long long cols, int d, int n) {
+    ernie55h::vha_gathered<true>(o, v, parts, freq, pos, out, cols, d, n);
+}
+
+// Both halves of the heads over the same rows, mixed in place in one launch.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_vha_halves(__nv_bfloat16* __restrict__ o0, __nv_bfloat16* __restrict__ o1,
+                          const __nv_bfloat16* __restrict__ u, const __nv_bfloat16* __restrict__ v,
+                          long long cols, int d) {
+    ernie55h::vha_halves<false>(o0, o1, u, v, nullptr, nullptr, cols, d);
+}
+
+// tf_ernie55_vha_halves for HCA's rows (d = 512): rounded to bf16, then their last 64 dimensions turned back.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_vha_halves_back(__nv_bfloat16* __restrict__ o0, __nv_bfloat16* __restrict__ o1,
+                               const __nv_bfloat16* __restrict__ u, const __nv_bfloat16* __restrict__ v,
+                               const float* __restrict__ freq, const int* __restrict__ pos, long long cols, int d) {
+    ernie55h::vha_halves<true>(o0, o1, u, v, freq, pos, cols, d);
+}
+
+// Planted: turn the unrounded VHA result.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ctl_ernie55_vha_raw_back(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ v,
+                                const float* __restrict__ parts, const float* __restrict__ freq,
+                                const int* __restrict__ pos, __nv_bfloat16* __restrict__ out,
+                                long long cols, int d, int n) {
+    ernie55h::vha_gathered<true, true>(o, v, parts, freq, pos, out, cols, d, n);
 }
 
 // tf_ernie55_inv_rope for rows of n heads (bf16 [rows][n][512]), a rank's part.

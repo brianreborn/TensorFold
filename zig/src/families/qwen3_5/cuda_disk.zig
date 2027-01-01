@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 
 /// The store's view of a kept state: its words, then the host copy as cuda_reuse.zig lays it out.
 pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter, .whole = whole };
+pub const one_rank = true; // Qwen3.5 disk images hold one rank only
 
 const words = 16; // the position, the rotary shift and the cache format
 const Words = extern struct { at: u32, delta: i32, format: u32, pad: u32 = 0 };
@@ -117,10 +118,15 @@ pub fn bind(t: *Target, ctx: *const cuda.Context) void {
     t.ctx = ctx;
 }
 
-/// A fixed prompt's state at the first chunk cut, hashed (a kernel or driver change moves it), and its prompt rate.
-pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !struct { hash: u64, rate: f64 } {
+// Keep a reply slot and a suffix so the probe can capture a complete interior cut.
+pub fn probe(_: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !struct { hash: u64, rate: f64 } {
+    const a = t.e.gpa; // The backend appends completed prefill widths with the engine allocator.
     var toks: [engine.grid_rows + 40 + 7]u32 = undefined;
-    for (&toks, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
+    if (t.capacity < 3) return error.InvalidQwenPrompt;
+    const count = @min(toks.len, t.capacity - 1);
+    const shortened = count < toks.len;
+    const cut = if (shortened) count - @min(47, count / 2) else engine.grid_rows;
+    for (toks[0..count], 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
     const Hook = struct {
         t: *Target,
         saved: ?*anyopaque = null,
@@ -135,8 +141,8 @@ pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Targe
     };
     var hook: Hook = .{ .t = t };
     defer if (hook.saved) |saved| reuse.drop(t, saved);
-    const marks = [_]u32{engine.grid_rows};
-    var s = try lanes.Stream.init(a, .{ .id = "probe", .prompt = &toks, .max_new = 1, .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } } });
+    const marks = [_]u32{@intCast(cut)};
+    var s = try lanes.Stream.init(a, .{ .id = "probe", .prompt = toks[0..count], .chunks = if (shortened) &marks else &.{}, .max_new = 1, .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } } });
     defer s.deinit(a);
     const ns = pass: {
         defer backend.vtable.release(backend.ptr, &s); // once, whether the pass, its wait or nothing failed
@@ -157,7 +163,7 @@ pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Targe
         keep.read(t.e, c, o, buf[0..n]);
         h.update(buf[0..n]);
     }
-    return .{ .hash = h.final(), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+    return .{ .hash = h.final(), .rate = @as(f64, @floatFromInt(count)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
 }
 
 /// The execution witness's first path: the 2B's geometry, every module MLX affine 4-bit; null for any other checkpoint.
@@ -167,7 +173,7 @@ pub fn witnessPath(t: *const Target) ?[]const u8 {
 
 /// `witnessPath` over a loaded geometry.
 pub fn pathOf(g: anytype) ?[]const u8 {
-    if (g.hidden != 2048 or g.layers != 24 or g.experts != 0 or g.exl3 or g.tfq3 or g.tfq5 or g.bf16 or g.kinds.modelopt or g.kinds.ct) return null;
+    if (g.hidden != 2048 or g.layers != 24 or g.experts != 0 or g.exl3 or g.tfq3 or g.tfq5 or g.fitq or g.bf16 or g.kinds.modelopt or g.kinds.ct) return null;
     return if (g.bits.mixed(g.layers)) null else "qwen3_5-2b/cuda/tp1/mlx-q4g64/text";
 }
 
@@ -183,6 +189,10 @@ pub fn facts(t: *const Target) [4]u64 {
     }
     // one EXLR8 folder serves each stored width; its weights live under dense/, outside the checkpoint hash
     if (t.e.exlr8) |k| if (k.reader.plan.unselected != 0) rope.update(std.mem.asBytes(&k.reader.fingerprint));
+    if (t.e.lp) |lp| @import("looped_identity.zig").bind(&rope, lp.identity); // a looped state: its depth, adapter and arithmetic
+    const topo = [_]u64{ t.e.g.layers, t.e.g.first, t.e.g.whole };
+    rope.update(std.mem.sliceAsBytes(&topo));
+    rope.update(std.mem.sliceAsBytes(t.e.g.linear[0..@min(t.e.g.layers, t.e.g.linear.len)]));
     return .{ @backingInt(reuse.formatOf(t.e)), @intFromBool(t.e.n_taps > 0), @intFromBool(t.e.int8.on), rope.final() };
 }
 

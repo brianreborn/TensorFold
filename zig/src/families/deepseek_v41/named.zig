@@ -37,10 +37,12 @@ pub const Named = struct {
 
 /// What a native tensor becomes (Loader.native and its callers).
 const Out = enum {
-    /// fp32 values (`native(name)`: bf16 or fp32 storage widened)
+    /// fp32 values (`native(name)`: bf16, fp16 or fp32 storage widened exactly)
     f32,
     /// bf16 values (`native(name, bf16, bf16_param=True)`: the router gate)
     bf16,
+    /// exact 16-bit half storage: keeps stored BF16 as .bf16 and stored F16 as .f16 without rounding
+    half_exact,
     /// fp32 holding bf16-rounded values (`native(name, bf16_param=True)`: the indexer's weights_proj)
     f32_via_bf16,
     /// Engram q/k: decode the stored F32/BF16/F16 values, then multiply in FP32.
@@ -65,11 +67,13 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "attn.compressor.norm.weight", Rule{ .name = "attn.comp_norm", .out = .f32 } },
     .{ "attn.indexer.k_norm.weight", Rule{ .name = "attn.ix_knorm", .out = .f32 } },
     .{ "attn.indexer.weights_proj.weight", Rule{ .name = "attn.ix_wp", .out = .f32_via_bf16 } },
-    .{ "attn.wq_a.weight", Rule{ .name = "attn.wq_a.plain", .out = .f32_via_bf16 } },
-    .{ "attn.compressor.wkv.weight", Rule{ .name = "attn.comp_wkv.plain", .out = .f32_via_bf16 } },
-    .{ "attn.compressor.wgate.weight", Rule{ .name = "attn.comp_wgate.plain", .out = .f32_via_bf16 } },
-    .{ "attn.indexer.wk.weight", Rule{ .name = "attn.ix_wk.plain", .out = .f32_via_bf16 } },
-    .{ "attn.indexer.wq_b.weight", Rule{ .name = "attn.ix_wq_b.plain", .out = .f32_via_bf16 } },
+    .{ "attn.wq_a.weight", Rule{ .name = "attn.wq_a.plain", .out = .bf16 } },
+    .{ "attn.compressor.wkv.weight", Rule{ .name = "attn.comp_wkv.plain", .out = .bf16 } },
+    .{ "attn.compressor.wgate.weight", Rule{ .name = "attn.comp_wgate.plain", .out = .bf16 } },
+    .{ "attn.indexer.wk.weight", Rule{ .name = "attn.ix_wk.plain", .out = .bf16 } },
+    .{ "attn.indexer.wq_b.weight", Rule{ .name = "attn.ix_wq_b.plain", .out = .bf16 } },
+    // Engram wkv keeps every stored bit: fp16 widens exactly (no bf16 rounding), bf16 as the rules above
+    .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .half_exact } },
     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
@@ -118,6 +122,8 @@ pub const Builder = struct {
     pack: *const Pack,
     out: std.ArrayList(Named) = .empty,
     metadata_only: bool = false,
+    skip_routed_trellis: bool = false,
+    readers: usize = 0,
 
     pub fn deinit(b: *Builder) void {
         for (b.out.items) |n| {
@@ -142,16 +148,28 @@ pub const Builder = struct {
         return d;
     }
 
+    fn take(slot: *[]align(16) u8) []align(16) u8 {
+        const bytes = slot.*;
+        slot.* = &.{};
+        return bytes;
+    }
+
     /// A group's part as `<base>.trellis`, `.suh`, `.svh`; a release group's as `<base>.w` and (FP8) `<base>.s`.
     fn group(b: *Builder, base: []const u8, g: plan.GroupPlan) !void {
         if (g.form != .exl3) return b.releaseGroup(base, g.form);
-        var img: stage.GroupImage = if (b.metadata_only) .{ .trellis = &.{}, .suh = &.{}, .svh = &.{} } else try stage.group(b.gpa, b.io, b.pack, g);
+        var img: stage.GroupImage = if (b.metadata_only)
+            .{ .trellis = &.{}, .suh = &.{}, .svh = &.{} }
+        else
+            try stage.group(b.gpa, b.io, b.pack, g);
         defer img.deinit(b.gpa);
         const p = g.form.exl3.part.group;
         var nb: [160]u8 = undefined;
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ p.k_tiles, p.n_tiles, p.words }, try b.copy(img.trellis));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{p.k()}, try b.copy(img.suh));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{p.n()}, try b.copy(img.svh));
+        const tr = if (b.metadata_only) try b.copy(&.{}) else take(&img.trellis);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ p.k_tiles, p.n_tiles, p.words }, tr);
+        const suh = if (b.metadata_only) try b.copy(&.{}) else take(&img.suh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{p.k()}, suh);
+        const svh = if (b.metadata_only) try b.copy(&.{}) else take(&img.svh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{p.n()}, svh);
     }
 
     /// A release group: FP8 codes [rows][cols] u8 and block scales [rows/32][cols/32] u8, or BF16 [rows][cols].
@@ -160,18 +178,65 @@ pub const Builder = struct {
         var img: sr.GroupImage = if (b.metadata_only) .{ .w = &.{}, .s = &.{} } else try sr.group(b.gpa, b.io, b.pack, form);
         defer if (!b.metadata_only) img.deinit(b.gpa);
         var nb: [160]u8 = undefined;
+        const mxfp4 = @import("named_mxfp4.zig");
         switch (form) {
             .fp8_block => |f| {
-                try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(img.w));
-                try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(img.s));
+                if (try mxfp4.shouldDenseMxfp4(base, f.rows.len, f.cols.len)) {
+                    if (b.metadata_only) {
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, try b.copy(&.{}));
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, try b.copy(&.{}));
+                    } else {
+                        const q = try mxfp4.quantFp8BlockToMxfp4(b.gpa, img.w, img.s, f.rows.len, f.cols.len);
+                        var s_owned = true;
+                        errdefer if (s_owned) b.gpa.free(q.s);
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, q.w);
+                        s_owned = false;
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, q.s);
+                    }
+                } else {
+                    try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(img.w));
+                    try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(img.s));
+                }
             },
-            .bf16 => |f| try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .bf16, &.{ f.rows.len, f.cols.len }, try b.copy(img.w)),
+            .bf16 => |f| {
+                const hm = if (std.mem.eql(u8, base, "head") and f.rows.len % 32 == 0 and f.cols.len % 32 == 0) try mxfp4.headMode() else mxfp4.HeadMode.bf16;
+                switch (hm) {
+                    .mxfp4 => {
+                        if (b.metadata_only) {
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, try b.copy(&.{}));
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, try b.copy(&.{}));
+                        } else {
+                            const q = try mxfp4.quantBf16ToMxfp4(b.gpa, img.w, f.rows.len, f.cols.len);
+                            var s_owned = true;
+                            errdefer if (s_owned) b.gpa.free(q.s);
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, q.w);
+                            s_owned = false;
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, q.s);
+                        }
+                    },
+                    .fp8 => {
+                        if (b.metadata_only) {
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(&.{}));
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(&.{}));
+                        } else {
+                            const q = try mxfp4.quantBf16ToFp8Block(b.gpa, img.w, f.rows.len, f.cols.len);
+                            var s_owned = true;
+                            errdefer if (s_owned) b.gpa.free(q.s);
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, q.w);
+                            s_owned = false;
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, q.s);
+                        }
+                    },
+                    .bf16 => try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .bf16, &.{ f.rows.len, f.cols.len }, try b.copy(img.w)),
+                }
+            },
             .exl3 => unreachable,
         }
     }
 
     /// Release experts, the rank's ids in slot order: `<base>.w` [E][rows][cols/2] E2M1, `<base>.s` [E][rows][cols/32].
     fn releaseExperts(b: *Builder, base: []const u8, block: []const u8, x: *const plan.ExpertsPlan) !void {
+        if (b.skip_routed_trellis) return;
         const sr = @import("stage_release.zig");
         const f = x.form.mxfp4;
         var img: sr.GroupImage = if (b.metadata_only) .{ .w = &.{}, .s = &.{} } else try sr.experts(b.gpa, b.io, b.pack, block, x);
@@ -183,16 +248,28 @@ pub const Builder = struct {
 
     /// A routed projection: `.trellis` [E, kt, nt, words] (stack) or `.data` (ragged), `.suh` [E, K], `.svh` [E, N].
     fn experts(b: *Builder, base: []const u8, x: *const plan.ExpertsPlan) !void {
-        var img: stage.ExpertsImage = if (b.metadata_only) .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} } else try stage.experts(b.gpa, b.io, b.pack, x);
+        var img: stage.ExpertsImage = if (b.metadata_only)
+            .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} }
+        else if (b.skip_routed_trellis)
+            try stage.expertsScalesWithThreads(b.gpa, b.io, b.pack, x, b.readers)
+        else
+            try stage.expertsWithThreads(b.gpa, b.io, b.pack, x, b.readers);
         defer img.deinit(b.gpa);
         const l = &x.form.exl3.layout;
         const e = l.count();
         var nb: [160]u8 = undefined;
-        if (l.kind == .stack) {
-            try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, try b.copy(img.trellis));
-        } else try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, try b.copy(img.trellis));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{ e, 16 * @as(usize, l.k_tiles) }, try b.copy(img.suh));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{ e, 16 * @as(usize, l.n_tiles) }, try b.copy(img.svh));
+        if (!b.skip_routed_trellis) {
+            const tr = if (b.metadata_only) try b.copy(&.{}) else take(&img.trellis);
+            if (l.kind == .stack) {
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, tr);
+            } else {
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, tr);
+            }
+        }
+        const suh = if (b.metadata_only) try b.copy(&.{}) else take(&img.suh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{ e, 16 * @as(usize, l.k_tiles) }, suh);
+        const svh = if (b.metadata_only) try b.copy(&.{}) else take(&img.svh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{ e, 16 * @as(usize, l.n_tiles) }, svh);
     }
 
     /// The rank's slice of a native tensor, as stored.
@@ -216,7 +293,12 @@ pub const Builder = struct {
         if (v.info.dtype != .f32 and v.info.dtype != .bf16 and v.info.dtype != .f16) return error.UnexpectedTensor;
         if (b.metadata_only) {
             if (rule.out == .qk and std.mem.endsWith(u8, v.name, "q_weight")) return;
-            return b.put(name, if (rule.out == .bf16) .bf16 else .f32, shape[0..dims.len], try b.copy(&.{}));
+            const mk: Kind = switch (rule.out) {
+                .bf16 => .bf16,
+                .half_exact => if (v.info.dtype == .f16) .f16 else .bf16,
+                else => .f32,
+            };
+            return b.put(name, mk, shape[0..dims.len], try b.copy(&.{}));
         }
         const bytes = try b.raw(v, rank, world, heads);
         defer b.gpa.free(bytes);
@@ -226,6 +308,17 @@ pub const Builder = struct {
                 const out = try b.gpa.alignedAlloc(u8, .@"16", 2 * count);
                 for (0..count) |i| std.mem.writeInt(u16, out[2 * i ..][0..2], bf16Round(try load(v.info.dtype, bytes, i)), .little);
                 try b.put(name, .bf16, shape[0..dims.len], out);
+            },
+            .half_exact => {
+                if (v.info.dtype == .f16 or v.info.dtype == .bf16) {
+                    const out = try b.gpa.alignedAlloc(u8, .@"16", bytes.len);
+                    @memcpy(out, bytes);
+                    try b.put(name, if (v.info.dtype == .f16) .f16 else .bf16, shape[0..dims.len], out);
+                } else {
+                    const out = try b.gpa.alignedAlloc(u8, .@"16", 2 * count);
+                    for (0..count) |i| std.mem.writeInt(u16, out[2 * i ..][0..2], bf16Round(try load(v.info.dtype, bytes, i)), .little);
+                    try b.put(name, .bf16, shape[0..dims.len], out);
+                }
             },
             .f32, .f32_via_bf16 => {
                 const out = try b.gpa.alignedAlloc(u8, .@"16", 4 * count);
@@ -268,7 +361,11 @@ pub const Builder = struct {
         if (pending != null) return error.EngramHalf;
         for (&l.experts, [_][]const u8{ "w1", "w2", "w3" }) |*x, w| {
             const base = try std.fmt.bufPrint(&nb, "L{d}.moe.{s}", .{ l.index, w });
-            if (x.form == .mxfp4) try b.releaseExperts(base, l.prefix, x) else try b.experts(base, x);
+            switch (x.form) {
+                .mxfp4 => try b.releaseExperts(base, l.prefix, x),
+                .exl3 => try b.experts(base, x),
+                .tfq6 => {},
+            }
         }
     }
 
@@ -437,8 +534,8 @@ test "a float projection loads as fp32 holding bf16 values, twice its stored byt
     defer a.free(dir);
     var p = try Pack.open(a, testing.io, dir);
     defer p.deinit();
-    // bf16 0x3f3f widens exactly; fp16 0x3c3c (1 + 60/1024) is a bf16 tie and rounds to even, 1.0625
-    for ([_][]const u8{ "b", "h" }, [_]u32{ 0x3f3f0000, 0x3f880000 }) |stored, bits| {
+    // bf16 0x3f3f keeps its bits; fp16 0x3c3c (1 + 60/1024) is a bf16 tie and rounds to even, 1.0625 (0x3f88)
+    for ([_][]const u8{ "b", "h" }, [_]u16{ 0x3f3f, 0x3f88 }) |stored, bits| {
         const tensor: plan.NativePlan = .{ .name = stored, .info = p.get(stored).?, .slice = .whole, .bytes = 32 };
         for ([_][]const u8{ "attn.wq_a.weight", "attn.compressor.wkv.weight", "attn.compressor.wgate.weight", "attn.indexer.wk.weight", "attn.indexer.wq_b.weight" }) |suffix| {
             const rule = rules.get(suffix).?;
@@ -447,9 +544,38 @@ test "a float projection loads as fp32 holding bf16 values, twice its stored byt
             var none: ?[]f32 = null;
             try b.native(rule.name, rule, tensor, 0, 1, null, &none);
             const n = b.find(rule.name).?;
-            try testing.expect(std.mem.endsWith(u8, n.name, ".plain") and n.kind == .f32);
-            try testing.expectEqual(2 * tensor.info.nbytes, @as(u64, n.bytes.len));
-            for (0..16) |i| try testing.expectEqual(bits, std.mem.readInt(u32, n.bytes[4 * i ..][0..4], .little));
+            try testing.expect(std.mem.endsWith(u8, n.name, ".plain") and n.kind == .bf16);
+            try testing.expectEqual(tensor.info.nbytes, @as(u64, n.bytes.len));
+            for (0..16) |i| try testing.expectEqual(bits, std.mem.readInt(u16, n.bytes[2 * i ..][0..2], .little));
         }
+    }
+}
+
+test "a float Engram wkv keeps its exact stored F16 or BF16 bits without rounding" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try @import("pack.zig").image(a, &.{
+        .{ .name = "b", .dtype = "BF16", .shape = &.{ 2, 8 }, .fill = 0x3f },
+        .{ .name = "h", .dtype = "F16", .shape = &.{ 2, 8 }, .fill = 0x3c },
+    });
+    defer a.free(data);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = data });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(dir);
+    var p = try Pack.open(a, testing.io, dir);
+    defer p.deinit();
+    const rule = rules.get("engram.wkv.weight") orelse return error.TestUnexpectedResult;
+    // bf16 0x3f3f stays .bf16; fp16 0x3c3c (1 + 60/1024) stays .f16 keeping every mantissa bit
+    for ([_][]const u8{ "b", "h" }, [_]Kind{ .bf16, .f16 }, [_]u16{ 0x3f3f, 0x3c3c }) |stored, kind, bits| {
+        const tensor: plan.NativePlan = .{ .name = stored, .info = p.get(stored).?, .slice = .whole, .bytes = 32 };
+        var b: Builder = .{ .gpa = a, .io = testing.io, .pack = &p };
+        defer b.deinit();
+        var none: ?[]f32 = null;
+        try b.native(rule.name, rule, tensor, 0, 1, null, &none);
+        const n = b.find("engram.wkv.plain") orelse return error.TestUnexpectedResult;
+        try testing.expect(n.kind == kind and n.rank == 2 and n.shape[0] == 2 and n.shape[1] == 8);
+        try testing.expectEqual(tensor.info.nbytes, @as(u64, n.bytes.len));
+        for (0..16) |i| try testing.expectEqual(bits, std.mem.readInt(u16, n.bytes[2 * i ..][0..2], .little));
     }
 }

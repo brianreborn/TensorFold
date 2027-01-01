@@ -49,9 +49,9 @@ left after a 12.2 GiB reserve` and a 5.8 GiB prompt cache
 
 FP4-Local takes the same commands with its own name: `tensorfold pull
 nvidia/GLM-5.3-Flash-FP4-Local@76348ddb2be2e35e39ecfc00e75dc07703f4f3d5`, then `nvidia/GLM-5.3-Flash-FP4-Local` on every
-rank. Its [receipt on `main`](../receipts/glm-fp4local-3a56d4eb/README.md) (`3a56d4eb92`, two GB10 at TP=2) has drafted
-replies equal to plain, concurrent to alone and resumed to cold, 90.2 GiB of model a rank, 23.9 tok/s plain and 34 to 42
-drafted at one stream, and about 1,430 prompt tokens a second from 2,048 to 65,536 tokens.
+rank. Its archived [receipt](../receipts/README.md) `glm-fp4local-3a56d4eb` (`main` at `3a56d4eb92`, two GB10 at TP=2)
+has drafted replies equal to plain, concurrent to alone and resumed to cold, 90.2 GiB of model a rank, 23.9 tok/s plain
+and 34 to 42 drafted at one stream, and about 1,430 prompt tokens a second from 2,048 to 65,536 tokens.
 
 ## Requests
 
@@ -72,7 +72,7 @@ drafted at one stream, and about 1,430 prompt tokens a second from 2,048 to 65,5
 - `--kv-cache fp8` is an opt-in FP8 latent cache ([1.1.2](../../CHANGELOG.md#112)); BF16 remains the default and the
   only qualified cache. FP8 is lossy, so its replies differ from the BF16 cache's, and a mode that changes tokens is
   not qualified. A diagnostic receipt on FP4-Local at TP=2 on two GB10
-  ([receipt](../receipts/glm-kv-fp8-3a56d4eb/README.md)) measures how far it moves: teacher-forced over 360,418
+  ([archived](../receipts/README.md) as `glm-kv-fp8-3a56d4eb`) measures how far it moves: teacher-forced over 360,418
   positions, the mean NLL within 0.06% and the best token the same at 95.5% of positions, a KL over the top 20 of
   0.016 where NVFP4 against FP4-Local is 0.043; a token's cache 6,960 bytes a rank against 13,056 (−47%), beside the
   231 MiB each stream holds either way; cold prompts 3 to 5% slower.
@@ -128,8 +128,10 @@ drafted at one stream, and about 1,430 prompt tokens a second from 2,048 to 65,5
   after a reply longer than 2,048 tokens the next turn resumes inside the reply. The cuts are the ones above (starts
   at least 256 tokens apart), so a resumed turn chunks as a cold one and its tokens are the same; a request that
   arrives stops the warm pass at its next chunk. Kept states then carry DFlash2's context ring on every rank, so a
-  resumed turn drafts from the same window as a fresh one. GLM refuses the switch at startup with `TF_KV_SHARE`
-  above 0 or with `--learn-conversations` (#2404, part of #2396; warm turns #3109).
+  resumed turn drafts from the same window as a fresh one. With `--learn-conversations` each state's disk image keeps
+  its cuts digest, so a turn resumes where its previous turn ended even after a restart (not with `TF_KV_SHARE`, whose
+  paged disk tier keeps no cuts digest); the ring stays in memory, so DFlash2 restarts its context there (#2404, part of
+  #2396; warm turns #3109).
 - `TF_GLM_DENSE_BITS=4` (EXL3 at TP=2, off by default) repacks the BF16 dense layers to 4 bits at load. Decode is
   faster (24.8 to 35.0 tok/s in one user's run), but replies differ from the default, so it is lossy and stays opt-in
   (#1761).
@@ -260,8 +262,11 @@ relay leaves it, so the unchanged glue folds the same four partials in the same 
 On four GB10s cabled as a switchless ring, each linked only to its two neighbours, TP=4 starts and serves with
 `TF_GLM_PREFILL_REDUCE=gather` (#2569). Ring and split don't start there yet: their exchanges are NCCL
 point-to-point, and NCCL picks a receive's port by channel rather than by peer, so a receive can wait on the
-missing link (#1971). The ring also needs these NCCL settings at start (#1971):
+missing link (#1971). The ring also needs these settings at start, on every rank (#1971):
 
+- `TF_CUDA_PEER_RING=1` (#9775). The ranks test every pair at startup, first point to point and then with
+  collectives, and refuse to start when a test fails. On this ring the point-to-point tests can't pass; the switch
+  leaves them out and keeps the collective ones ([peer-fabric admission](../cuda-peer-fabric.md)).
 - `NCCL_CUMEM_ENABLE=1` and `NCCL_RUNTIME_CONNECT=1`. The engine sets both to `0` when they're unset. With cuMem
   off, NCCL connects its trees inside init, and a four-rank tree crosses the missing link. The engine turns cuMem
   off by default because NCCL's cuMem buffers wore out GB10's driver pool under load; the ring's runs reported no
@@ -308,6 +313,13 @@ and 128-pair block-16 NVFP4 expert items per MoE layer; their activations, slot 
 separate and in the original order. The default-off allocation and 64-pair path are unchanged. At full size, TP=2
 uses 324.30 MiB more scratch on each rank. EXL3 and block-32/CSF0 use the original two-pass path. Device timing
 and token hashes are still required; no speedup is claimed.
+
+`TF_GLM_PREFILL_OVERLAP=1` is a default-off TP=2 scheduling experiment with DFlash2. Every prompt chunk whose taps
+DFlash2 reads runs its tap exchange on the side stream while the main stream queues the final norm and, for the final
+chunk, the LM head; the first tap consumer joins the exchange through an event. The exchange inputs, rank order,
+reductions and output bytes stay the same. Overlap off keeps the old main-stream order. An error or cancellation after
+entering the overlap drains side before returning, so later prompt work and teardown cannot touch taps still in flight.
+A/B runs must compare cold prompt timing and token hashes with a fresh server for each value.
 
 The grid does not move, so warm turns resume where they do unset, and streams decoding beside a prompt see the same
 passes. Replies are the same bytes either way. Two costs remain:
@@ -371,6 +383,9 @@ commit and checkpoint geometry stay with the family. This extraction does not ad
 
 The `glm_kda` image retains its six exported symbols, launch bounds and `-O3 --fmad=false` flags.
 The arithmetic bodies live in `zig/kernels/cuda/common/kda.cuh`; no reduction or rounding expression changes.
+Inputs an earlier launch writes (projections, convolution rows, states and saved rows) carry no `__restrict__`, so a
+dependent launch loads them after its wait. `test-glm-pdl-scan` checks the source, `check-pdl-loads` the SASS, and
+`tf-cuda-test glm-pdl-order` runs a replay and the verify after it behind a slow writer.
 `zig build test-kda-host test-glm-tp3-host` checks launch arguments against the frozen predecessor and GLM's
 projection dispatch. Host tests do not prove machine-code identity: before landing, run the complete
 [CUDA SASS comparison](cuda-sass-identity.md) against the parent before extraction, then `tf-cuda-test glm-ref`

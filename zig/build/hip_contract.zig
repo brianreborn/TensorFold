@@ -26,9 +26,106 @@ fn prefillHost(b: *std.Build, all: *std.Build.Step, old: bool) void {
     all.dependOn(&run.step);
 }
 
+fn moeSelectHost(b: *std.Build, all: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
+    const headers = b.addWriteFiles();
+    for ([_][]const u8{ "hip/hip_bfloat16.h", "hip/hip_fp16.h" }) |name| _ = headers.add(name, "");
+    const root = b.createModule(.{ .root_source_file = b.path("zig/tests/hip/moe_select_host.zig"), .target = b.graph.host, .optimize = optimize, .link_libc = true, .link_libcpp = true });
+    root.addIncludePath(headers.getDirectory());
+    root.addIncludePath(b.path("zig/kernels/hip"));
+    root.addCSourceFile(.{ .file = b.path("zig/tests/hip/moe_select_host.cpp"), .flags = &.{ "-std=c++20", "-ffp-contract=off" } });
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = root }));
+    b.step("test-hip-moe-select-host", "The production HIP router selector on NaN, tied and infinite logits without a device").dependOn(&run.step);
+    all.dependOn(&run.step);
+}
+
+fn nvfp4WmmaHost(b: *std.Build, all: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
+    const headers = b.addWriteFiles();
+    const hip_stub =
+        \\#pragma once
+        \\#include <cmath>
+        \\#include <cstdint>
+        \\#include <cstring>
+        \\#define __device__
+        \\#define __global__
+        \\#define __shared__
+        \\#define __forceinline__ inline
+        \\#define __launch_bounds__(...)
+        \\#define __bf16 uint16_t
+        \\struct dim3 { unsigned x, y, z; };
+        \\inline dim3 threadIdx{0, 0, 0}, blockIdx{0, 0, 0}, blockDim{1, 1, 1}, gridDim{1, 1, 1};
+        \\inline uint64_t __ballot(bool p) { return p ? 1ull : 0ull; }
+        \\inline int __builtin_amdgcn_readfirstlane(int v) { return v; }
+        \\inline float __builtin_amdgcn_cvt_f32_fp8(unsigned, int) { return 0.f; }
+        \\inline void __builtin_amdgcn_fence(int, const char*, const char*) {}
+        \\inline void __builtin_amdgcn_s_barrier() {}
+        \\inline void __builtin_amdgcn_s_sleep(int) {}
+        \\inline int min(int a, int b) { return a < b ? a : b; }
+        \\inline void __syncthreads() {}
+        \\inline unsigned __float_as_uint(float f) { unsigned u; std::memcpy(&u, &f, sizeof(u)); return u; }
+        \\inline float __uint_as_float(unsigned u) { float f; std::memcpy(&f, &u, sizeof(f)); return f; }
+        \\inline unsigned __builtin_amdgcn_perm(unsigned hi, unsigned lo, unsigned sel) {
+        \\    unsigned out = 0;
+        \\    for (int i = 0; i < 4; ++i) {
+        \\        unsigned s = (sel >> (i * 8)) & 0xffu;
+        \\        unsigned byte = (s < 4u) ? ((lo >> (s * 8u)) & 0xffu) : ((hi >> ((s - 4u) * 8u)) & 0xffu);
+        \\        out |= byte << (i * 8u);
+        \\    }
+        \\    return out;
+        \\}
+        \\
+    ;
+    _ = headers.add("hip/hip_runtime.h", hip_stub);
+    const root = b.createModule(.{ .root_source_file = b.path("zig/tests/hip/nvfp4_wmma_host.zig"), .target = b.graph.host, .optimize = optimize, .link_libc = true, .link_libcpp = true });
+    root.addIncludePath(headers.getDirectory());
+    root.addIncludePath(b.path("zig/kernels/hip"));
+    root.addCSourceFile(.{ .file = b.path("zig/tests/hip/nvfp4_wmma_host.cpp"), .flags = &.{ "-std=c++20", "-ffp-contract=off", "-DTF_WAVE=32", "-DTF_MATRIX=1" } });
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = root }));
+    b.step("test-nvfp4-wmma-host", "Production NVFP4 WMMA SwiGLU rounding, unscaled dequant and post-group scale placement without a GPU").dependOn(&run.step);
+    all.dependOn(&run.step);
+    if (b.top_level_steps.get("hip-host-test")) |host_test| host_test.step.dependOn(&run.step);
+}
+
+fn mgAttnBoundaryHost(b: *std.Build, all: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
+    const headers = b.addWriteFiles();
+    const hip_stub =
+        \\#pragma once
+        \\#include <cmath>
+        \\#include <cstdint>
+        \\#define __host__
+        \\#define __device__
+        \\#define __global__
+        \\#define __shared__
+        \\#define __forceinline__ inline
+        \\#define __launch_bounds__(...)
+        \\#define __bf16 uint16_t
+        \\struct dim3 { unsigned x, y, z; };
+        \\struct int2 { int x, y; };
+        \\struct uint2 { unsigned x, y; };
+        \\struct uint4 { unsigned x, y, z, w; };
+        \\struct float4 { float x, y, z, w; };
+        \\inline dim3 threadIdx{0, 0, 0}, blockIdx{0, 0, 0}, blockDim{1, 1, 1}, gridDim{1, 1, 1};
+        \\inline uint64_t __ballot(bool p) { return p ? 1ull : 0ull; }
+        \\inline int __builtin_amdgcn_readfirstlane(int v) { return v; }
+        \\inline void __syncthreads() {}
+        \\
+    ;
+    _ = headers.add("hip/hip_runtime.h", hip_stub);
+    const root = b.createModule(.{ .root_source_file = b.path("zig/tests/hip/mg_attn_boundary_host.zig"), .target = b.graph.host, .optimize = optimize, .link_libc = true, .link_libcpp = true });
+    root.addIncludePath(headers.getDirectory());
+    root.addIncludePath(b.path("zig/kernels/hip"));
+    root.addCSourceFile(.{ .file = b.path("zig/tests/hip/mg_attn_boundary_host.cpp"), .flags = &.{ "-std=c++20", "-fno-fast-math", "-ffp-contract=off", "-DTF_WAVE=32", "-DTF_MATRIX=1", "-DTF_DEVICE_WMMA_GFX12=0" } });
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = root }));
+    b.step("test-mg-attn-boundary-host", "Muse Glimmer attention 32-key online softmax, chunk boundaries and CUDA math parity without a GPU").dependOn(&run.step);
+    all.dependOn(&run.step);
+    if (b.top_level_steps.get("hip-host-test")) |host_test| host_test.step.dependOn(&run.step);
+}
+
 /// hip-kernel-contract (gates 1-5 on this GPU), hip-kernel-contract-objects and hip-kernel-contract-limits (no GPU).
 pub fn steps(b: *std.Build, o: Options) void {
     prefillHost(b, o.test_step, o.prefill_negative);
+    moeSelectHost(b, o.test_step, o.optimize);
+    nvfp4WmmaHost(b, o.test_step, o.optimize);
+    mgAttnBoundaryHost(b, o.test_step, o.optimize);
     const pair_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/hip/contract_relu2_pair.zig"),
         .target = b.graph.host,
@@ -58,6 +155,44 @@ pub fn steps(b: *std.Build, o: Options) void {
     }), .filters = &.{"index select oracle:"} }));
     o.test_step.dependOn(&index_host.step);
     b.step("test-flashnext-index-contract-hip-host", "The index select contract's oracle on tie and order fixtures without a GPU").dependOn(&index_host.step);
+    const ple_anchor_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_ple_anchor.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = o.host }, .{ .name = "core", .module = o.host.import_table.get("core").? } },
+    }), .filters = &.{"PLE anchor contract:"} }));
+    const sparse_batch_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_sparse_lanes_batch.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = o.host }, .{ .name = "core", .module = o.host.import_table.get("core").? } },
+    }), .filters = &.{"sparse lanes batch contract:"} }));
+    const fnx_batch_contract = b.step("test-flashnext-batch-contract-hip-host", "Independent PLE anchor and batched sparse-lanes HIP contract references without a GPU");
+    for ([_]*std.Build.Step{ &ple_anchor_host.step, &sparse_batch_host.step }) |st| {
+        fnx_batch_contract.dependOn(st);
+        o.test_step.dependOn(st);
+    }
+    const exl3_hc_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_exl3_hc.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = o.host }, .{ .name = "core", .module = o.host.import_table.get("core").? } },
+    }) }));
+    const exl3_m24_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_exl3_mul24.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = o.host }, .{ .name = "core", .module = o.host.import_table.get("core").? } },
+    }) }));
+    o.test_step.dependOn(&exl3_hc_host.step);
+    o.test_step.dependOn(&exl3_m24_host.step);
+    const exl3_m24_step = b.step("test-exl3-mul24-contract-host", "EXL3 HC and mul24 contract references and negative-control checks without a GPU");
+    exl3_m24_step.dependOn(&exl3_hc_host.step);
+    exl3_m24_step.dependOn(&exl3_m24_host.step);
     const lighton_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/hip/contract_lighton_ref_test.zig"),
         .target = b.graph.host,
@@ -182,7 +317,16 @@ pub fn steps(b: *std.Build, o: Options) void {
     b.step("inkling2-hip-state-test", "Inkling 2 Mini HIP stream snapshots saved, clobbered and restored byte for byte on the GPU").dependOn(&ink_device_run.step);
     const source = b.path("zig/kernels/hip/contract_controls.hip");
     const own = hip.compile(b, o.hipcc, o.arch, source, "contract_controls.hsaco");
-    const exe = runner(b, o.target, o.optimize, o.gpu, o.lighton_gpu, controls(b, o.arch, own));
+    // main's TFQ6 scalar A8 kernels, strict as quant/tfq6_moe.hip builds: gate 3 holds the group's to their bytes
+    const old = hip.compileStrict(b, o.hipcc, o.arch, b.path("zig/kernels/hip/contract_tfq6_old.hip"), "tfq6_old.hsaco");
+    const exe = runner(b, o.target, o.optimize, o.gpu, o.lighton_gpu, controls(b, o.arch, own, old));
+    const compiler = hip.hipccRun(b, o.hipcc.name, &.{"--version"});
+    const version_file = compiler.captureStdOut(.{});
+    const binding = b.addSystemCommand(&.{ "python3", "tools/zig/check_gfx942_compiler.py" });
+    binding.addFileArg(version_file);
+    binding.addFileArg(b.path("zig/src/core/contract/measurements/gfx942-compiler.txt"));
+    if (std.mem.eql(u8, o.arch, "gfx942") or std.mem.startsWith(u8, o.arch, "gfx942:")) exe.step.dependOn(&binding.step);
+
     b.step("hip-kernel-contract-build", "Compile and install the HIP kernel contract without running a GPU").dependOn(&b.addInstallArtifact(exe, .{}).step);
     const install = b.addInstallArtifact(exe, .{});
     const build_only = "Build the kernel contract's HIP gates and controls (-Dhip-arch, no run)";
@@ -190,29 +334,72 @@ pub fn steps(b: *std.Build, o: Options) void {
     const run = b.addRunArtifact(exe);
     const gates = "Every registered HIP kernel through the contract's gates on this GPU, each control red";
     b.step("hip-kernel-contract", gates).dependOn(&run.step);
-    const all = b.addWriteFiles();
-    for (limits.rdna) |t| {
-        _ = all.addCopyDirectory(hip.objectFiles(b, o.hipcc, t.name).getDirectory(), t.name, .{});
-        const ctl = hip.compile(b, o.hipcc, t.name, source, "contract_controls.hsaco");
-        _ = all.addCopyFile(ctl, b.fmt("{s}/contract_controls.hsaco", .{t.name}));
-    }
+    const all = auditObjects(b, o.hipcc, .bringup);
+    _ = all.addCopyFile(version_file, "gfx942/compiler-version.txt");
+    const measured = auditObjects(b, o.hipcc, .measured);
     const to: std.Build.Step.InstallDir.Options = .{
         .source_dir = all.getDirectory(),
         .install_dir = .prefix,
         .install_subdir = "hsaco",
     };
     const dir = b.addInstallDirectory(to);
-    const each = "Every kernel group and the controls for each RDNA chip we serve (hsaco/)";
+    dir.step.dependOn(&binding.step);
+    const each = "Every target image and controls, including compiler-bound gfx942 images (hsaco/)";
     b.step("hip-kernel-contract-objects", each).dependOn(&dir.step);
-    const audit = b.addRunArtifact(runner(b, b.graph.host, .Debug, o.host, o.lighton_host, controls(b, "", null)));
+    const audit = b.addRunArtifact(runner(b, b.graph.host, .Debug, o.host, o.lighton_host, controls(b, "", null, null)));
     audit.addArg("limits");
-    audit.addDirectoryArg(all.getDirectory());
-    const fits = "Every registered HIP launch against each served chip's code objects";
+    audit.addDirectoryArg(measured.getDirectory());
+    const fits = "Every registered HIP launch against the four measured RDNA chips; bringup exports stay separate";
     b.step("hip-kernel-contract-limits", fits).dependOn(&audit.step);
     // the runner compiles on any host against stub kernels, so `test` catches what only it reaches
-    const host_runner = runner(b, b.graph.host, .Debug, o.host, o.lighton_host, controls(b, "", null));
+    const host_runner = runner(b, b.graph.host, .Debug, o.host, o.lighton_host, controls(b, "", null, null));
     o.test_step.dependOn(&host_runner.step);
+    const screen_checks = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/tests/hip/contract_exl3_screen_check.zig"), .target = b.graph.host }) }));
+    const bound_mod = b.createModule(.{ .root_source_file = b.path("zig/tests/hip/head_screen_bound_host.zig"), .target = b.graph.host, .link_libc = true, .link_libcpp = true });
+    bound_mod.addIncludePath(b.path("zig/kernels/hip"));
+    bound_mod.addCSourceFile(.{ .file = b.path("zig/tests/hip/head_screen_bound_host.cpp"), .flags = &.{ "-std=c++20", "-fno-fast-math", "-ffp-contract=off" } });
+    const screen_bounds = b.addRunArtifact(b.addTest(.{ .root_module = bound_mod }));
+    o.test_step.dependOn(&screen_bounds.step);
+    if (b.top_level_steps.get("hip-host-test")) |host_test| host_test.step.dependOn(&screen_bounds.step);
+    const screen_step = b.step("test-exl3-screen-contract-host", "Independent tie, bound, survivor, adversarial error-bound and nonfinite controls");
+    screen_step.dependOn(&screen_checks.step);
+    screen_step.dependOn(&screen_bounds.step);
     b.step("check-hip-kernel-contract-host", "Compile the complete HIP contract registry with inert kernels").dependOn(&host_runner.step);
+    const matrix = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_tfq6_matrix.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }) }));
+    o.test_step.dependOn(&matrix.step);
+    if (b.top_level_steps.get("hip-host-test")) |host_test| host_test.step.dependOn(&matrix.step);
+    const reach = "TFQ6's scalar A8 contract shapes reach each strip path and both LDS capacity sides, without a GPU";
+    b.step("test-hip-tfq6-matrix-host", reach).dependOn(&matrix.step);
+    const mg_pre_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_mg_prefill_ref.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "core", .module = o.host.import_table.get("core").? }},
+    }) }));
+    o.test_step.dependOn(&mg_pre_ref.step);
+    b.step("test-mg-prefill-contract-host", "Lossless Muse Glimmer NVFP4 prompt contract reference and records tests without a GPU").dependOn(&mg_pre_ref.step);
+    const mg_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_muse_glimmer_ref.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "core", .module = o.host.import_table.get("core").? }},
+    }) }));
+    o.test_step.dependOn(&mg_ref.step);
+    b.step("test-muse-glimmer-contract-host", "Muse Glimmer HIP contract float64 helpers without a GPU").dependOn(&mg_ref.step);
+}
+
+fn auditObjects(b: *std.Build, cc: hip.Hipcc, scope: @import("hip_audit_scope.zig").Scope) *std.Build.Step.WriteFile {
+    const files = b.addWriteFiles();
+    for (@import("hip_audit_scope.zig").arches(scope)) |arch| {
+        _ = files.addCopyDirectory(hip.objectFiles(b, cc, arch).getDirectory(), arch, .{});
+        const ctl = hip.compile(b, cc, arch, b.path("zig/kernels/hip/contract_controls.hip"), "contract_controls.hsaco");
+        _ = files.addCopyFile(ctl, b.fmt("{s}/contract_controls.hsaco", .{arch}));
+    }
+    return files;
 }
 
 /// The family files Inkling 2's HIP launchers and state share (config, plan, names, loop, weights), in one module.
@@ -310,11 +497,12 @@ fn loopModel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     return b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/loop_model.zig"), .target = target, .optimize = optimize });
 }
 
-/// The controls' code object as the `hip_controls` module (empty without hipcc).
-fn controls(b: *std.Build, arch: []const u8, object: ?std.Build.LazyPath) *std.Build.Module {
+/// The controls' and main's TFQ6 kernels' code objects as the `hip_controls` module (empty without hipcc).
+fn controls(b: *std.Build, arch: []const u8, object: ?std.Build.LazyPath, old: ?std.Build.LazyPath) *std.Build.Module {
     const files = b.addWriteFiles();
     if (object) |obj| _ = files.addCopyFile(obj, "controls.hsaco") else _ = files.add("controls.hsaco", "");
-    const bytes = "pub const bytes align(8) = @embedFile(\"controls.hsaco\").*;\n";
+    if (old) |obj| _ = files.addCopyFile(obj, "tfq6_old.hsaco") else _ = files.add("tfq6_old.hsaco", "");
+    const bytes = "pub const bytes align(8) = @embedFile(\"controls.hsaco\").*;\npub const tfq6_old align(8) = @embedFile(\"tfq6_old.hsaco\").*;\n";
     const src = b.fmt("pub const arch = \"{s}\";\n{s}", .{ arch, bytes });
     return b.createModule(.{ .root_source_file = files.add("controls.zig", src) });
 }
@@ -360,6 +548,7 @@ fn runner(
             .{ .name = "inkling2_conv_hip", .module = inkling2Conv(b, target, optimize, hip_mod, fam) },
             .{ .name = "inkling2_norms_hip", .module = inkling2Norms(b, target, optimize, hip_mod, fam) },
             .{ .name = "qwen_hip_vision", .module = @import("lighton_hip.zig").vision(b, target, optimize, hip_mod, core_mod, lighton_mod.import_table.get("lanes").?, lighton_mod.import_table.get("hip_serve").?) },
+            .{ .name = "muse_glimmer_ops", .module = @import("muse_glimmer_hip.zig").ops(b, target, optimize, hip_mod) },
         },
     }) });
 }

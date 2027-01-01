@@ -26,7 +26,7 @@ pub const Bootstrap = struct {
     plan_fds: [max_ranks]sock.Fd = @splat(-1),
     /// Each call's limit for the peers' bytes (the connect timeout).
     timeout_ns: u64,
-    /// The group's key: every connection proves it before its hello (sys.rank_auth).
+    /// The group's key: every connection proves it before its hello, and a keyed group's bytes after it are sealed.
     secret: auth.Secret = .none,
 
     fn deadline(b: *const Bootstrap) u64 {
@@ -39,6 +39,11 @@ pub const Bootstrap = struct {
         var b: Bootstrap = .{ .rank = cfg.rank, .world = cfg.world, .timeout_ns = cfg.connect_timeout_ns, .secret = cfg.secret };
         errdefer b.close();
         if (cfg.world == 1) return b;
+        // with no key file every rank proves its account's own key, which another account on this host cannot read
+        if (cfg.own_key) b.secret = auth.Secret.hostLocal() catch |e| {
+            log.warn("tp bootstrap: rank {d} has no key to prove: {s}", .{ cfg.rank, auth.explain(e) orelse @errorName(e) });
+            return error.Unproven;
+        };
         if (cfg.rank == 0) {
             const at = try sock.listenHost(cfg.listen, cfg.master);
             const l = try sock.listen(at.host, cfg.link_port);
@@ -51,10 +56,12 @@ pub const Bootstrap = struct {
             for ([_]u32{ 0, 1 }) |role| {
                 const fd = try sock.connect(cfg.master, cfg.link_port, until);
                 if (role == 0) b.fds[0] = fd else b.plan_fds[0] = fd;
-                _ = auth.connect(fd, &b.secret, purposeOf(role), cfg.rank, cfg.world, msUntil(until)) catch |e| {
+                const session = auth.connect(fd, &b.secret, purposeOf(role), cfg.rank, cfg.world, msUntil(until)) catch |e| {
                     log.warn("tp bootstrap: rank {d} and rank 0 did not prove the group's key: {s}", .{ cfg.rank, auth.explain(e) orelse @errorName(e) });
                     return error.Unproven;
                 };
+                // a keyed group's every byte from here is sealed: the hello, the blobs, then the fate and plan frames
+                if (b.secret.keyed) try sock.seal(fd, &session, true);
                 const h: Hello = .{ .magic = magic, .version = version, .world = cfg.world, .rank = cfg.rank, .role = role };
                 try sock.sendBefore(fd, std.mem.asBytes(&h), until);
             }
@@ -77,15 +84,21 @@ pub const Bootstrap = struct {
     }
 
     fn acceptAll(b: *Bootstrap, l: sock.Fd) Error!void {
-        // every other rank's control and plan connections, in any order
+        // every other rank's control and plan connections, in any order; unproven ones prove side by side
+        var gate: auth.gate.Gate = .{ .listen = l, .secret = &b.secret, .allowed = &.{ .tp_control, .tp_plan }, .name = "tp bootstrap" };
+        defer gate.deinit();
         var joined: u32 = 0;
         const until = b.deadline();
         while (joined < 2 * (b.world - 1)) {
-            const fd = try sock.accept(l, until);
             // a connection that proves no key is closed and forgotten: it cannot take a rank's place or end the group
-            const proven = auth.accept(fd, &b.secret, &.{ .tp_control, .tp_plan }, msUntil(until)) catch |e| {
-                var at: [64]u8 = undefined;
-                log.warn("tp bootstrap: a connection from {s} proved no key and is ignored: {s}", .{ auth.peerText(fd, &at), auth.explain(e) orelse @errorName(e) });
+            const got = gate.next(auth.nowMs() +| msUntil(until)) catch |e| return switch (e) {
+                error.RankAuthTimeout => error.Timeout,
+                error.AcceptFailed => error.Closed,
+            };
+            const fd = got.fd;
+            const proven = got.proven;
+            sock.adopt(fd);
+            if (b.secret.keyed) sock.seal(fd, &proven.session, false) catch {
                 sock.close(fd);
                 continue;
             };
@@ -394,6 +407,33 @@ test "security: a connection that proves no key cannot end the group or take a r
     try std.testing.expectError(error.Closed, sock.recvExact(first, got[0..1], soon));
     try sock.recvExact(second, &got, soon);
     try std.testing.expectError(error.Closed, sock.recvExact(second, got[0..1], soon));
+}
+
+test "security: silent connections that come first do not hold rank 0 from its ranks" {
+    const key = try auth.Secret.fromBytes("the group's rank secret for the tests");
+    const l = try testListener();
+    defer sock.close(l.fd);
+    var silent: [3]sock.Fd = undefined;
+    for (&silent) |*fd| fd.* = try sock.connect("localhost", l.port, sock.nowNs() + 5 * std.time.ns_per_s);
+    defer for (silent) |fd| sock.close(fd);
+    var out: [3][32]u8 = undefined;
+    var err: ?anyerror = null;
+    const cfg: Config = .{ .world = 2, .rank = 1, .link_port = l.port, .connect_timeout_ns = 5 * std.time.ns_per_s, .secret = key };
+    const t0 = sock.nowNs();
+    const t = try std.Thread.spawn(.{}, testRank, .{ cfg, &out, &err });
+    var b = try Bootstrap.acceptWith(l.fd, 2, 5 * std.time.ns_per_s, key);
+    defer b.close();
+    const took = sock.nowNs() - t0;
+    var id: [32]u8 = undefined;
+    try b.broadcast(&@as([32]u8, @splat(0xAB)), &id);
+    var blobs: [max_ranks][]const u8 = undefined;
+    var buf: [256]u8 = undefined;
+    _ = try b.allGather(&.{0}, &buf, &blobs);
+    try b.agree("same", "settings");
+    t.join();
+    try std.testing.expectEqual(@as(?anyerror, null), err);
+    // each silent connection's hello window is 2 s: rank 0 serving them in turn would still have been waiting
+    try std.testing.expect(took < std.time.ns_per_s);
 }
 
 test "security: a rank with another key or with none joins no keyed group" {

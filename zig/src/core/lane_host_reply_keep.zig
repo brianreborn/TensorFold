@@ -123,7 +123,7 @@ pub fn pinReplyHistory(store: *const pc.Store, entry: *const pc.Entry, history: 
 /// Save exact reply-end state on clean finish after speculative rollback settles and before slot release.
 pub fn keepReply(h: *LaneHost, s: *lanes.Stream) void {
     if (!h.keep_reply or !s.finished or (s.reason != .stop and s.reason != .length)) return;
-    if (s.memory_active or s.promptOnly() or s.untaught or s.emitted().len == 0) return;
+    if (s.memory_active or s.external_splice.active() or s.promptOnly() or s.untaught or s.emitted().len == 0) return;
     const job = findJob(h, s) orelse return;
     job.reported();
     const store = job.promptStore() orelse return;
@@ -132,6 +132,7 @@ pub fn keepReply(h: *LaneHost, s: *lanes.Stream) void {
     const tokens = s.context.items;
     if (tokens.len <= prompt_len or s.cache_len < prompt_len or s.cache_len + 1 < tokens.len or s.cache_len > tokens.len) return;
     const stands: u32 = @intCast(s.cache_len);
+    if (stands > prompt_len and !store.rules.allow_decoded_reply) return;
     if (@as(usize, stands) + store.rules.lookahead > tokens.len) return;
     const spans: []const modes.Span = if (h.decoded_rows) modes.reply(h.gpa, s.decode_spans, prompt_len, stands) catch return else &.{};
     defer if (h.decoded_rows) h.gpa.free(spans);
@@ -139,19 +140,29 @@ pub fn keepReply(h: *LaneHost, s: *lanes.Stream) void {
     const keyed = if (key_prefix.len == prompt_len and key_prefix.ptr != tokens.ptr) h.gpa.dupe(u32, tokens) catch return else tokens;
     defer if (keyed.ptr != tokens.ptr) h.gpa.free(keyed);
     if (keyed.ptr != tokens.ptr) @memcpy(keyed[0..prompt_len], key_prefix);
-    const prev_salt, const prev_gen = .{ store.salt, store.request_gen };
+    const prev_salt, const prev_gen, const prev_spliced = .{ store.salt, store.request_gen, store.keep_spliced };
     store.salt = job.request.cacheSalt();
+    store.keep_spliced = s.reuse.spliced and !s.reuse_failed;
     if (job.request_gen != 0) store.request_gen = job.request_gen else if (s.reuse.generation != 0) store.request_gen = s.reuse.generation;
     defer {
-        store.salt, store.request_gen = .{ prev_salt, prev_gen };
+        store.salt, store.request_gen, store.keep_spliced = .{ prev_salt, prev_gen, prev_spliced };
     }
+    var guard: @import("lane_cache_queue.zig").ReplyGuard = undefined;
+    if (job.request.scope == 0) guard.install(job, stands) catch |err| {
+        _ = store.fail(stands, err);
+        return;
+    };
+    defer if (job.request.scope == 0) guard.deinit(h);
+    const born = job.request.bornLen();
     const target: u32 = if (s.history_len == 0) 0 else if (s.history_len == prompt_len and store.rules.lookahead > 0) prompt_len -| store.rules.lookahead else s.history_len;
-    const pin = if (target > 0 and target < stands) findHistory(store, keyed, target, job.request.chunks, spans, job.request.images, job.frame, stands) else null;
+    const pin = (if (target > 0 and target < stands) findHistory(store, keyed, target, job.request.chunks, spans, job.request.images, job.frame, stands) else null) orelse
+        findSameTurnAnchor(store, keyed, prompt_len, born, spans, job.request.images, job.frame, stands);
     if (pin) |e| e.borrowers += 1;
     defer if (pin) |e| {
         e.borrowers -= 1;
     };
-    _ = store.keepBornFrame(keyed, job.request.bornLen(), stands, s, job.request.chunks, spans, job.request.images, job.frame);
+    const kept = store.keepBornFramePoint(keyed, born, stands, s, job.request.chunks, spans, job.request.images, job.frame);
+    if (kept.ok and kept.ticket != null) job.cache_ticket = kept.ticket;
 }
 
 fn findJob(h: *LaneHost, s: *lanes.Stream) ?*LaneHost.Job {
@@ -170,6 +181,25 @@ fn findHistory(store: *pc.Store, keyed: []const u32, target: u32, chunks: []cons
     const probe = keyed[0..@min(keyed.len, @as(usize, target) + @max(@as(usize, 1), store.rules.lookahead))];
     const entry = store.find(probe, chunks, spans) orelse return null;
     return if (pinReplyHistory(store, entry, target, stands)) entry else null;
+}
+
+/// Deepest same-turn pre-reply anchor (e.born == born) so keepReply protects it ahead of idle entries.
+fn findSameTurnAnchor(store: *pc.Store, keyed: []const u32, prompt_len: u32, born: u32, spans: []const modes.Span, images: []const lanes.stream.Image, frame: u32, stands: u32) ?*pc.Entry {
+    const prev_q, const prev_f = .{ store.image_query, store.image_frame };
+    store.image_query, store.image_frame = .{ images, frame };
+    defer {
+        store.image_query, store.image_frame = .{ prev_q, prev_f };
+    }
+    const cache_images = @import("cache_images.zig");
+    var best: ?*pc.Entry = null;
+    for (store.entries.items) |e| {
+        if (e.expired or e.salt != store.salt or e.born != born or e.at == 0 or e.at >= stands) continue;
+        if (e.tokens.len > prompt_len or !std.mem.eql(u32, keyed[0..e.tokens.len], e.tokens)) continue;
+        if (!modes.equal(e.decode_spans, spans, e.at) or !cache_images.matches(store, e)) continue;
+        if (best == null or e.at > best.?.at) best = e;
+    }
+    const anchor = best orelse return null;
+    return if (pinReplyHistory(store, anchor, anchor.at, stands)) anchor else null;
 }
 
 test {

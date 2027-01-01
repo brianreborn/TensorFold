@@ -75,8 +75,8 @@ inline half2 q4_exl3_val_h2(uint sa, uint sb) {
         const uint x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
         const uint t0 = (x0 & 0x00FF00FFu) + ((x0 >> 8) & 0x00FF00FFu);
         const uint t1 = (x1 & 0x00FF00FFu) + ((x1 >> 8) & 0x00FF00FFu);
-        const uint h0 = (t0 + (t0 >> 16)) & 0xFFFFu, h1 = (t1 + (t1 >> 16)) & 0xFFFFu;
-        return fma(as_type<half2>(0x64006400u | h0 | (h1 << 16)),
+        const uint h0 = (t0 + (t0 << 16)) >> 16, h1 = (t1 + (t1 << 16)) & 0xFFFF0000u;
+        return fma(as_type<half2>(0x64006400u | h0 | h1),
                    half2(as_type<half>(ushort(0x1EEE))), half2(as_type<half>(ushort(0xC931))));
     } else if constexpr (CB == 1u) {
         const half2 a = as_type<half2>(((s0 * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u);
@@ -91,13 +91,7 @@ inline half2 q4_exl3_val_h2(uint sa, uint sb) {
 
 // Fast 4.0 bpw (halves == 8) tile dot: coalesced uint4 + simd_shuffle, 32-bit shifts, packed half2 decode.
 template <uint CB>
-inline float q4_exl3_tile_4bpw_t(
-    const device uint* tile,
-    const device half* x_ptr,
-    uint cc,
-    ushort src_cur,
-    ushort src_prev
-) {
+inline float q4_exl3_tile_4bpw_t(const device uint* tile, const device half* x_ptr, uint cc, ushort src_cur, ushort src_prev) {
     const float4 fx0 = float4(*(const device half4*)(x_ptr + 0u));
     const float4 fx1 = float4(*(const device half4*)(x_ptr + 4u));
     const float4 fx2 = float4(*(const device half4*)(x_ptr + 8u));
@@ -127,14 +121,8 @@ inline float q4_exl3_tile_4bpw_t(
 
 template <uint CB>
 inline float q4_exl3_loop_4bpw(
-    const device uchar* col_base,
-    ulong ks,
-    const device half* xr,
-    uint kt0,
-    uint kt1,
-    uint cc,
-    ushort src_cur,
-    ushort src_prev
+    const device uchar* col_base, ulong ks, const device half* xr, uint kt0, uint kt1,
+    uint cc, ushort src_cur, ushort src_prev
 ) {
     float acc = 0.0f;
     for (uint kt = kt0; kt < kt1; ++kt) {
@@ -144,19 +132,38 @@ inline float q4_exl3_loop_4bpw(
     return acc;
 }
 
+// Fast 2.5 bpw (halves == 5) tile dot: 4 direct-L1 32-bit loads/col, zero ulong shifts, exact k-order FP32 FMA.
+template <uint CB>
+inline float q4_exl3_fma2(float acc, half2 xh, uint sa, uint sb) {
+    const float2 xf = float2(xh), wf = float2(q4_exl3_val_h2<CB>(sa, sb));
+    return fma(xf.y, wf.y, fma(xf.x, wf.x, acc));
+}
+
+template <uint CB>
+inline float q4_exl3_loop_2p5bpw(
+    const device uchar* col_base, ulong ks, const device half* xr, uint kt0, uint kt1,
+    uint wi0, uint wi1, uint wi2, uint wi3, uint off, uint rsh
+) {
+    float acc = 0.0f;
+    for (uint kt = kt0; kt < kt1; ++kt) {
+        const device uint* tile = reinterpret_cast<const device uint*>(col_base + ulong(kt) * ks);
+        const device half2* xp2 = reinterpret_cast<const device half2*>(xr + (kt << 4));
+        const uint w0 = tile[wi0], w1 = tile[wi1], w2 = tile[wi2], w3 = tile[wi3];
+        const uint v0 = (w0 << off) | (w1 >> rsh), v1 = (w1 << off) | (w2 >> rsh), v2 = (w2 << off) | (w3 >> rsh);
+        const uint u1 = (v0 << 20) | (v1 >> 12);
+        const uint u2 = v1 << 8, u3 = (v1 << 28) | (v2 >> 4);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[0], v0 >> 16, v0 >> 13), xp2[1], u1 >> 16, u1 >> 13);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[2], u2 >> 16, u2 >> 13), xp2[3], u3 >> 16, u3 >> 13);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[4], v0 >> 11, v0 >> 8), xp2[5], u1 >> 11, u1 >> 8);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[6], u2 >> 11, u2 >> 8), xp2[7], u3 >> 11, u3 >> 8);
+    }
+    return acc;
+}
+
 template <uint SG_COUNT>
 inline void q4_exl3_matmul_ksplit(
-    const device half* x_rot,
-    const device Qwen4Exl3Expert* desc,
-    const device int* picks,
-    device float* sums,
-    uint k_dim,
-    uint n_dim,
-    uint num_experts,
-    uint pair,
-    uint nb,
-    uint sg,
-    uint lane,
+    const device half* x_rot, const device Qwen4Exl3Expert* desc, const device int* picks, device float* sums,
+    uint k_dim, uint n_dim, uint num_experts, uint pair, uint nb, uint sg, uint lane,
     threadgroup float (&part)[SG_COUNT][32]
 ) {
     const int expert_i = picks[pair];
@@ -191,6 +198,16 @@ inline void q4_exl3_matmul_ksplit(
         } else {
             acc = q4_exl3_loop_4bpw<0u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
         }
+    } else if (halves == 5u && ((ulong(data) | ks | ns) & 3u) == 0u) {
+        const uint base0 = (80u * (cc & 7u) + 10u * (cc >> 3) + 626u) % 640u;
+        const uint wi0 = base0 >> 5;
+        const uint wi1 = (wi0 + 1u == 20u) ? 0u : (wi0 + 1u);
+        const uint wi2 = (wi1 + 1u == 20u) ? 0u : (wi1 + 1u);
+        const uint wi3 = (wi2 + 1u == 20u) ? 0u : (wi2 + 1u);
+        const uint off = base0 & 31u, rsh = 32u - off;
+        if (codebook == 2u) acc = q4_exl3_loop_2p5bpw<2u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
+        else if (codebook == 1u) acc = q4_exl3_loop_2p5bpw<1u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
+        else acc = q4_exl3_loop_2p5bpw<0u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
     } else {
         const uint ring = 128u * halves;
         uint maps[16];
@@ -358,62 +375,45 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 1b. Fused rows=1 top-k router + gate/up input rotation: eliminates the 1-TG route dispatch and 1 barrier per layer.
-[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_route_rot_gu_r1(
-    const device bfloat* logits [[buffer(0)]],
-    const device ushort* x [[buffer(1)]],
-    const device Qwen4Exl3Expert* desc_g [[buffer(2)]],
-    const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
-    device int* picks [[buffer(4)]],
-    device bfloat* weights [[buffer(5)]],
-    device half* x_rot_g [[buffer(6)]],
-    device half* x_rot_u [[buffer(7)]],
-    constant Qwen4Exl3Args& a [[buffer(8)]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]
-) {
+// 1b. Fused rows=1 top-k router + gate/up input rotation: 8-slot (<=256 experts) and 16-slot (<=512 experts).
+template <uint SLOTS> inline void q4_exl3_route_rot_gu_r1_impl(
+    const device bfloat* logits, const device ushort* x, const device Qwen4Exl3Expert* desc_g,
+    const device Qwen4Exl3Expert* desc_u, device int* picks, device bfloat* weights, device half* x_rot_g,
+    device half* x_rot_u, constant Qwen4Exl3Args& a, uint sg, uint lane, uint2 tg,
+    threadgroup int& picked, threadgroup int* tg_ids, threadgroup float* tg_vals) {
     const uint slot = tg.y;
-    if (slot >= a.top_k || a.top_k == 0u || a.top_k > 16u || a.num_experts > 256u || a.num_experts < a.top_k) return;
-    threadgroup int picked;
-    threadgroup int tg_ids[16];
-    threadgroup float tg_vals[16];
+    if (slot >= a.top_k || a.top_k == 0u || a.top_k > 16u || a.num_experts > SLOTS * 32u || a.num_experts < a.top_k) return;
     if (sg == 0u) {
-        float lv[8];
-        bool alive[8];
+        float lv[SLOTS]; ushort alive = 0u;
         #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
+        for (uint j = 0u; j < SLOTS; ++j) {
             const uint idx = lane + j * 32u;
-            alive[j] = idx < a.num_experts;
-            lv[j] = alive[j] ? float(logits[idx]) : -INFINITY;
+            if (idx < a.num_experts) { lv[j] = float(logits[idx]); alive |= ushort(1u << j); } else { lv[j] = -INFINITY; }
         }
         const bool write_route = (tg.x == 0u && slot == 0u);
         const uint rounds = write_route ? a.top_k : (slot + 1u);
         int last_id = -1;
         for (uint k = 0u; k < rounds; ++k) {
-            float best_v = -INFINITY;
-            int best_id = -1;
+            float best_v = -INFINITY; int best_id = -1;
             #pragma unroll
-            for (uint j = 0u; j < 8u; ++j) {
-                if (!alive[j]) continue;
+            for (uint j = 0u; j < SLOTS; ++j) {
+                if ((alive & ushort(1u << j)) == 0u) continue;
                 const int id = int(lane + j * 32u);
                 if (q4_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; }
             }
             #pragma unroll
             for (ushort off = 16u; off > 0u; off >>= 1) {
-                const float ov = simd_shuffle_xor(best_v, off);
-                const int oid = simd_shuffle_xor(best_id, off);
+                const float ov = simd_shuffle_xor(best_v, off); const int oid = simd_shuffle_xor(best_id, off);
                 if (q4_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
             }
             if (write_route && lane == 0u) { tg_ids[k] = best_id; tg_vals[k] = best_v; }
             if (k == slot) last_id = best_id;
-            if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
+            if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive &= ushort(~(1u << (uint(best_id) >> 5)));
         }
         if (lane == 0u) {
             picked = last_id;
             if (write_route) {
-                const float hi = tg_vals[0];
-                float sum = 0.0f;
+                const float hi = tg_vals[0]; float sum = 0.0f;
                 for (uint k = 0u; k < a.top_k; ++k) { tg_vals[k] = precise::exp(tg_vals[k] - hi); sum += tg_vals[k]; }
                 for (uint k = 0u; k < a.top_k; ++k) { picks[k] = tg_ids[k]; weights[k] = bfloat(tg_vals[k] / sum); }
             }
@@ -426,36 +426,47 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     const device Qwen4Exl3Expert* d = (sg == 0u ? desc_g : desc_u) + uint(expert_i);
     device half* dst = (sg == 0u ? x_rot_g : x_rot_u) + ulong(slot) * a.hidden;
     float v[4];
-    for (uint j = 0u; j < 4u; ++j) {
-        const uint k = base + lane + 32u * j;
-        v[j] = as_type<float>(uint(x[k]) << 16) * q4_exl3_scale(d->su, k, d->su_signs);
-    }
+    for (uint j = 0u; j < 4u; ++j) { const uint k = base + lane + 32u * j; v[j] = as_type<float>(uint(x[k]) << 16) * q4_exl3_scale(d->su, k, d->su_signs); }
     q4_exl3_hadamard(v, lane);
     for (uint j = 0u; j < 4u; ++j) dst[base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
 }
 
+[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_route_rot_gu_r1(
+    const device bfloat* logits [[buffer(0)]], const device ushort* x [[buffer(1)]],
+    const device Qwen4Exl3Expert* desc_g [[buffer(2)]], const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
+    device int* picks [[buffer(4)]], device bfloat* weights [[buffer(5)]], device half* x_rot_g [[buffer(6)]],
+    device half* x_rot_u [[buffer(7)]], constant Qwen4Exl3Args& a [[buffer(8)]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup int picked; threadgroup int tg_ids[16]; threadgroup float tg_vals[16];
+    q4_exl3_route_rot_gu_r1_impl<8u>(logits, x, desc_g, desc_u, picks, weights, x_rot_g, x_rot_u, a, sg, lane, tg, picked, tg_ids, tg_vals);
+}
+
+[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_route_rot_gu_r1_512(
+    const device bfloat* logits [[buffer(0)]], const device ushort* x [[buffer(1)]],
+    const device Qwen4Exl3Expert* desc_g [[buffer(2)]], const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
+    device int* picks [[buffer(4)]], device bfloat* weights [[buffer(5)]], device half* x_rot_g [[buffer(6)]],
+    device half* x_rot_u [[buffer(7)]], constant Qwen4Exl3Args& a [[buffer(8)]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup int picked; threadgroup int tg_ids[16]; threadgroup float tg_vals[16];
+    q4_exl3_route_rot_gu_r1_impl<16u>(logits, x, desc_g, desc_u, picks, weights, x_rot_g, x_rot_u, a, sg, lane, tg, picked, tg_ids, tg_vals);
+}
+
 // 2. Unified gate + up EXL3 matmul (tg.z = 0 gate, tg.z = 1 up), 8-simdgroup K-split, zero-LUT decode.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_gu_matmul(
-    const device half* x_rot_g [[buffer(0)]],
-    const device half* x_rot_u [[buffer(1)]],
-    const device Qwen4Exl3Expert* desc_g [[buffer(2)]],
-    const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
-    const device int* picks [[buffer(4)]],
-    device float* sums_g [[buffer(5)]],
-    device float* sums_u [[buffer(6)]],
-    constant Qwen4Exl3Args& a [[buffer(7)]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]
+    const device half* x_rot_g [[buffer(0)]], const device half* x_rot_u [[buffer(1)]],
+    const device Qwen4Exl3Expert* desc_g [[buffer(2)]], const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
+    const device int* picks [[buffer(4)]], device float* sums_g [[buffer(5)]], device float* sums_u [[buffer(6)]],
+    constant Qwen4Exl3Args& a [[buffer(7)]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]
 ) {
     const uint pairs = a.rows * a.top_k;
     if (tg.y >= pairs) return;
     threadgroup float part[8][32];
-    if (tg.z == 0u) {
-        q4_exl3_matmul_ksplit<8u>(x_rot_g, desc_g, picks, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
-    } else {
-        q4_exl3_matmul_ksplit<8u>(x_rot_u, desc_u, picks, sums_u, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
-    }
+    const bool is_up = (tg.z != 0u);
+    q4_exl3_matmul_ksplit<8u>(
+        is_up ? x_rot_u : x_rot_g, is_up ? desc_u : desc_g, picks, is_up ? sums_u : sums_g,
+        a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part
+    );
 }
 
 // 3. Zero-barrier gate/up rotate_out + SwiGLU + down rotate_in (1 SG/TG on rows=1, 4 SGs/TG on prefill).
@@ -522,18 +533,12 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
 
 // 5. Parallel 8-SG down rotate_out + BF16 weighted top-k combine + sigmoid-gated shared expert add into final BF16 y.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_rot_out_combine(
-    const device float* sums_d [[buffer(0)]],
-    const device Qwen4Exl3Expert* desc_d [[buffer(1)]],
-    const device int* picks [[buffer(2)]],
-    const device bfloat* weights [[buffer(3)]],
-    const device bfloat* shared_out [[buffer(4)]],
-    const device bfloat* shared_gate [[buffer(5)]],
-    device bfloat* out [[buffer(6)]],
-    constant Qwen4Exl3Args& a [[buffer(7)]],
-    const device uint* pair_to_slot [[buffer(8)]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]],
+    const device float* sums_d [[buffer(0)]], const device Qwen4Exl3Expert* desc_d [[buffer(1)]],
+    const device int* picks [[buffer(2)]], const device bfloat* weights [[buffer(3)]],
+    const device bfloat* shared_out [[buffer(4)]], const device bfloat* shared_gate [[buffer(5)]],
+    device bfloat* out [[buffer(6)]], constant Qwen4Exl3Args& a [[buffer(7)]],
+    const device uint* pair_to_slot [[buffer(8)]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     const uint row = tg.y;

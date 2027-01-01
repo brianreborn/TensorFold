@@ -330,3 +330,63 @@ pub fn carry(o: Ops, src: u64, ld: usize, accepted: u64, row: usize, cols: usize
     a.add(out);
     try o.glueGo(.carry, cols, &a);
 }
+
+/// Native CUDA Engram _fuse_dec epilogue (TF_DSV41_CUDA_FUSE_DEC).
+pub fn engramFuseDec(o: Ops, x: u64, x_stride: i64, kv: u64, kv_stride: i64, qk: u64, keep: u64, gate: u64, rows: usize, D: usize, eps: f32, clamp: f32, sqrt_d: f32, has_keep: bool, has_gate: bool) !void {
+    const f = o.f.engram_fuse_dec orelse return error.Unsupported;
+    if (rows == 0) return;
+    if (D == 0 or (D & 7) != 0 or x_stride < @as(i64, @intCast(4 * D)) or kv_stride < @as(i64, @intCast(5 * D))) return error.Shape;
+    if ((has_keep and keep == 0) or (has_gate and gate == 0)) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(x_stride);
+    a.add(kv);
+    a.add(kv_stride);
+    a.add(qk);
+    a.add(keep);
+    a.add(gate);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(eps);
+    a.add(clamp);
+    a.add(sqrt_d);
+    a.add(@as(c_int, @intFromBool(has_keep)));
+    a.add(@as(c_int, @intFromBool(has_gate)));
+    try o.go(f, .{ 4, rows, 1 }, 128, 0, null, &a);
+}
+
+/// Unified 16x64x32 row-count-invariant CUDA linear projection for TF_DSV41_FLOAT_LINEAR=1.
+pub fn plainLinear(o: Ops, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, x_rs: i64, out_rs: i64, w_is_f16: bool) !void {
+    if (m == 0 or n == 0) return;
+    const fun = o.f.plain_linear orelse return error.MissingKernel;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(w);
+    a.add(out);
+    a.add(@as(c_int, @intCast(m)));
+    a.add(@as(c_int, @intCast(n)));
+    a.add(@as(c_int, @intCast(k)));
+    a.add(x_rs);
+    a.add(out_rs);
+    a.add(@as(c_int, @intFromBool(w_is_f16)));
+    const gx: u32 = @intCast((n + 63) / 64);
+    const gy: u32 = @intCast((m + 15) / 16);
+    try o.go(fun, .{ gx, gy, 1 }, 128, 0, null, &a);
+}
+
+/// Opt-in full-vocabulary DSpark Markov greedy top-1 partial scan (TF_DSV41_DRAFT_FULL_MARKOV=1).
+pub fn dsMarkovTop1Part(o: Ops, base_row: u64, w1: u64, w2: u64, prev: u32, local_v: usize, vocab_lo: u32, rank: usize, parts: usize, part_val: u64, part_id: u64) !void {
+    const f = o.f.ds_markov_full orelse return error.Unsupported;
+    if (local_v == 0 or rank == 0 or parts == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(base_row);
+    a.add(w1);
+    a.add(w2);
+    a.add(@as(c_int, @intCast(prev)));
+    a.add(@as(c_int, @intCast(local_v)));
+    a.add(@as(c_int, @intCast(vocab_lo)));
+    a.add(@as(c_int, @intCast(rank)));
+    a.add(part_val);
+    a.add(part_id);
+    try o.go(f, .{ parts, 1, 1 }, 256, 0, null, &a);
+}

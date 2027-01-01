@@ -67,6 +67,7 @@ pub fn loadConfigured(gpa: Allocator, io: std.Io, model_dir: []const u8, dump_di
     const source_inventory = inventory;
     var placement = try @import("fsr_layout.zig").ofForShape(admitted.shape, admitted.has_mtp, inventory, selected);
     inventory.raw = placement.raw;
+    inventory.paged = @import("horizon.zig").savedBytes(admitted.shape, selected.capacity, selected.physical());
     const home = if (platform.c.getenv("HOME")) |v| std.mem.span(v) else "";
     const route = try @import("pack_route.zig").planFor(gpa, io, model_dir, dump_dir, home, admitted.has_mtp);
     defer route.deinit(gpa);
@@ -78,7 +79,7 @@ pub fn loadConfigured(gpa: Allocator, io: std.Io, model_dir: []const u8, dump_di
     const existing = device.allocated();
     var base_extra = try std.math.add(u64, requested, existing);
     var plain = try memory.budgetLiveForShape(admitted.shape, admitted.has_mtp, weights, selected.capacity, inventory, base_extra, existing, selected.sibling(paired));
-    const ram = std.process.totalSystemMemory() catch null;
+    const ram = mtl.ResidencySet.totalRam();
     const limit_text: ?[]const u8 = if (platform.c.getenv("FLASHNEXT_LOAD_LIMIT_GB")) |v| std.mem.span(v) else null;
     const cache = @import("rotary_cache.zig");
     var pool_fitted = false;
@@ -194,6 +195,7 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
     var fit = files.keyIterator();
     while (fit.next()) |name| try r.indexFile(try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ model_dir, name.* }, 0));
     e.identity_hash = std.hash.Wyhash.hash(0x6964, identity);
+    e.supplied_pack = if (dump_dir) |d| try arena.dupe(u8, d) else null; // the cold disk tier's advice names it
     const pack_path = try std.fmt.allocPrintSentinel(arena, "{s}/pack.safetensors", .{pack_dir}, 0);
     {
         const pack_file = try mtl.MappedFile.open(pack_path);
@@ -212,7 +214,8 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
     r.ngram = index_mod.ngramSpelling(weight_map);
     r.ngram_layout = try index_mod.ngramLayout(weight_map, &cfg);
     const ngram_count = try index_mod.ngramTableCount(&cfg, r.ngram_layout);
-    if (r.window.ssd_experts != null or r.window.ple_on_ssd or r.window.fsr_trace != null) {
+    if (r.window.paged()) |h| r.horizon = try @import("horizon.zig").Home.open(e.gpa, io, h.dir);
+    if (r.window.ssd_experts != null or r.window.ple_on_ssd or r.window.fsr_trace != null or r.horizon != null) {
         var widths = try @import("widths.zig").Widths.init(arena, &cfg);
         defer widths.deinit();
         const direct = try @import("engine_widths.zig").readFor(&cfg, &widths, r.text_root, r.ngram, ngram_count, null, false, r.has_mtp);
@@ -247,7 +250,7 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
     const wide = s.wide();
     const vocab = s.vocab;
     const m = try arena.create(Model);
-    m.* = .{ .r = r, .cap = r.window.capacity, .has_mtp = r.has_mtp, .layers = undefined, .mix = undefined, .head = undefined, .embed = undefined, .ple = undefined, .t = undefined };
+    m.* = .{ .r = r, .cap = r.window.physical(), .has_mtp = r.has_mtp, .layers = undefined, .mix = undefined, .head = undefined, .embed = undefined, .ple = undefined, .t = undefined };
     r.sb_index = try platform.environment.read(bool, "TF_FLASHNEXT_SCALE_INDEX", true) and r.fsr == null;
     // a stray pw_v3_tables.bin beside a checkpoint with no TFQ3 shards is neither mapped nor read
     r.tfq3_tables = if (tfq3.files.hasRecords(io, model_dir, s.layers)) try tfq3.loadV3Tables(arena, device, &r.held, &r.tfq3_maps, &r.loaded, model_dir) else null;
@@ -268,8 +271,8 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
             L.qn = try r.loadf("L{d}.att.qn", .{i});
             L.kn = try r.loadf("L{d}.att.kn", .{i});
             L.iqn = try r.loadf("L{d}.att.iqn", .{i});
-            L.keys = .{ .b = try r.buffer(s.kv_heads * r.window.capacity * s.head_dim * 2) };
-            L.vals = .{ .b = try r.buffer(s.kv_heads * r.window.capacity * s.head_dim * 2) };
+            L.keys = .{ .b = try r.buffer(s.kv_heads * r.window.physical() * s.head_dim * 2) };
+            L.vals = .{ .b = try r.buffer(s.kv_heads * r.window.physical() * s.head_dim * 2) };
             L.raw = .{ .b = try r.buffer(r.window.capacity * s.index_kv_heads * s.index_dim * 2) };
             L.pool = try r.loadf("L{d}.att.pool", .{i});
             L.pooled = .{ .b = try r.buffer(r.window.capacity / 4 * s.index_kv_heads * s.index_dim * 2) };
@@ -374,7 +377,7 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
         .log2base = try fz.ropeBuf(r, 23.253496170043945, r.window.factor),
         .ple_ids = try i32Buf(r, &(@as([16 * MAXR]i32, @splat(0)))),
         .ple_meta = try B.of(r, 39 * 8),
-        .kvmeta = try i32Buf(r, &.{ 0, @intCast(r.window.capacity), 1 }),
+        .kvmeta = try i32Buf(r, &.{ 0, @intCast(m.cap), 1 }),
         .vocab = try i32Buf(r, &.{@intCast(vocab)}),
     };
     if (m.has_mtp) {
@@ -458,7 +461,7 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
         m.mtp.pooled_n = 0;
         m.mtp.gsel = null;
     }
-    try r.shapes.put(arena, "Kc_shape", (try i32Buf(r, &.{ 1, @intCast(s.kv_heads), @intCast(r.window.capacity), @intCast(s.head_dim) })).b);
+    try r.shapes.put(arena, "Kc_shape", (try i32Buf(r, &.{ 1, @intCast(s.kv_heads), @intCast(m.cap), @intCast(s.head_dim) })).b);
     try r.shapes.put(arena, "IDS_shape", (try i32Buf(r, &.{ MAXR, 1 })).b);
 
     e.r = r;

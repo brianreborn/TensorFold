@@ -12,6 +12,9 @@ import {
   normalizeLocalPreviewUrl,
   type BrowserInspection,
 } from '../lib/browser-preview'
+import { formatSpeedNumber, latestPreviewableArtifactFromTimeline } from '../lib/artifact-preview'
+import { currentIntlLocale } from '../lib/preferences/current-locale'
+import { ArtifactPreviewModal } from './reading/ArtifactPreviewModal'
 
 function describeElement(el: Element | null): string {
   if (!el) return ''
@@ -53,21 +56,32 @@ export function Preview({ onClose }: { onClose: () => void }) {
   const defaultUrl = candidates[0]?.url ?? 'http://localhost:5173/'
   const frameRef = useRef<HTMLIFrameElement>(null)
   const lastDefaultUrl = useRef(defaultUrl)
+  // URLs found in thread text only pre-fill the address bar; a local page loads after an explicit Go or pick.
   const [url, setUrl] = useState(defaultUrl)
-  const [src, setSrc] = useState(defaultUrl)
+  const [src, setSrc] = useState('')
   const [nonce, setNonce] = useState(0)
   const [error, setError] = useState('')
-  const [loadState, setLoadState] = useState<'loaded' | 'loading' | 'error'>('loading')
+  const [loadState, setLoadState] = useState<'idle' | 'loaded' | 'loading' | 'error'>('idle')
   const [note, setNote] = useState('')
   const [attached, setAttached] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [artifactOpen, setArtifactOpen] = useState(false)
+  const intlLocale = currentIntlLocale()
+  const latestArtifact = useMemo(() => latestPreviewableArtifactFromTimeline(thread?.timeline), [thread?.timeline])
+  const latestSpeedNumber = formatSpeedNumber(latestArtifact?.telemetry?.decodeTokensPerSecond, intlLocale)
+  const latestSpeed = latestSpeedNumber ? `${latestSpeedNumber} ${tx("tok/s")}` : null
+  const latestTitle = latestArtifact
+    ? latestArtifact.artifact.titleKey === 'Canvas Preview'
+      ? tx("Canvas Preview")
+      : latestArtifact.artifact.titleKey === 'SVG Preview'
+        ? tx("SVG Preview")
+        : latestArtifact.artifact.titleKey === 'HTML Preview'
+          ? tx("HTML Preview")
+          : latestArtifact.artifact.title
+    : ''
 
   useEffect(() => {
-    if (src === lastDefaultUrl.current && url === lastDefaultUrl.current) {
-      setUrl(defaultUrl)
-      setSrc(defaultUrl)
-      setLoadState('loading')
-    }
+    if (url === lastDefaultUrl.current) setUrl(defaultUrl)
     lastDefaultUrl.current = defaultUrl
   }, [defaultUrl]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -83,11 +97,12 @@ export function Preview({ onClose }: { onClose: () => void }) {
   }
 
   const attachEvidence = () => {
+    if (!src) return
     const inspection = inspectPreviewFrame(frameRef.current, note)
     const evidence = formatBrowserEvidence({
       url: src,
       capturedAt: Date.now(),
-      loadState,
+      loadState: loadState === 'idle' ? 'loading' : loadState,
       cwd: thread?.cwd,
       inspection,
     })
@@ -97,6 +112,7 @@ export function Preview({ onClose }: { onClose: () => void }) {
   }
 
   const saveBrowserSource = async () => {
+    if (!src) return
     const inspection = inspectPreviewFrame(frameRef.current, note)
     await api.addBrowserCurrentTabSource({
       url: src,
@@ -113,9 +129,11 @@ export function Preview({ onClose }: { onClose: () => void }) {
       <div className="flex items-center gap-2 border-b border-line px-3 py-1.5">
         <Icon name="globe" size={13} className="shrink-0 text-ink-3" />
         <select
-          value={candidates.some((candidate) => candidate.url === src) ? src : ''}
+          value={candidates.some((candidate) => candidate.url === (src || url)) ? (src || url) : ''}
           onChange={(e) => {
             if (!e.target.value) return
+            // A listed candidate is a valid local URL, so an error from a typed URL or a failed load is stale.
+            setError('')
             setUrl(e.target.value)
             setSrc(e.target.value)
             setLoadState('loading')
@@ -125,7 +143,7 @@ export function Preview({ onClose }: { onClose: () => void }) {
           title={tx("Local preview candidates")}
         >
           {candidates.map((candidate) => <option key={candidate.url} value={candidate.url}>{candidate.label}</option>)}
-          {!candidates.some((candidate) => candidate.url === src) && <option value="">{tx("Custom URL")}</option>}
+          {!candidates.some((candidate) => candidate.url === (src || url)) && <option value="">{tx("Custom URL")}</option>}
         </select>
         <input
           value={url}
@@ -154,17 +172,52 @@ export function Preview({ onClose }: { onClose: () => void }) {
         />
         <span className="shrink-0 rounded bg-ink-5 px-1.5 text-[12px] text-ink-3">{loadState}</span>
       </div>
+      {latestArtifact && (
+        <div className="flex items-center gap-2 border-b border-line bg-card px-3 py-1.5">
+          <Icon name="browser" size={13} className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">{latestTitle}</span>
+          {latestSpeed && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium tabular-nums text-accent">
+              <Icon name="bolt" size={10} />
+              {latestSpeed}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setArtifactOpen(true)}
+            title={tx("Preview HTML/SVG artifact")}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent-soft px-2 text-[12px] font-medium text-accent transition-colors hover:bg-accent hover:text-accent-ink"
+          >
+            <Icon name="play" size={10} />
+            {tx("Live preview")}
+          </button>
+        </div>
+      )}
       {error && <div className="border-b border-line px-3 py-1.5 text-[13px] text-danger">{<OriginalDiagnostic>{error}</OriginalDiagnostic>}</div>}
-      <iframe
-        key={nonce}
-        ref={frameRef}
-        src={src}
-        title={tx("Preview")}
-        className="min-h-0 w-full flex-1 border-0 bg-white"
-        sandbox="allow-scripts allow-forms"
-        onLoad={() => setLoadState('loaded')}
-        onError={() => { setLoadState('error'); setError(tx("Preview failed to load this local URL.")) }}
-      />
+      {src ? (
+        <iframe
+          key={nonce}
+          ref={frameRef}
+          src={src}
+          title={tx("Preview")}
+          className="min-h-0 w-full flex-1 border-0 bg-white"
+          sandbox="allow-scripts allow-forms"
+          onLoad={() => setLoadState('loaded')}
+          onError={() => { setLoadState('error'); setError(tx("Preview failed to load this local URL.")) }}
+        />
+      ) : (
+        <div data-testid="preview-idle" className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+          <span className="max-w-full truncate font-mono text-[12px] text-ink-3">{url}</span>
+          <button onClick={go} className="rounded-md border border-line px-3 py-1 text-[13px] font-medium text-ink-2 transition-colors hover:bg-surface-hover">{tx("Load")}</button>
+        </div>
+      )}
+      {artifactOpen && latestArtifact && (
+        <ArtifactPreviewModal
+          artifact={latestArtifact.artifact}
+          telemetry={latestArtifact.telemetry}
+          onClose={() => setArtifactOpen(false)}
+        />
+      )}
     </div>
   )
 }

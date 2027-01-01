@@ -7,11 +7,15 @@ test {
     _ = @import("attn_test.zig");
     _ = @import("config.zig");
     _ = @import("config_test.zig");
+    _ = @import("cuda_vision_contract_test.zig");
+    _ = @import("cuda_kv8_layout_test.zig");
+    _ = @import("cuda_vision_tiles_test.zig");
     _ = @import("exl3_config.zig");
     _ = @import("exl3_pack.zig");
     _ = @import("exl3_pack_test.zig");
     _ = @import("names.zig");
     _ = @import("names_test.zig");
+    _ = @import("tfq6_sidecars_test.zig");
     _ = @import("plan.zig");
     _ = @import("loop.zig");
     _ = @import("kept_state.zig");
@@ -47,5 +51,18 @@ test {
     _ = @import("attention_prep_fuse_test.zig");
     _ = @import("decode_600_test.zig");
     _ = @import("prefill_chunks_test.zig");
+    _ = @import("drafter_metadata_test.zig");
+    _ = @import("semiar_config_test.zig");
+    _ = @import("semiar_manifest_test.zig");
     _ = @import("metal/launch_fusion_test.zig");
+    _ = @import("metal/semiar_abi_test.zig");
+    _ = @import("metal/semiar_head_test.zig");
+    _ = @import("metal/semiar_mask_test.zig");
+    _ = @import("metal/semiar_policy_test.zig");
+    _ = @import("metal/semiar_ring_test.zig");
+    _ = @import("metal/semiar_snapshot_test.zig");
+    _ = @import("metal/semiar_storage_test.zig");
+    _ = @import("metal/semiar_weights_test.zig");
+    _ = @import("metal/semiar_ref_test.zig");
+    _ = @import("metal/semiar_sample_ref_test.zig");
 }

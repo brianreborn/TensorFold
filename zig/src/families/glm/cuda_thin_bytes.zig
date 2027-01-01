@@ -1,36 +1,50 @@
-//! GLM's weight bytes under TF_GLM_LAYERS: counted by tensor from the shard headers, only those the loader reads.
+//! GLM's weight bytes, counted by tensor from the safetensors headers: only those the loader reads.
 const std = @import("std");
 const core = @import("core");
 
-/// The names the CUDA loader reads from: the language model's (layers, embedding, norm) and the head.
-const prefixes = [_][]const u8{ "model.language_model.", "lm_head." };
-const layer = "model.language_model.layers.";
+/// What a load reads of the safetensors: with `mtp` the layers from `layers` on, with `oproj` the body's o_proj.
+pub const Load = struct {
+    prefix: []const u8 = "model.language_model.",
+    layers: u32,
+    mtp: bool,
+    oproj: bool = true,
 
-/// The bytes `weightShare` divides: the files' `total`, or under TF_GLM_LAYERS (`setting`) the tensors `bytes` counts.
-pub fn count(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, setting: ?[]const u8, layers: u32, mtp: bool) u64 {
-    const v = setting orelse return total;
-    const keep = std.fmt.parseInt(u32, v, 10) catch return total; // the open refuses it by name
-    if (keep == 0 or keep > layers) return total;
-    return bytes(a, io, dir, keep, layers, mtp) catch total;
+    fn layerIndex(l: Load, name: []const u8) ?u32 {
+        const at = l.prefix.len + "layers.".len;
+        if (!std.mem.startsWith(u8, name, l.prefix) or !std.mem.startsWith(u8, name[l.prefix.len..], "layers.")) return null;
+        return std.fmt.parseInt(u32, name[at .. std.mem.indexOfScalarPos(u8, name, at, '.') orelse name.len], 10) catch null;
+    }
+
+    /// Whether a load of the first `keep` layers reads `name`; every tensor outside a layer is read.
+    fn reads(l: Load, name: []const u8, keep: u32) bool {
+        const i = l.layerIndex(name) orelse return true;
+        if (i >= l.layers) return l.mtp;
+        return i < keep and (l.oproj or std.mem.indexOf(u8, name, ".self_attn.o_proj.") == null);
+    }
+};
+
+/// The body layers TF_GLM_LAYERS keeps; null where it is unset, or where the open refuses it by name.
+pub fn kept(setting: ?[]const u8, layers: u32) ?u32 {
+    const keep = std.fmt.parseInt(u32, setting orelse return null, 10) catch return null;
+    return if (keep == 0 or keep > layers) null else keep;
 }
 
-/// The stored bytes of every tensor a load of the first `keep` layers reads.
-pub fn bytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, keep: u32, layers: u32, mtp: bool) !u64 {
-    var ck = try core.Checkpoint.openModelPrefixes(a, io, dir, &prefixes);
+/// Bytes `weightShare` divides: the files' `total` less the tensors left unread, or under TF_GLM_LAYERS those read.
+pub fn count(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, setting: ?[]const u8, l: Load) u64 {
+    if (kept(setting, l.layers)) |keep| return bytes(a, io, dir, l, keep, true) catch total;
+    if (l.mtp and l.oproj) return total;
+    return total -| (bytes(a, io, dir, l, l.layers, false) catch 0);
+}
+
+/// The stored bytes of the tensors a load of the first `keep` layers reads, or leaves with `read` false.
+pub fn bytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, l: Load, keep: u32, read: bool) !u64 {
+    var ck = try core.Checkpoint.openModelPrefixes(a, io, dir, &.{ l.prefix, "lm_head." });
     defer ck.close();
     var total: u64 = 0;
     for (ck.files.items) |*f| for (f.names.keys()) |name| {
-        if (reads(name, keep, layers, mtp)) total += f.get(name).?.bytes.len;
+        if (l.reads(name, keep) == read) total += f.get(name).?.bytes.len;
     };
     return total;
-}
-
-/// Layers below `keep`, the MTP layers from `layers` on when `mtp`, and every tensor outside a layer.
-fn reads(name: []const u8, keep: u32, layers: u32, mtp: bool) bool {
-    if (!std.mem.startsWith(u8, name, layer)) return true;
-    const rest = name[layer.len..];
-    const i = std.fmt.parseInt(u32, rest[0 .. std.mem.indexOfScalar(u8, rest, '.') orelse rest.len], 10) catch return true;
-    return i < keep or (mtp and i >= layers);
 }
 
 /// One safetensors file of BF16 tensors, `sizes[i]` elements each, under `names[i]`.
@@ -74,10 +88,13 @@ test "GLM thin weights: TF_GLM_LAYERS counts the layers below N, MTP with drafts
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(dir);
     const outside = 2 * (64 + 8 + 32); // embedding, norm, head
-    try std.testing.expectEqual(@as(u64, outside + 2 * (100 + 101)), try bytes(a, io, dir, 2, 3, false));
-    try std.testing.expectEqual(@as(u64, outside + 2 * (100 + 101 + 50 + 7)), try bytes(a, io, dir, 2, 3, true));
-    try std.testing.expectEqual(@as(u64, outside + 2 * (100 + 101 + 102)), try bytes(a, io, dir, 3, 3, false));
-    try std.testing.expectEqual(@as(u64, outside + 2 * 100), count(a, io, dir, 999, "1", 3, false));
+    const plain: Load = .{ .layers = 3, .mtp = false };
+    const drafted: Load = .{ .layers = 3, .mtp = true };
+    try std.testing.expectEqual(@as(u64, outside + 2 * (100 + 101)), try bytes(a, io, dir, plain, 2, true));
+    try std.testing.expectEqual(@as(u64, outside + 2 * (100 + 101 + 50 + 7)), try bytes(a, io, dir, drafted, 2, true));
+    try std.testing.expectEqual(@as(u64, outside + 2 * (100 + 101 + 102)), try bytes(a, io, dir, plain, 3, true));
+    try std.testing.expectEqual(@as(u64, outside + 2 * 100), count(a, io, dir, 999, "1", plain));
+    try std.testing.expectEqual(@as(u64, 999 - 2 * (50 + 7)), count(a, io, dir, 999, null, plain));
     // unset, malformed, 0 or past the config's layers: the files' count, as before
-    for ([_]?[]const u8{ null, "x", "0", "4" }) |s| try std.testing.expectEqual(@as(u64, 999), count(a, io, dir, 999, s, 3, true));
+    for ([_]?[]const u8{ null, "x", "0", "4" }) |s| try std.testing.expectEqual(@as(u64, 999), count(a, io, dir, 999, s, drafted));
 }

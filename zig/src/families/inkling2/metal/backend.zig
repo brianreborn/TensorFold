@@ -26,7 +26,7 @@ pub const validateTaps = policy.validateTaps;
 const shared_widths = [_]usize{ 24, 32, 48, 64 };
 
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
-pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
+pub const Room = mtl.lane_backend.Room;
 
 pub const Metal = struct {
     gpa: std.mem.Allocator,
@@ -52,6 +52,7 @@ pub const Metal = struct {
     tap_gen: u64 = 0,
     drafter: ?DrafterHandle = null,
     verify_gen: u64 = 0,
+    shared_snapshots: bool = false,
     profile: ?prof.Profiler = null,
     pub var fail_first_draw_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
@@ -99,7 +100,7 @@ pub const Metal = struct {
     }
 
     pub fn facts(self: *const Metal) lanes.Model {
-        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .shared_costs = self.shared[0..self.shared_timed] };
+        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .copy_drafts = self.options.copy_drafts, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .shared_costs = self.shared[0..self.shared_timed] };
     }
 
     fn prepareFn(ptr: *anyopaque, taps: []const u32) !void {
@@ -153,7 +154,7 @@ pub const Metal = struct {
     }
 
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
+        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_whole_images = true, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
     }
 
     fn cast(ptr: *anyopaque) *Metal {
@@ -213,7 +214,7 @@ pub const Metal = struct {
         warm_draws[1] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 1, .temperature = 1.0, .top_k = 0, .top_p = 0.9 }, .position = 1 } }, .out = .{ .buf = self.scratch.picks, .off = 4 } };
         warm_draws[2] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 2, .temperature = 1.0, .top_k = 20, .top_p = 0.95 }, .position = 2 } }, .out = .{ .buf = self.scratch.picks, .off = 8 } };
         warm_draws[3] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 3, .temperature = 1.0, .top_k = 100, .top_p = 0.95 }, .position = 3 } }, .out = .{ .buf = self.scratch.picks, .off = 12 } };
-        try fwd.run(self.model, &self.scratch, &cache, ids[0..st.window_rows], .{ .all = true, .draws = if (self.options.gpu_tokens) &warm_draws else &.{} });
+        try fwd.run(self.model, &self.scratch, &cache, ids[0..st.window_rows], .{ .all = true, .draws = &warm_draws });
         // A window of each width after that prompt, the second of two runs timed.
         for (1..st.window_rows + 1) |rows| {
             var ms: f64 = 0;
@@ -332,8 +333,11 @@ pub const Metal = struct {
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
         const self = cast(ptr);
         try self.ring.drain();
-        if (windows.len != paths.len) return error.InvalidInklingWindows;
-        for (windows, paths) |w, path| {
+        if (windows.len != paths.len or windows.len > st.batch_rows) return error.InvalidInklingWindows;
+        var caches: [st.batch_rows]*st.Cache = undefined;
+        var plans: [st.batch_rows]st.Cache.CommitPlan = undefined;
+        var gpu_count: usize = 0;
+        for (windows, paths, 0..) |w, path, i| {
             const cache = try self.cacheOf(w.stream);
             const rows = w.rows();
             if (cache.pending == null or cache.pending.? != rows) return error.UnsupportedInklingWindow;
@@ -343,11 +347,50 @@ pub const Metal = struct {
                     if (!std.mem.eql(i32, ps, cache.pending_parents[0..rows])) return error.UnsupportedInklingWindow;
                 } else if (!st.isChain(ps)) return error.UnsupportedInklingWindow;
             }
-            try cache.commitPath(self.model.queue, path, &self.model.tree);
-            const last = path[path.len - 1];
-            if (cache.logits_gen == self.verify_gen) {
-                const all = self.scratch.logits_all.slice(f32, st.batch_rows * self.vocab());
-                @memcpy(cache.logits.slice(f32, self.vocab()), all[(cache.logits_base + last) * self.vocab() ..][0..self.vocab()]);
+            const plan_ = try cache.planCommitPath(path);
+            caches[i] = cache;
+            plans[i] = plan_;
+            if (!plan_.needs_rollback and !plan_.full_prefix) gpu_count += 1;
+        }
+        if (gpu_count > 0) {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = self.model.queue.commandBuffer();
+            const e = cb.compute(.serial);
+            for (caches[0..windows.len], plans[0..windows.len], paths) |cache, plan_, path| {
+                if (!plan_.needs_rollback and !plan_.full_prefix) {
+                    cache.encodeCommitPath(e, path, plan_.is_prefix, &self.model.tree);
+                }
+            }
+            e.end();
+            cb.commit();
+            // Overlap host logits snapshot copies while the single batched keep command buffer executes.
+            const all = self.scratch.logits_all.slice(f32, st.batch_rows * self.vocab());
+            for (caches[0..windows.len], plans[0..windows.len], paths) |cache, plan_, path| {
+                if (!plan_.needs_rollback and cache.logits_gen == self.verify_gen) {
+                    const last = path[path.len - 1];
+                    @memcpy(cache.logits.slice(f32, self.vocab()), all[(cache.logits_base + last) * self.vocab() ..][0..self.vocab()]);
+                }
+            }
+            cb.wait();
+            if (cb.failure()) |msg| {
+                std.log.err("inkling2_loop cache keep batch: {s}", .{msg});
+                return error.GpuFailed;
+            }
+        } else {
+            const all = self.scratch.logits_all.slice(f32, st.batch_rows * self.vocab());
+            for (caches[0..windows.len], plans[0..windows.len], paths) |cache, plan_, path| {
+                if (!plan_.needs_rollback and cache.logits_gen == self.verify_gen) {
+                    const last = path[path.len - 1];
+                    @memcpy(cache.logits.slice(f32, self.vocab()), all[(cache.logits_base + last) * self.vocab() ..][0..self.vocab()]);
+                }
+            }
+        }
+        for (caches[0..windows.len], plans[0..windows.len], paths) |cache, plan_, path| {
+            if (plan_.needs_rollback) {
+                try cache.rollback(self.model.queue);
+            } else {
+                cache.finishCommitPath(path);
             }
         }
     }
@@ -364,6 +407,7 @@ pub const Metal = struct {
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {
         const self = cast(ptr);
         self.ring.drain() catch |err| if (!builtin.is_test) std.log.err("inkling2_loop flight at release: {s}", .{@errorName(err)});
+        if (self.drafter) |d| d.releasePreopened(stream);
         if (self.caches.fetchRemove(stream)) |entry| {
             const cache = entry.value;
             if (cache.pending != null) cache.rollback(self.model.queue) catch |err| std.log.err("inkling2_loop rollback at release: {s}", .{@errorName(err)});
@@ -394,6 +438,11 @@ pub const Metal = struct {
         }
     }
 
+    pub fn drainQueue(self: *Metal) !void {
+        try self.ring.drain();
+        try self.syncQueue();
+    }
+
     pub fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = cast(ptr);
         try self.ring.drain();
@@ -403,10 +452,15 @@ pub const Metal = struct {
         if (self.prepared) try self.syncQueue();
         const snap = try self.gpa.create(SavedSnap);
         errdefer self.gpa.destroy(snap);
-        snap.* = .{ .target = try snapshot.save(self.model.device, self.model.queue, cache) };
+        snap.* = .{ .target = try snapshot.saveWithOptions(self.model.device, self.model.queue, cache, self.shared_snapshots) };
         errdefer snap.target.free();
         if (self.drafter) |d| {
-            snap.drafter = try d.saveSnap(stream, at, cache.tap, self.tap_gen);
+            const fill_fresh = cache.fill_tap.buf != null and
+                (cache.fill_tap.gen == null or cache.fill_tap.gen.? == self.tap_gen) and
+                cache.fill_tap.start <= at and
+                at <= cache.fill_tap.start + cache.fill_tap.rows;
+            const tap_for_snap = if (fill_fresh) cache.fill_tap else cache.tap;
+            snap.drafter = try d.saveSnap(stream, at, tap_for_snap, self.tap_gen);
         }
         return snap;
     }
@@ -420,10 +474,83 @@ pub const Metal = struct {
         snap.free();
         cast(ptr).gpa.destroy(snap);
     }
+
+    pub fn snapSplice(ptr: *anyopaque, saved: *anyopaque, holes: []const [2]u32) anyerror!*anyopaque {
+        const self = cast(ptr);
+        try self.ring.drain();
+        const src: *const SavedSnap = @ptrCast(@alignCast(saved));
+        const df2_splice = @import("dflash2_state_splice.zig");
+        if (self.drafter) |d| switch (d) {
+            .dspark, .semiar => return error.SpliceUnsupportedDrafter,
+            .dflash2 => {},
+        };
+        const dst = try self.gpa.create(SavedSnap);
+        errdefer self.gpa.destroy(dst);
+        dst.* = .{ .target = try snapshot.splice(self.model.device, self.model.queue, &self.model.weight_plan, &src.target, holes) };
+        errdefer dst.target.free();
+        const total_del = src.target.at - dst.target.at;
+        if (self.drafter) |d| switch (d) {
+            .dflash2 => {
+                if (total_del == 0) {
+                    if (src.drafter) |*dr| switch (dr.*) {
+                        .dflash2 => |*df| dst.drafter = .{ .dflash2 = try df2_splice.clone(self.model.device, self.model.queue, df) },
+                        .dspark, .semiar => return error.SpliceUnsupportedDrafter,
+                    };
+                } else {
+                    dst.drafter = .{ .dflash2 = df2_splice.emptyAt(dst.target.at) };
+                }
+            },
+            .dspark, .semiar => return error.SpliceUnsupportedDrafter,
+        };
+        return dst;
+    }
 };
 
 fn gib(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1 << 30);
+}
+
+test "Semi-AR releasePreopened returns a restored slot on prompt failure but not after drafter open" {
+    const t = std.testing;
+    var s = try lanes.Stream.init(t.allocator, .{ .id = "restore", .prompt = &.{ 1, 2 }, .max_new = 8 });
+    defer s.deinit(t.allocator);
+    var next = try lanes.Stream.init(t.allocator, .{ .id = "next", .prompt = &.{3}, .max_new = 8 });
+    defer next.deinit(t.allocator);
+    var slots = [_]@import("semiar_buffers.zig").Lane{.{ .buffers = undefined }};
+    var sa: @import("semiar.zig").Drafter = undefined;
+    sa.slots = &slots;
+    const d: DrafterHandle = .{ .semiar = &sa };
+    const plan = try @import("semiar_snapshot.zig").Snap.init(0, 0, false);
+    const empty: drafter_snap.Snap = .{ .semiar = .{ .plan = plan } };
+    const freed: drafter_snap.Snap = .{ .semiar = .{ .plan = plan, .freed = true } };
+    var m: Metal = undefined;
+    m.drafter = d;
+    m.caches = .empty;
+    m.ring = .{ .gpa = t.allocator, .tokens = undefined, .meta = undefined };
+
+    try t.expectError(error.SemiARSnapshotGeometry, d.restoreSnap(&s, &freed, 0));
+    try t.expect(slots[0].owner == null);
+    try d.restoreSnap(&s, &empty, 0);
+    try t.expectError(error.SemiARStreamCapacity, sa.drafter().open(&next));
+    prefill.drop(&m, &s);
+    try t.expect(slots[0].owner == null);
+    try d.restoreSnap(&s, &empty, 0);
+    Metal.releaseFn(&m, &s);
+    try t.expect(slots[0].owner == null);
+
+    try d.restoreSnap(&s, &empty, 0);
+    slots[0].end = 1;
+    try sa.drafter().open(&s);
+    d.releasePreopened(&s);
+    prefill.drop(&m, &s);
+    try t.expectEqual(@as(u32, 1), slots[0].end);
+    try t.expectError(error.SemiARStreamCapacity, sa.drafter().open(&next));
+    sa.drafter().release(&s);
+    try sa.drafter().open(&next);
+    Metal.releaseFn(&m, &s);
+    try t.expect(slots[0].owner == &next);
+    try t.expectEqual(@as(u32, 0), slots[0].end);
+    sa.drafter().release(&next);
 }
 
 test "profiler reads TF_INK2_PROF from the process environment" {

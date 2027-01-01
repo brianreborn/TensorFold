@@ -13,6 +13,8 @@ const Reply = struct {
     message: []const u8 = "",
     done: std.atomic.Value(bool) = .init(false),
     cancel_engine: ?api.Engine = null,
+    status_engine: ?api.Engine = null, // read inside the finished event
+    status: api.Status = .{},
 
     fn event(ctx: *anyopaque, id: api.Id, e: *const api.Event) void {
         const r: *Reply = @ptrCast(@alignCast(ctx));
@@ -24,6 +26,8 @@ const Reply = struct {
                 r.cancel_engine = null;
             },
             .finished => |f| {
+                var contexts: [2]u32 = undefined;
+                if (r.status_engine) |engine| engine.status(&r.status, &contexts);
                 r.reason = f.reason;
                 r.message = f.message;
                 r.done.store(true, .release);
@@ -148,7 +152,7 @@ const snapshots: pc.Snapshots.VTable = .{
 const long_prompt: [1024]u32 = @splat(3);
 const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3 };
 
-fn repeated(stepped: bool, reserved: bool) !void {
+fn repeated(stepped: bool, reserved: bool, cancel_hook: bool) !void {
     var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
     defer cfg.deinit(a);
     var target: lanes.fake.Fake = .{ .gpa = a };
@@ -156,7 +160,7 @@ fn repeated(stepped: bool, reserved: bool) !void {
     var vt = target.backend().vtable.*;
     vt.prefill = Driver.prefill;
     vt.prefill_step = if (stepped) Driver.step else null;
-    vt.cancel_prefill = Driver.cancelPrefill;
+    vt.cancel_prefill = if (cancel_hook) Driver.cancelPrefill else null;
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(a, &cfg, .{ .ptr = &target, .vtable = &vt }, clock.clock());
     defer core.deinit();
@@ -213,11 +217,11 @@ fn repeated(stepped: bool, reserved: bool) !void {
 }
 
 test "interrupted prefill: whole passes retain repeated progress and concurrent retries equal fresh" {
-    try repeated(false, false);
+    try repeated(false, false, true);
 }
 
 test "interrupted prefill: cancellation between host steps retains progress and concurrent retries equal fresh" {
-    try repeated(true, false);
+    try repeated(true, false, true);
 }
 
 test "interrupted prefill: cache refusals, zero progress and backend failures leave clean retries" {
@@ -256,12 +260,15 @@ fn cleanRetries(input: []const u32, stepped: bool) !void {
         try host.start();
         defer host.stop();
         const request: api.Request = .{ .prompt = input, .max_tokens = 12 };
-        var stopped: Reply = .{ .cancel_engine = if (mode == 6) driver.engine else null };
+        var stopped: Reply = .{ .cancel_engine = if (mode == 6) driver.engine else null, .status_engine = driver.engine };
         defer stopped.ids.deinit(a);
         try driver.submit(&request, &stopped);
         try t.expectEqual(if (mode == 4 or mode == 5 or mode == 7) api.Reason.failed else .cancelled, try stopped.wait());
         try t.expectEqualStrings(if (mode == 4 or mode == 7) "GpuFailed" else if (mode == 5) "PeerFailed" else "", stopped.message);
         if (mode == 4 or mode == 5 or mode == 7) try t.expectEqual(@as(usize, @intFromBool(mode == 5)), driver.cancels);
+        try t.expectEqual(@as(u32, 0), stopped.status.running); // cancelled or failed, it left the status before the event
+        try t.expectEqual(@as(usize, 0), stopped.status.streams);
+        try t.expectEqual(@as(u64, 0), stopped.status.generation_tokens);
         try t.expectEqual(@as(usize, 0), store.entries.items.len);
         try t.expectEqual(@as(usize, 0), driver.saves);
         driver.stop_at = null;
@@ -312,6 +319,11 @@ test "interrupted prefill: uncancelled whole and stepped paths do no retention w
 }
 
 test "interrupted prefill: cancellation spends its unneeded future promise on completed progress" {
-    try repeated(false, true);
-    try repeated(true, true);
+    try repeated(false, true, true);
+    try repeated(true, true, true);
+}
+
+test "preempt prefill: completed chunks survive cancellation without an optional backend cancel hook" {
+    try repeated(true, false, false);
+    try repeated(true, true, false);
 }

@@ -9,6 +9,7 @@
 #include "quant/dense_tiles.hpp"
 #include "quant/nvfp4_tiles.hpp"
 #include "quant/nvfp4_routed.hpp"
+#include "quant/nvfp4_wmma.hpp"
 #include "quant/fp8_tiles.hpp"  // ModelOpt FP8 and NVFP4 products, each a 64-row tile and a 16-row decode block
 
 namespace tf {
@@ -370,6 +371,7 @@ using Dot = DotF16;
     TF_STREAM(BITS, 1, 2) TF_STREAM(BITS, 1, 4) TF_STREAM(BITS, 1, 8)                        \
     TF_STREAM(BITS, 2, 2) TF_STREAM(BITS, 2, 4) TF_STREAM(BITS, 2, 8)                        \
     TF_STREAM(BITS, 4, 2) TF_STREAM(BITS, 4, 4)                                               \
+    TF_STREAM(BITS, 8, 2)                                                                     \
     TF_WMMA(BITS)                                                                             \
     template __global__ void affine_wmma_item<BITS, 4>(Affine);                               \
     template __global__ void affine_wmma_skew<BITS>(Affine);                                  \

@@ -1,6 +1,5 @@
 const std = @import("std");
 const planner = @import("low_memory_plan.zig");
-const transaction = @import("low_memory_plan_admission.zig");
 
 const checkpoint: [32]u8 = @splat(7);
 const draft_checkpoint: [32]u8 = @splat(8);
@@ -240,62 +239,6 @@ test "concurrency changes recompute every stream-dependent peak exactly" {
     measured.device.limit_bytes -= 1;
     const changed = try admitted(try planner.choose(.gb48, measured, model(), placements()[0..1], request()));
     try std.testing.expect(!std.mem.eql(u8, &two.id, &changed.id));
-}
-
-test "admission pressure preparation rolls back without changing the admitted receipt or promises" {
-    const initial = try admitted(try planner.choose(.gb24, limits(25100, 0), model(), placements()[0..1], request()));
-    var admission = transaction.Admission.init(initial);
-    try std.testing.expectEqual(@as(u64, 755), admission.remaining());
-    var lease: transaction.Lease = .{};
-    try admission.promise(&lease, 700);
-    try std.testing.expectEqual(@as(u64, 55), admission.remaining());
-    var extra: transaction.Lease = .{};
-    try std.testing.expectError(error.LaneMemory, admission.promise(&extra, 56));
-    try std.testing.expect(!extra.active);
-    try std.testing.expectEqual(@as(u64, 700), admission.promised);
-    var one_stream = request();
-    one_stream.streams = 1;
-    try std.testing.expectError(error.ConcurrencyChangeWithLeases, admission.prepare(.gb24, limits(25000, 0), model(), placements()[0..1], one_stream));
-    try std.testing.expectError(error.AdmittedBytesExceedPlan, admission.prepare(.gb24, limits(24600, 0), model(), placements()[0..1], request()));
-    try std.testing.expect(admission.pending == null);
-    try std.testing.expectEqual(initial.id, admission.active.id);
-    var other = transaction.Admission.init(initial);
-    try std.testing.expectError(error.ForeignLease, other.finish(&lease));
-    try std.testing.expectEqual(@as(u64, 700), admission.promised);
-    try admission.finish(&lease);
-    try std.testing.expectEqual(@as(u64, 755), admission.remaining());
-    const pressure_decision = try admission.prepare(.gb24, limits(24600, 0), model(), placements()[0..1], request());
-    const pressure = try admitted(pressure_decision);
-    try std.testing.expectEqual(@as(u64, 255), pressure.deviceHeadroom());
-    try std.testing.expectEqual(initial.id, admission.active.id);
-    admission.rollback();
-    try std.testing.expect(admission.pending == null);
-    try std.testing.expectEqual(initial.id, admission.active.id);
-    _ = try admission.prepare(.gb24, limits(24600, 0), model(), placements()[0..1], request());
-    var wrong = pressure.id;
-    wrong[0] +%= 1;
-    try std.testing.expectError(error.PlanReceiptChanged, admission.commit(wrong));
-    try std.testing.expect(admission.pending != null);
-    admission.rollback();
-    _ = try admission.prepare(.gb24, limits(24600, 0), model(), placements()[0..1], request());
-    try admission.commit(pressure.id);
-    try std.testing.expectEqual(pressure.id, admission.active.id);
-    try std.testing.expect(admission.pending == null);
-}
-
-test "concurrency replacement commits only after preparation and rollback keeps the old geometry" {
-    const initial = try admitted(try planner.choose(.gb48, limits(50000, 0), model(), placements()[0..1], request()));
-    var admission = transaction.Admission.init(initial);
-    var ask = request();
-    ask.streams = 1;
-    const next = try admitted(try admission.prepare(.gb48, limits(50000, 0), model(), placements()[0..1], ask));
-    try std.testing.expectEqual(@as(u32, 2), admission.active.streams);
-    admission.rollback();
-    try std.testing.expectEqual(@as(u32, 2), admission.active.streams);
-    _ = try admission.prepare(.gb48, limits(50000, 0), model(), placements()[0..1], ask);
-    try admission.commit(next.id);
-    try std.testing.expectEqual(@as(u32, 1), admission.active.streams);
-    try std.testing.expectEqualDeep(next.peaks, admission.active.peaks);
 }
 
 test "bad measurements, immutable weight sums and arithmetic overflow fail closed" {

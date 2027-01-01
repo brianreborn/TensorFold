@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 import urllib.parse
@@ -74,18 +75,21 @@ def turn(base: str, model: str, messages: list[dict], tokens: int, temperature: 
     with urllib.request.urlopen(req, timeout=600) as resp:
         for raw in resp:
             line = raw.decode().strip()
-            if line == "data: [DONE]":
-                complete = True
-                break
             if not line.startswith("data:"):
                 continue
-            chunk = json.loads(line[5:])
-            if "error" in chunk:
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                complete = True
+                break
+            chunk = json.loads(payload)
+            if not isinstance(chunk, dict):
+                raise RuntimeError("invalid_stream_chunk")
+            if chunk.get("error") is not None:
                 raise RuntimeError("server_stream_error")
             got_usage = chunk.get("usage")
             if isinstance(got_usage, dict):
                 usage = got_usage
-            for choice in chunk.get("choices", []):
+            for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 piece = delta.get("content") or ""
                 if piece:
@@ -144,6 +148,8 @@ def main() -> int:
     messages = [{"role": "user", "content": [{"type": "text", "text": QUESTIONS[0]},
                                              {"type": "image_url", "image_url": {"url": url}}]}]
     try:
+        if os.path.exists(args.out) and os.path.samefile(args.image, args.out):
+            p.error("--out must not refer to --image")
         out = open(args.out, "w")
     except OSError as exc:
         p.error(f"--out: {exc}")

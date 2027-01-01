@@ -58,6 +58,7 @@ pub fn free(s: *pc.Store, e: *pc.Entry) void {
 pub fn confide(s: *pc.Store) void {
     s.confidential_keep = true;
     forgetGone(s);
+    s.ring.wipe();
 }
 
 /// Zero the removal ring, whose records carry two token ids of each removed prefix, and restart it.
@@ -72,7 +73,7 @@ pub fn collect(s: *pc.Store) void {
     var i: usize = 0;
     while (i < s.entries.items.len) {
         const e = s.entries.items[i];
-        if (e.expired and e.borrowers == 0) s.remove(i) else i += 1;
+        if (e.expired and e.borrowers == 0 and e.spill_pins == 0) s.remove(i) else i += 1;
     }
 }
 

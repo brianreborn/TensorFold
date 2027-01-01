@@ -5,32 +5,30 @@ const tf = @import("tensorfold");
 const contract = @import("contract");
 const sources = @import("kernel_sources");
 const limit_sources = @import("metal_limits_sources.zig");
-const topk_text = tf.bf16_topk_gpu.source;
-
 const limits = contract.limits;
 const registry = contract.registry;
 
 const launch_helpers = @import("metal_launch_helpers.zig");
-
 /// A registered pipeline's declaration, function, source here and pre-M5 source (empty: the loader has none).
 pub const Launch = launch_helpers.Launch;
 const preM5 = launch_helpers.preM5;
-const boltSource = launch_helpers.boltSource;
-const attentionLaunch = launch_helpers.attentionLaunch;
-const pagedLaunch = launch_helpers.pagedLaunch;
 pub const onThisGpu = launch_helpers.onThisGpu;
 
 /// Each registration's function is its label's last word; the label's words say which source it compiles.
 pub fn launchOf(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch) !Launch {
-    return resolve(a, device, d, true);
+    return resolve(a, device, d, true, false);
 }
 
 /// Walk the production branches without allocating source text or using a device.
 pub fn requireMapped(d: limits.MetalLaunch) !void {
-    _ = try resolve(undefined, undefined, d, false);
+    _ = try resolve(undefined, undefined, d, false, false);
 }
 /// Only launches the loader can build on this device enter the limits compiler; declarations are checked first.
-pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
+pub fn supported(device: mtl.Device, d: limits.MetalLaunch, fp8_nax41: bool) bool {
+    if (@import("metal_family_limits.zig").needsFp8Nax41(d.name)) {
+        if (!fp8_nax41) std.debug.print("UNSUPPORTED {s}: Metal 4.1 FP8 tensor support required; coverage unchecked\n", .{d.name});
+        return fp8_nax41;
+    }
     if (std.mem.startsWith(u8, d.name, "metal inkling2 units ")) return device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "metal inkling2 dspark_units ")) return device.tensorUnits();
     if (std.mem.eql(u8, d.name, "metal inkling2 vision ik2_gemm_bf16_nt_rows")) return !device.tensorUnits();
@@ -38,6 +36,7 @@ pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
     if (std.mem.startsWith(u8, d.name, "qwen4-native blocks ")) return !device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "qwen4-native nax ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "qwen4-native dflash2 nax ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "weight-only nax ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "q27 cache ")) return device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "qwen27 prompt ")) {
         const units = std.mem.indexOf(u8, d.name, " m5 ") != null or std.mem.indexOf(u8, d.name, " tensor ") != null;
@@ -53,70 +52,69 @@ pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (@import("metal_dsv41_limits.zig").tensorOnly(d.name))
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (@import("metal_muse_glimmer_limits.zig").tensorOnly(d.name))
+        return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (@import("metal_limits_inkling2_exl3.zig").tensorOnly(d.name))
+        return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "dory nax "))
+        return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "core exl3 nax int8 tf_exl3_nax_i8_mm64_"))
+        return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "core exl3 nax tf_exl3_nax_"))
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "lane projection ") and std.mem.indexOf(u8, d.name, " reg ") != null)
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
-    if (std.mem.startsWith(u8, d.name, "qwen27 bytes ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
-    return !std.mem.startsWith(u8, d.name, "qwen27 q8 ") or @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "qwen27 bytes ") or std.mem.startsWith(u8, d.name, "qwen27 q8 ") or std.mem.startsWith(u8, d.name, "nemochonk exl3 nax ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    return !std.mem.eql(u8, d.name, "Metal SiOQ k_sioq_hi6_lut64_prefill") or device.tensorUnits();
 }
-
-fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comptime assemble: bool) !Launch {
+fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comptime assemble: bool, comptime static_only: bool) !Launch {
     const fun = d.name[std.mem.lastIndexOfScalar(u8, d.name, ' ').? + 1 ..];
+    if (std.mem.startsWith(u8, d.name, "Metal FITQ2 ")) {
+        if (std.mem.startsWith(u8, fun, "tf_fitq2_")) return if (assemble) launch_helpers.fitq2Launch(d, fun) else undefined;
+        if (!std.mem.startsWith(u8, fun, "tf_metal_fitq2_")) return error.UnknownLaunch;
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.core_fitq2_kernels, .pre_m5 = sources.core_fitq2_kernels, .language = .{ 3, 2 }, .math_functions = .precise };
+    }
+    if (static_only) return error.UnknownLaunch;
+    if (std.mem.startsWith(u8, d.name, "metal clef2 ")) {
+        if (!assemble) return undefined;
+        const text = @import("metal_clef.zig").source(fun);
+        return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text, .math_functions = .precise };
+    }
+    if (std.mem.startsWith(u8, d.name, "Metal SiOQ ")) return if (assemble) .{ .decl = d, .function = fun, .here = sources.core_sioq_hi6_lut64, .pre_m5 = sources.core_sioq_hi6_lut64, .math_functions = .precise } else undefined;
+    if (std.mem.startsWith(u8, d.name, "Metal FITQ ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.core_fitq_rot_gemv, .pre_m5 = sources.core_fitq_rot_gemv, .language = .{ 3, 2 }, .math_functions = .precise };
+    }
+    if (std.mem.startsWith(u8, d.name, "core exl3 nax int8 ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.core_exl3_nax_int8, .pre_m5 = if (d.offline) sources.core_exl3_nax_int8 else "" };
+    }
+    if (std.mem.startsWith(u8, d.name, "core exl3 nax ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.core_exl3_nax, .pre_m5 = if (d.offline) sources.core_exl3_nax else "" };
+    }
+    if (std.mem.startsWith(u8, d.name, "core exl3 dequant ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.core_exl3_dequant, .pre_m5 = sources.core_exl3_dequant };
+    }
+    if (std.mem.startsWith(u8, d.name, "muse_glimmer ")) return @import("metal_muse_glimmer_limits.zig").resolve(d, fun, assemble);
+    if (std.mem.startsWith(u8, d.name, "w4a8 prefill ")) {
+        if (!assemble) return undefined;
+        const raw = sources.core_w4a8_nax;
+        return .{ .decl = d, .function = fun, .here = try @import("w4a8_nax").source(device, a), .pre_m5 = try preM5(a, "", raw) };
+    }
     if (std.mem.startsWith(u8, d.name, "q27 cache ") or std.mem.startsWith(u8, d.name, "q27 stack ") or std.mem.startsWith(u8, d.name, "q27 qk ") or std.mem.startsWith(u8, d.name, "q27 mixed ")) {
         if (!assemble) return undefined;
         const resolved = try @import("metal_q27_limits.zig").resolve(a, device, d.name, d.offline);
         return .{ .decl = d, .function = fun, .here = resolved.here, .pre_m5 = resolved.pre_m5 };
     }
-    if (std.mem.startsWith(u8, d.name, "Gemma EXLR8 ")) {
-        if (!assemble) return undefined;
-        const text = if (std.mem.eql(u8, fun, "gemma_embed")) try tf.gemma4.kernels.glueSource(a, tf.gemma4.config.e4b, false, false, 16) else sources.gemma4_exlr8;
-        return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text };
-    }
-    if (std.mem.startsWith(u8, d.name, "EXLR8 ")) {
-        if (!assemble) return undefined;
-        const prompt = std.mem.eql(u8, fun, "tf_exlr8_prompt") or std.mem.eql(u8, fun, "tf_exlr8_dense_prompt");
-        const dense = std.mem.startsWith(u8, fun, "tf_exlr8_dense");
-        const text = if (prompt) try std.mem.concat(a, u8, if (dense)
-            &.{ sources.core_exlr8_dense, sources.core_exlr8_dense_prompt }
-        else
-            &.{ sources.core_exlr8_projection, sources.core_exlr8_prompt }) else if (dense) sources.core_exlr8_dense else sources.core_exlr8_projection;
-        return .{ .decl = d, .function = fun, .here = if (prompt) try tf.frags.source(device, a, text) else text, .pre_m5 = if (prompt) try preM5(a, "", text) else text };
-    }
+    if (std.mem.startsWith(u8, d.name, "Gemma EXLR8 ")) return if (!assemble) undefined else launch_helpers.gemmaExlr8Launch(a, d, fun);
+    if (std.mem.startsWith(u8, d.name, "EXLR8 ")) return if (!assemble) undefined else launch_helpers.exlr8Launch(a, device, d, fun);
     var text: []const u8 = undefined;
     var head: []const u8 = "";
     var frags = false;
-    if (std.mem.startsWith(u8, d.name, "dory ")) {
-        if (std.mem.startsWith(u8, d.name, "dory exl3_m3_4sg ")) {
-            if (!assemble) return undefined;
-            const body = try tf.dory_metal.model.exl3M3Source(a, false);
-            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
-        }
-        if (std.mem.startsWith(u8, d.name, "dory exl3_m3_8sg ")) {
-            if (!assemble) return undefined;
-            const body = try tf.dory_metal.model.exl3M3Source(a, true);
-            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
-        }
-        if (std.mem.startsWith(u8, d.name, "dory fp8_m3 ")) {
-            if (!assemble) return undefined;
-            return .{ .decl = d, .function = fun, .here = sources.dory_fp8_pre_m5, .pre_m5 = sources.dory_fp8_pre_m5 };
-        }
-        if (std.mem.startsWith(u8, d.name, "dory prompt_m3 ")) {
-            if (!assemble) return undefined;
-            return .{ .decl = d, .function = fun, .here = sources.dory_prompt_attention_pre_m5, .pre_m5 = sources.dory_prompt_attention_pre_m5 };
-        }
-        if (std.mem.startsWith(u8, d.name, "dory glue ")) {
-            if (!assemble) return undefined;
-            const body = try tf.dory_metal.model.glueSource(a, 256);
-            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
-        }
-        if (std.mem.startsWith(u8, d.name, "dory nax exl3 ")) {
-            if (!assemble) return undefined;
-            const body = try tf.dory_metal.model.exl3NaxSource(a);
-            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = "" };
-        }
-        return error.UnknownLaunch;
-    }
+    if (std.mem.startsWith(u8, d.name, "dory ")) return launch_helpers.doryLaunch(a, d, fun, assemble);
     if (std.mem.startsWith(u8, d.name, "qwen3 heads ")) {
         if (!assemble) return undefined;
         return .{ .decl = d, .function = fun, .here = sources.qwen3_heads, .pre_m5 = sources.qwen3_heads };
@@ -125,17 +123,7 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         if (!assemble) return undefined;
         return .{ .decl = d, .function = fun, .here = sources.qwen35.ane_share, .pre_m5 = sources.qwen35.ane_share };
     }
-    if (std.mem.startsWith(u8, d.name, "qwen27 prompt ")) {
-        if (!assemble) return undefined;
-        const causal = std.mem.indexOf(u8, d.name, " tensor ") != null;
-        const units = std.mem.indexOf(u8, d.name, " m5 ") != null or causal;
-        const paged = std.mem.indexOf(u8, d.name, " paged ") != null;
-        const form = for (@import("contract").q27_prompt.forms) |f| {
-            if (std.mem.indexOf(u8, d.name, f.tag) != null) break f;
-        } else if (causal) @import("contract").q27_prompt.forms[0] else return error.UnknownLaunch;
-        const text_here = try tf.qwen27.simd_attention.grouped(a, units, true, form.group, form.kv_heads, paged);
-        return .{ .decl = d, .function = fun, .here = text_here, .pre_m5 = if (units) "" else text_here };
-    }
+    if (std.mem.startsWith(u8, d.name, "qwen27 prompt ")) return if (!assemble) undefined else launch_helpers.qwen27PromptLaunch(a, d, fun);
     if (std.mem.startsWith(u8, d.name, "qwen27 q8 ")) {
         for (@import("contract").lane_q8.sources) |v| {
             if (!std.mem.eql(u8, v.name, d.name)) continue;
@@ -240,10 +228,15 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         const body = try @import("metal_hc_activation.zig").text(a);
         return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
     }
+    if (std.mem.startsWith(u8, d.name, "weight-only-wide ")) {
+        if (!assemble) return undefined;
+        const body = try @import("metal_weight_only_wide.zig").text(a);
+        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+    }
     if (std.mem.startsWith(u8, d.name, "weight-only ")) {
         if (!assemble) return undefined;
         const body = try @import("metal_weight_only.zig").text(a);
-        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = if (d.offline) body else "" };
     }
     if (std.mem.startsWith(u8, d.name, "flashnext grouped ")) {
         if (!assemble) return undefined;
@@ -278,6 +271,11 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         const w: tf.flashnext_vision_contract.Which = if (std.mem.eql(u8, fun, "fz_mask_rows")) .mask else if (std.mem.eql(u8, fun, "fn_attn_prep_mrope")) .mrope else if (std.mem.indexOf(u8, d.name, " target ") != null) .target else if (std.mem.indexOf(u8, d.name, " mtp ") != null) .mtp else if (std.mem.indexOf(u8, d.name, " absolute ") != null) .absolute else if (std.mem.indexOf(u8, d.name, " positioned ") != null) .positioned else .pooled;
         text = tf.flashnext_vision_contract.source(w);
         return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text };
+    }
+    if (std.mem.startsWith(u8, d.name, "metal nemochonk dsa ")) {
+        if (!assemble) return undefined;
+        const src = @import("nemochonk_metal").limitsSource(d.name);
+        return .{ .decl = d, .function = fun, .here = src.here, .pre_m5 = src.pre_m5, .language = src.language };
     }
     if (try @import("metal_dsv41_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
     if (try @import("metal_glm_launch.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
@@ -316,6 +314,12 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
             return .{ .decl = d, .function = fun, .here = full, .pre_m5 = "" };
         }
         return error.UnknownLaunch;
+    }
+    if (std.mem.startsWith(u8, d.name, "metal inkling2 small_dspark ")) {
+        if (!assemble) return undefined;
+        const m = @import("inkling2_metal");
+        const here = if (device.tensorUnits()) m.inkling2_small_dspark else m.inkling2_small_dspark_pre_m5;
+        return .{ .decl = d, .function = fun, .here = here, .pre_m5 = m.inkling2_small_dspark_pre_m5 };
     }
     if (try @import("metal_family_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
     if (try @import("metal_flashnext_35b_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
@@ -392,7 +396,7 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     } else if (std.mem.startsWith(u8, d.name, "metal vision heads ")) {
         if (!assemble) return undefined;
         const vision = @import("metal_vision_heads.zig");
-        text = if (std.mem.eql(u8, fun, "g4v_heads")) vision.gemma_text else vision.step_text;
+        text = if (std.mem.eql(u8, fun, "g4v_heads")) vision.gemma_text else if (std.mem.eql(u8, fun, "s5v_heads")) vision.step_text else if (std.mem.eql(u8, fun, "glmv_heads")) sources.glm_vision else return error.UnknownLaunch;
         frags = true;
     } else if (std.mem.startsWith(u8, d.name, "qwen vision ")) {
         if (!assemble) return undefined;
@@ -438,7 +442,7 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         if (!assemble) return undefined;
         // the tree source as kernels.zig compiles it below the M5, where Bolt is refused before load
         if (has(d.name, " mamba ")) head = "#define TF_SIMD_LAYOUT 1\n";
-        text = if (has(d.name, " mamba ")) sources.nemotron_tree else try boltSource(d.name);
+        text = if (has(d.name, " mamba ")) sources.nemotron_tree else try launch_helpers.boltSource(d.name);
     } else if (std.mem.startsWith(u8, d.name, "q27 out sums ")) {
         if (!assemble) return undefined;
         text = if (has(d.name, "tf_delta_gdn_post_sums")) sources.core_deltanet else try tf.qwen27.simd_attention.library(a, true, true);
@@ -449,6 +453,10 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     } else if (std.mem.startsWith(u8, d.name, "qwen27 ")) {
         if (!assemble) return undefined;
         text = if (std.mem.eql(u8, d.name, "qwen27 copy q27_stack")) tf.qwen27.quant_stack.stack_source else if (has(d.name, " copy ")) tf.qwen27.runtime_sources.copy else if (has(d.name, " norm steer ")) try @import("metal_q27_limits.zig").specialize(a, tf.qwen27.runtime_sources.norm_steer, "constexpr int K=5120;") else if (has(d.name, " moe rows ")) tf.qwen27.moe_gpu.rows_source else if (has(d.name, " moe ")) tf.qwen27.runtime_sources.moe else tf.qwen27.runtime_sources.glue;
+    } else if (std.mem.startsWith(u8, d.name, "metal mlx_tf tfq5 ")) {
+        if (!assemble) return undefined;
+        const text_tfq5 = @import("mlx_tf_kernels").tfq5;
+        return .{ .decl = d, .function = fun, .here = text_tfq5, .pre_m5 = text_tfq5, .language = .{ 3, 1 } };
     } else if (std.mem.startsWith(u8, d.name, "metal pair ")) {
         if (!assemble) return undefined;
         text = sources.core_pair_rows;
@@ -463,7 +471,10 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         text = sources.ops_embed_norm;
     } else if (has(d.name, "top-k")) {
         if (!assemble) return undefined;
-        text = topk_text;
+        text = tf.bf16_topk_gpu.source;
+    } else if (std.mem.startsWith(u8, d.name, "gguf row projection ")) {
+        if (!assemble) return undefined;
+        text = sources.core_gguf_row_projection;
     } else if (has(d.name, "row projection")) {
         if (!assemble) return undefined;
         text = sources.core_row_projection;
@@ -516,10 +527,13 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
 pub fn gate(a: std.mem.Allocator, io: std.Io, device: mtl.Device, offline: ?[]const u8, only: ?[]const u8) !usize {
     var list: std.ArrayList(limits.MetalLaunch) = .empty;
     defer list.deinit(a);
+    var fp8_nax41: ?bool = null;
+    const families = @import("metal_family_limits.zig");
     for (registry.all_metal) |d| {
         if (only) |needle| if (std.mem.indexOf(u8, d.name, needle) == null) continue;
         try requireMapped(d);
-        if (!supported(device, d)) continue;
+        if (fp8_nax41 == null and families.needsFp8Nax41(d.name)) fp8_nax41 = families.fp8Nax41Available(device);
+        if (!supported(device, d, fp8_nax41 orelse false)) continue;
         try list.append(a, d);
     }
     var n = try registry.checkMetal(a, list.items, false);
@@ -535,4 +549,21 @@ pub fn gate(a: std.mem.Allocator, io: std.Io, device: mtl.Device, offline: ?[]co
         n += try @import("metal_offline.zig").run(a, io, dir, list.items, launchOf, device);
     }
     return n;
+}
+
+test "Metal launch map: every FITQ2 symbol exists in its resolved library" {
+    for (registry.all_metal) |d| {
+        if (!std.mem.startsWith(u8, d.name, "Metal FITQ2 ")) continue;
+        const symbol = d.name["Metal FITQ2 ".len..];
+        const launch = try resolve(undefined, undefined, d, true, true);
+        try std.testing.expectEqualStrings(symbol, launch.function);
+        try std.testing.expectEqual([2]u32{ 3, 2 }, launch.language.?);
+        try std.testing.expectEqual(.precise, launch.math_functions);
+        for ([_][]const u8{ launch.here, launch.pre_m5 }) |source| {
+            if (!@import("metal_fitq2_defines.zig").defines(source, symbol)) {
+                std.debug.print("missing FITQ2 kernel in resolved library: {s}\n", .{symbol});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
 }

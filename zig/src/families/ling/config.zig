@@ -1,6 +1,8 @@
 //! Ling-3.1-flash's shape from config.json (bailing_hybrid), refusing what the engine does not run.
 const std = @import("std");
 const route = @import("route.zig");
+const config_vl = @import("config_vl.zig");
+const quant_cfg = @import("config_quant.zig");
 
 /// Backbone plus MTP layers the per-layer tables hold (Ling-3.1-flash: 72 + 1).
 pub const max_layers = 80;
@@ -16,8 +18,10 @@ pub const Limits = struct { routed: f32, shared: f32, dense: f32 };
 /// MLA's rope pairs: rope_interleave true is exllamav3's RopeStyle.GPTJ (adjacent pairs), false NeoX (halves).
 pub const RopeStyle = enum { gptj, neox };
 
-/// A linear's format: bf16, FP8 128x128 blocks, ModelOpt NVFP4; EXL3 (#832) adds a variant and a weights_proj reader.
-pub const Quant = enum { bf16, fp8_block128, nvfp4 };
+/// Linear format: bf16, FP8 128x128 blocks, ModelOpt NVFP4, EXL3, or FITQ 2.0.
+pub const Quant = enum { bf16, fp8_block128, nvfp4, exl3, fitq2 };
+/// An EXL3 pack's codebook, as its quantization_config names it (cuda.exl3.Codebook's tags).
+pub const Codebook = enum { mul1, mcg, inst3 };
 
 /// Why parse refused the config, one sentence for the caller's log line (tests read it too).
 pub const Why = struct {
@@ -44,6 +48,18 @@ pub const Config = struct {
     rope_dim: u32, // qk_rope_head_dim: the modeling's rotary embedding takes it whole (partial factor 1)
     rope_style: RopeStyle,
     group: u32, // layer_group_size: MLA on each group's last layer and on the tail past the last full group
+    has_layer_kinds: bool = false, // Ling-3.3: explicit per-layer kind array in layer_group_size (1=KDA, 0=MLA)
+    layer_kinds: [max_layers]Kind = @splat(.kda),
+    max_position_embeddings: u32 = 262144,
+    mrope_section: [3]u32 = .{ 8, 12, 12 },
+    index_compress_ratio: u32 = 0, // Ling-3.3 CSA indexer (4 -> 4-token blocks); 0/1 = disabled
+    index_topk: u32 = 0, // total selected tokens (2048 -> 512 blocks of 4)
+    index_n_heads: u32 = 0, // 32
+    index_head_dim: u32 = 0, // 128
+    index_k_norm_eps: f32 = 1e-6,
+    index_k_norm_layernorm: bool = true,
+    index_weighted_pooling: bool = false,
+    indexer_rope_interleave: bool = true,
     dense_layers: u32, // first_k_dense_replace
     dense_inter: u32,
     kda_heads: u32,
@@ -68,20 +84,54 @@ pub const Config = struct {
     expert_limit: [max_layers]f32, // expert_swiglu_limit_list by layer, 0 for none
     shared_limit: [max_layers]f32, // share_expert_swiglu_limit_list by layer, 0 for none
     mtp: u32,
+    mtp_given: bool, // num_nextn_predict_layers is in the config: weights.open counts the layer only without it
     tie: bool,
     eos: [4]u32,
     eos_n: u32,
     bos: ?u32,
     quant: Quant,
-    plain_text: [8192]u8, // modules_to_not_convert (FP8) or ignore / exclude_modules (ModelOpt), packed
+    codebook: ?Codebook = null, // an EXL3 pack's declared codebook, which each marker must match; null: markers decide
+    plain_text: [16384]u8, // modules_to_not_convert (FP8) or ignore / exclude_modules (ModelOpt), packed
     plain_ends: [512]u16, // plain_ends[i] ends entry i
     plain_n: u32,
+    is_llada3: bool = false,
+    llada3_block_size: u32 = 0,
+    llada3_mask_token: ?u32 = null,
+    llada3_valid_vocab: u32 = 0, // 0 means full vocab valid
+    has_soldiff: bool = false,
+    has_correction_head: bool = false,
+
+    /// True when output logits must mask invalid tail slots or mask_token_id to -inf.
+    pub fn hasVocabMask(c: *const Config) bool {
+        return c.is_llada3 and (c.llada3_mask_token != null or (c.llada3_valid_vocab > 0 and c.llada3_valid_vocab < c.vocab));
+    }
+
+    /// Number of valid leading vocab columns (vocab_size when unset).
+    pub fn effectiveValidVocab(c: *const Config) u32 {
+        return if (c.llada3_valid_vocab > 0 and c.llada3_valid_vocab <= c.vocab) c.llada3_valid_vocab else c.vocab;
+    }
+
+    /// True when 3D vision M-RoPE uses body-diagonal centered coordinates (Ling-3.3 and LLaDA3).
+    pub fn centeredMrope(c: *const Config) bool {
+        return c.hasCsaIndexer() or c.is_llada3;
+    }
 
     /// Layer i's mixer: the modeling's schedule for the backbone; the MTP layers are MLA (mtp_use_kda false).
     pub fn kind(c: *const Config, i: u32) Kind {
         if (i >= c.layers) return .mla;
+        if (c.has_layer_kinds) return c.layer_kinds[i];
         const full = c.layers / c.group * c.group;
         return if ((i + 1) % c.group == 0 or i >= full) .mla else .kda;
+    }
+
+    /// True when MLA layers use Ling-3.3 compressed sparse attention (BailingCSAIndexer + w_kc/w_vc).
+    pub fn hasCsaIndexer(c: *const Config) bool {
+        return c.index_compress_ratio > 1;
+    }
+
+    /// Number of complete compressed blocks kept per query row by BailingCSAIndexer.
+    pub fn indexBudget(c: *const Config) u32 {
+        return if (c.index_compress_ratio > 1) c.index_topk / c.index_compress_ratio else 0;
     }
 
     /// Layer i has routed experts (the MTP layers always do); the first dense_layers run a dense MLP.
@@ -121,7 +171,7 @@ pub const Config = struct {
         return c.plain_text[lo..c.plain_ends[i]];
     }
 
-    /// A linear module the exception list leaves in bf16: named whole, ended after a dot, or matched by a `*` glob.
+    /// A linear module left in bf16: named whole, parent prefix, ended after a dot, or matched by a `*` glob.
     pub fn unconverted(c: *const Config, module: []const u8) bool {
         for (0..c.plain_n) |i| {
             const p = c.plain(@intCast(i));
@@ -130,6 +180,7 @@ pub const Config = struct {
                 continue;
             }
             if (std.mem.eql(u8, module, p)) return true;
+            if (module.len > p.len and std.mem.startsWith(u8, module, p) and module[p.len] == '.') return true;
             if (module.len > p.len and std.mem.endsWith(u8, module, p) and module[module.len - p.len - 1] == '.') return true;
         }
         return false;
@@ -238,90 +289,6 @@ fn limits(o: std.json.ObjectMap, key: []const u8, layers: u32, out: *[max_layers
     }
 }
 
-/// An exception list's names, packed into the config (modules left in bf16).
-fn exceptions(v: ?std.json.Value, c: *Config, why: *Why) !void {
-    const list = v orelse return;
-    if (list != .array) return;
-    var at: usize = if (c.plain_n == 0) 0 else c.plain_ends[c.plain_n - 1];
-    for (list.array.items) |m| {
-        if (m != .string or c.plain_n == c.plain_ends.len or at + m.string.len > c.plain_text.len) {
-            why.set("the quantization's exception list holds more than the loader keeps", .{});
-            return error.Quant;
-        }
-        @memcpy(c.plain_text[at..][0..m.string.len], m.string);
-        at += m.string.len;
-        c.plain_ends[c.plain_n] = @intCast(at);
-        c.plain_n += 1;
-    }
-}
-
-fn fp8Block(q: std.json.ObjectMap, c: *Config, why: *Why) !void {
-    const block = q.get("weight_block_size");
-    const b128 = block != null and block.? == .array and block.?.array.items.len == 2 and
-        block.?.array.items[0] == .integer and block.?.array.items[0].integer == 128 and
-        block.?.array.items[1] == .integer and block.?.array.items[1].integer == 128;
-    if (!b128 or !std.mem.eql(u8, text(q, "fmt") orelse "e4m3", "e4m3") or
-        !std.mem.eql(u8, text(q, "activation_scheme") orelse "dynamic", "dynamic"))
-    {
-        why.set("quantization fp8: the loader reads FP8 e4m3 in 128x128 blocks with dynamic activations", .{});
-        return error.Quant;
-    }
-    c.quant = .fp8_block128;
-    try exceptions(q.get("modules_to_not_convert"), c, why);
-}
-
-fn isInt(v: std.json.Value, want: i64) bool {
-    return v == .integer and v.integer == want;
-}
-
-fn groups16(why: *Why) error{Quant} {
-    why.set("ModelOpt NVFP4 with weights other than 4-bit in groups of 16", .{});
-    return error.Quant;
-}
-
-/// ModelOpt NVFP4 from config.json's quantization_config or hf_quant_config.json's "quantization" block.
-fn modelopt(q: std.json.ObjectMap, c: *Config, why: *Why) !void {
-    const algo = text(q, "quant_algo") orelse "";
-    if (!std.ascii.eqlIgnoreCase(algo, "NVFP4")) {
-        why.set("ModelOpt {s}: the loader reads ModelOpt NVFP4 (e2m1 in groups of 16)", .{if (algo.len > 0) algo else "without quant_algo"});
-        return error.Quant;
-    }
-    if (q.get("group_size")) |v| if (!isInt(v, 16)) return groups16(why);
-    if (q.get("config_groups")) |g| if (g == .object) {
-        var it = g.object.iterator();
-        while (it.next()) |e| {
-            const w = if (e.value_ptr.* == .object) e.value_ptr.object.get("weights") else null;
-            if (w == null or w.? != .object) return groups16(why);
-            const bits = w.?.object.get("num_bits") orelse return groups16(why);
-            const size = w.?.object.get("group_size") orelse return groups16(why);
-            if (!isInt(bits, 4) or !isInt(size, 16)) return groups16(why);
-        }
-    };
-    c.quant = .nvfp4;
-    inline for (.{ "ignore", "exclude_modules", "modules_to_not_convert" }) |key| try exceptions(q.get(key), c, why);
-}
-
-fn quantization(o: std.json.ObjectMap, c: *Config, why: *Why) !void {
-    c.quant = .bf16;
-    c.plain_n = 0;
-    const qv = o.get("quantization_config") orelse return;
-    if (qv == .null) return;
-    if (qv != .object) {
-        why.set("quantization_config is not an object", .{});
-        return error.Quant;
-    }
-    const q = qv.object;
-    const method = text(q, "quant_method") orelse "";
-    if (std.mem.eql(u8, method, "fp8")) return fp8Block(q, c, why);
-    if (std.ascii.eqlIgnoreCase(method, "modelopt")) return modelopt(q, c, why);
-    if (std.ascii.eqlIgnoreCase(method, "exl3")) {
-        why.set("EXL3: Ling's EXL3 weights need the shared EXL3 module (tracker #832), not this loader yet", .{});
-        return error.Exl3;
-    }
-    why.set("quantization {s}: the loader reads bf16, FP8 128x128 blocks or ModelOpt NVFP4", .{if (method.len > 0) method else "without quant_method"});
-    return error.Quant;
-}
-
 fn tokens(o: std.json.ObjectMap, c: *Config, why: *Why) !void {
     c.eos_n = 0;
     const v = try get(o, "eos_token_id", why);
@@ -364,7 +331,7 @@ pub fn parseWith(gpa: std.mem.Allocator, json: []const u8, hf_quant: ?[]const u8
         why.set("hf_quant_config.json has no quantization block", .{});
         return error.Quant;
     }
-    try modelopt(q.?.object, &c, why);
+    try quant_cfg.modelopt(q.?.object, &c, why);
     return c;
 }
 
@@ -375,22 +342,65 @@ fn parseConfig(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
     };
     defer parsed.deinit();
     if (parsed.value != .object) return error.BadConfig;
-    const o = parsed.value.object;
-    const arch = o.get("architectures");
-    const ling = arch != null and arch.? == .array and arch.?.array.items.len == 1 and arch.?.array.items[0] == .string and
-        std.mem.eql(u8, arch.?.array.items[0].string, "BailingMoeV3ForCausalLM");
-    if (!ling or !std.mem.eql(u8, text(o, "model_type") orelse "", "bailing_hybrid")) {
-        why.set("not a Ling-3.1 checkpoint: architectures BailingMoeV3ForCausalLM, model_type bailing_hybrid", .{});
+    const root = parsed.value.object;
+    const arch = root.get("architectures");
+    const arch_name: []const u8 = if (arch != null and arch.? == .array and arch.?.array.items.len == 1 and arch.?.array.items[0] == .string)
+        arch.?.array.items[0].string
+    else
+        "";
+    const root_type = text(root, "model_type") orelse "";
+    const is_bailing_text = std.mem.eql(u8, arch_name, "BailingMoeV3ForCausalLM") and std.mem.eql(u8, root_type, "bailing_hybrid");
+    const is_bailing_vl = std.mem.eql(u8, arch_name, "BailingMoeV3VLForConditionalGeneration") and std.mem.eql(u8, root_type, "bailing_moe_v3_vl");
+    const is_llada3_text = std.mem.eql(u8, arch_name, "LLaDA3MoeModelLM") and std.mem.eql(u8, root_type, "llada3_moe");
+    const is_llada3_vl = std.mem.eql(u8, arch_name, "LLaDA3MoeVLModelLM") and std.mem.eql(u8, root_type, "llada3_moe_vl");
+    const is_vl = is_bailing_vl or is_llada3_vl;
+    if (!is_bailing_text and !is_bailing_vl and !is_llada3_text and !is_llada3_vl) {
+        why.set("not a Ling-3.1/3.2 or LLaDA3 checkpoint: expected bailing_hybrid, bailing_moe_v3_vl, llada3_moe or llada3_moe_vl", .{});
         return error.NotLing;
     }
+    const o = if (is_vl) blk: {
+        const tc = root.get("text_config") orelse {
+            why.set("{s} config missing text_config", .{root_type});
+            return error.NotLing;
+        };
+        const want_tc: []const u8 = if (is_llada3_vl) "llada3_moe" else "bailing_hybrid";
+        if (tc != .object or !std.mem.eql(u8, text(tc.object, "model_type") orelse "", want_tc)) {
+            why.set("{s} text_config must have model_type {s}", .{ root_type, want_tc });
+            return error.NotLing;
+        }
+        break :blk tc.object;
+    } else root;
+    const fallback: ?std.json.ObjectMap = if (is_vl) root else null;
     var c = std.mem.zeroes(Config);
+    c.is_llada3 = is_llada3_text or is_llada3_vl;
     c.hidden = try int(o, "hidden_size", why);
     c.layers = try int(o, "num_hidden_layers", why);
     c.vocab = try int(o, "vocab_size", why);
     c.eps = try finiteF32(o, "rms_norm_eps", true, why);
-    c.group = try int(o, "layer_group_size", why);
+    c.max_position_embeddings = if (o.get("max_position_embeddings")) |_| try int(o, "max_position_embeddings", why) else 262144;
+    c.mrope_section = .{ 8, 12, 12 };
+    const lgs = try get(o, "layer_group_size", why);
+    if (lgs == .array) {
+        if (lgs.array.items.len != c.layers or c.layers > max_layers) {
+            why.set("layer_group_size array length {d} does not match {d} layers", .{ lgs.array.items.len, c.layers });
+            return error.BadConfig;
+        }
+        c.has_layer_kinds = true;
+        c.group = 1;
+        for (lgs.array.items, 0..) |item, idx| {
+            if (item != .integer or (item.integer != 0 and item.integer != 1)) {
+                why.set("layer_group_size[{d}] must be 0 (MLA) or 1 (KDA)", .{idx});
+                return error.BadConfig;
+            }
+            c.layer_kinds[idx] = if (item.integer == 0) .mla else .kda;
+        }
+    } else {
+        c.has_layer_kinds = false;
+        c.group = try int(o, "layer_group_size", why);
+    }
     c.dense_layers = try int(o, "first_k_dense_replace", why);
     c.dense_inter = try int(o, "intermediate_size", why);
+    c.mtp_given = o.get("num_nextn_predict_layers") != null;
     c.mtp = if (o.get("num_nextn_predict_layers")) |_| try int(o, "num_nextn_predict_layers", why) else 0;
     if (c.layers == 0 or c.group == 0 or c.dense_layers > c.layers or c.hidden == 0 or c.vocab == 0) {
         why.set("{d} layers in groups of {d}, {d} dense: not a layer schedule", .{ c.layers, c.group, c.dense_layers });
@@ -399,6 +409,36 @@ fn parseConfig(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
     if (c.layers > max_layers or c.mtp > max_layers - c.layers) {
         why.set("{d} layers and {d} MTP layers: the loader holds {d}", .{ c.layers, c.mtp, max_layers });
         return error.TooManyLayers;
+    }
+    if (try flag(o, "use_attention_residual", false, why) or try flag(o, "use_power_adaptive_activation", false, why) or try flag(o, "use_latent_moe", false, why)) {
+        why.set("use_attention_residual / use_power_adaptive_activation / use_latent_moe: unsupported variant", .{});
+        return error.BadConfig;
+    }
+    c.index_compress_ratio = if (o.get("index_compress_ratio")) |v| (if (v == .null) 0 else try int(o, "index_compress_ratio", why)) else 0;
+    if (c.index_compress_ratio > 1) {
+        c.index_topk = try int(o, "index_topk", why);
+        c.index_n_heads = try int(o, "index_n_heads", why);
+        c.index_head_dim = try int(o, "index_head_dim", why);
+        c.index_k_norm_eps = if (o.get("index_k_norm_eps")) |v| (if (v == .null) c.eps else try finiteF32(o, "index_k_norm_eps", true, why)) else c.eps;
+        const kn_t = text(o, "index_k_norm_type") orelse "LayerNorm";
+        if (std.mem.eql(u8, kn_t, "LayerNorm")) {
+            c.index_k_norm_layernorm = true;
+        } else if (std.mem.eql(u8, kn_t, "RMSNorm")) {
+            c.index_k_norm_layernorm = false;
+        } else {
+            why.set("index_k_norm_type {s}: expected LayerNorm or RMSNorm", .{kn_t});
+            return error.MlaGeometry;
+        }
+        c.index_weighted_pooling = try flag(o, "index_weighted_pooling", false, why);
+        c.indexer_rope_interleave = try flag(o, "indexer_rope_interleave", true, why);
+        if (!c.indexer_rope_interleave) {
+            why.set("indexer_rope_interleave false: CSA indexer requires interleaved RoPE", .{});
+            return error.MlaGeometry;
+        }
+        if (c.index_compress_ratio != 4 or c.index_head_dim != 128 or c.index_n_heads == 0 or c.index_n_heads > 64 or c.index_topk == 0 or (c.index_topk % c.index_compress_ratio) != 0 or (c.index_topk / c.index_compress_ratio) > 512) {
+            why.set("CSA indexer shape ratio={d} topk={d} heads={d} dim={d}: unsupported", .{ c.index_compress_ratio, c.index_topk, c.index_n_heads, c.index_head_dim });
+            return error.MlaGeometry;
+        }
     }
     if (c.mtp > 1 or try flag(o, "mtp_use_kda", false, why)) {
         why.set("MTP: the engine runs one MLA MTP layer", .{});
@@ -436,9 +476,13 @@ fn parseConfig(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
         return error.NumericRange;
     }
     c.rope_style = if (try flag(o, "rope_interleave", true, why)) .gptj else .neox;
+    try config_vl.mropeSection(o, &c, why);
     if (o.get("rope_scaling")) |r| if (r != .null) {
         why.set("rope_scaling: the engine's MLA has plain rope only", .{});
         return error.RopeScaling;
+    };
+    if (o.get("mrope_section")) |mv| if (mv == .array and mv.array.items.len == 3) {
+        for (mv.array.items, 0..) |e, idx| c.mrope_section[idx] = @intCast(e.integer);
     };
     const gate = o.get("gated_attention_proj_granularity_type") orelse std.json.Value.null;
     c.head_gate = gate == .string and std.mem.eql(u8, gate.string, "head_wise");
@@ -471,8 +515,9 @@ fn parseConfig(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
         return error.Routing;
     };
     c.moe_inter = try int(o, "moe_intermediate_size", why);
-    const shared_n = if (o.get("num_shared_experts")) |v| (if (v == .null) 0 else try int(o, "num_shared_experts", why)) else 0;
-    const shared_w = if (o.get("moe_shared_expert_intermediate_size")) |_| try int(o, "moe_shared_expert_intermediate_size", why) else c.moe_inter;
+    const has_shared_w = o.get("moe_shared_expert_intermediate_size") != null;
+    const shared_n = if (o.get("num_shared_experts")) |v| (if (v == .null) 0 else try int(o, "num_shared_experts", why)) else if (has_shared_w) @as(u32, 1) else 0;
+    const shared_w = if (has_shared_w) try int(o, "moe_shared_expert_intermediate_size", why) else c.moe_inter;
     c.shared_inter = std.math.mul(u32, shared_n, shared_w) catch {
         why.set("the shared expert's width exceeds the projection size limit", .{});
         return error.Width;
@@ -483,19 +528,25 @@ fn parseConfig(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
         why.set("layer {d} is dense with a SwiGLU limit: neither list says which a dense MLP takes", .{i});
         return error.LimitList;
     };
-    c.tie = try flag(o, "tie_word_embeddings", false, why);
+    c.tie = if (o.get("tie_word_embeddings") != null)
+        try flag(o, "tie_word_embeddings", false, why)
+    else if (fallback) |fb|
+        try flag(fb, "tie_word_embeddings", false, why)
+    else
+        false;
     try tokens(o, &c, why);
+    if (c.is_llada3) try config_vl.parseLlada3(root, o, &c, why);
     try geometry(o, &c, why);
-    try quantization(o, &c, why);
+    try quant_cfg.parse(o, fallback, &c, why);
     return c;
 }
 
 /// The widths the kernels are built for (cuda.zig's tests hold them to glm_kda, glm_glue and the latent cache).
 pub const fixed = .{ .kda_dim = 128, .conv = 4, .kv_lora = 512, .nope = 128, .v_dim = 128, .rope = 64, .block = 128 };
-/// glue.rmsnorm's instances for q_lora_rank (256 is Ling-3.0-tiny's); the hidden width takes the router's three.
+/// glue.rmsnorm's instances for q_lora_rank (256 is Ling-3.0-tiny's); the hidden width takes the router's slices.
 pub const q_lora_widths = [_]u32{ 256, 512, 1536, 4096 };
-/// The hidden width: the norms' 512, 1536 and 4096, which the router's slices (8 x 64 inputs) also divide.
-pub const norm_widths = [_]u32{ 512, 1536, 4096 };
+/// The hidden width: 512, 1536, 2560 (LLaDA3) and 4096, which the router's slices (8 x 64 inputs) divide.
+pub const norm_widths = [_]u32{ 512, 1536, 2560, 4096 };
 
 fn normWidth(w: u32) bool {
     return std.mem.indexOfScalar(u32, &norm_widths, w) != null;
@@ -503,15 +554,7 @@ fn normWidth(w: u32) bool {
 
 /// Every shape the kernels take fixed, refused at load before anything is allocated or launched.
 fn geometry(o: std.json.ObjectMap, c: *const Config, why: *Why) !void {
-    // KDA: glm_kda.cu's 128-wide heads and 4 taps (a 3-row conv window); one key and value head per query head
-    if (c.kda_dim != fixed.kda_dim) {
-        why.set("head_dim {d}: the KDA kernels take {d}-wide heads", .{ c.kda_dim, fixed.kda_dim });
-        return error.KdaGeometry;
-    }
-    if (c.conv != fixed.conv) {
-        why.set("short_conv_kernel_size {d}: the KDA kernels take {d} taps", .{ c.conv, fixed.conv });
-        return error.KdaGeometry;
-    }
+    // KDA: one key and value head per query head; head_dim and taps are cuda.kda.geometry's, at the family's open
     const kv_heads = if (o.get("num_key_value_heads")) |_| try int(o, "num_key_value_heads", why) else c.kda_heads;
     if (c.kda_heads == 0 or kv_heads != c.kda_heads) {
         why.set("{d} attention heads, {d} key/value heads: the engine runs one key/value head per query head", .{ c.kda_heads, kv_heads });
@@ -538,7 +581,7 @@ fn geometry(o: std.json.ObjectMap, c: *const Config, why: *Why) !void {
     }
     // widths: the norms' instances, and every linear's inputs in whole 128-column blocks (FP8's, the lanes' 64)
     if (!normWidth(c.hidden)) {
-        why.set("hidden_size {d}: the norms and the router run at 512, 1536 or 4096", .{c.hidden});
+        why.set("hidden_size {d}: the norms and the router run at 512, 1536, 2560 or 4096", .{c.hidden});
         return error.Width;
     }
     const widths = [_]struct { []const u8, u32, bool }{

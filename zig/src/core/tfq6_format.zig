@@ -39,8 +39,8 @@ pub const RateSpec = struct {
 
 pub const rate_specs = [13]RateSpec{
     .{ .k_sc = 0, .f_bits = 0, .a_mul = 0, .b_mul = 0, .bias_byte = 0, .w_c = 0, .w_tot = 0, .unit_u32 = 0 },
-    .{ .k_sc = 0, .f_bits = 0, .a_mul = 0, .b_mul = 0, .bias_byte = 0, .w_c = 0, .w_tot = 0, .unit_u32 = 0 },
-    .{ .k_sc = 0, .f_bits = 0, .a_mul = 0, .b_mul = 0, .bias_byte = 0, .w_c = 0, .w_tot = 0, .unit_u32 = 0 },
+    .{ .k_sc = 2, .f_bits = 0, .a_mul = 1, .b_mul = 0, .bias_byte = 98, .w_c = 4, .w_tot = 4, .unit_u32 = 0x3D99999A },
+    .{ .k_sc = 4, .f_bits = 0, .a_mul = 1, .b_mul = 0, .bias_byte = 98, .w_c = 8, .w_tot = 8, .unit_u32 = 0x3DC28F5C },
     .{ .k_sc = 6, .f_bits = 0, .a_mul = 1, .b_mul = 0, .bias_byte = 98, .w_c = 12, .w_tot = 12, .unit_u32 = 0x3DD1EB85 },
     .{ .k_sc = 8, .f_bits = 0, .a_mul = 1, .b_mul = 0, .bias_byte = 98, .w_c = 16, .w_tot = 16, .unit_u32 = 0x3DE56042 },
     .{ .k_sc = 6, .f_bits = 1, .a_mul = 1, .b_mul = 6, .bias_byte = 92, .w_c = 12, .w_tot = 20, .unit_u32 = 0x3DC7AE14 },
@@ -144,7 +144,7 @@ comptime {
 pub const Error = error{ InvalidTfq6Shard, InvalidTfq6Rate, InvalidTfq6Geometry, Tfq6ChecksumMismatch, Tfq6Overflow };
 
 pub fn validRateX2(rate_x2: u32) bool {
-    return rate_x2 >= 3 and rate_x2 <= 12;
+    return rate_x2 >= 1 and rate_x2 <= 12;
 }
 pub fn rateSpec(rate_x2: u32) Error!RateSpec {
     return if (validRateX2(rate_x2)) rate_specs[rate_x2] else error.InvalidTfq6Rate;
@@ -213,6 +213,18 @@ pub const Tfp6Shard = struct {
 
 /// Validates a `TFQ` v6 shard against all normative container, finite-fp16, mixed-meta, and XXH64 checks.
 pub fn validateTfp6Shard(bytes: []const u8) Error!Tfp6Shard {
+    const shard = try validateTfp6Layout(bytes);
+    for (shard.metas) |*m| try checkWords(m, std.mem.sliceAsBytes(shard.tensorWords(m)));
+    return shard;
+}
+
+/// Refuses a tensor's stored words when their XXH64 is not the one its meta holds.
+pub fn checkWords(m: *align(1) const Tfp6TensorMeta, words: []const u8) Error!void {
+    if (std.hash.XxHash64.hash(0, words) != m.weight_xxh64) return error.Tfq6ChecksumMismatch;
+}
+
+/// As validateTfp6Shard without reading the weights: the caller owes every tensor's words a checkWords.
+pub fn validateTfp6Layout(bytes: []const u8) Error!Tfp6Shard {
     if (bytes.len < @sizeOf(Tfp6Header) or (bytes.len % align_16k) != 0) return error.InvalidTfq6Shard;
     const h = std.mem.bytesToValue(Tfp6Header, bytes[0..@sizeOf(Tfp6Header)]);
     if (h.magic != magic_tfp6 or h.version != format_version or (h.flags & ~valid_hdr_flags) != 0) {
@@ -287,10 +299,6 @@ pub fn validateTfp6Shard(bytes: []const u8) Error!Tfp6Shard {
                 if (offs[br + 1] != cur) return error.InvalidTfq6Shard;
             }
             if (cur != m.word_count) return error.InvalidTfq6Shard;
-        }
-        const w_start: usize = @intCast(h.off_weights + m.word_off * 4);
-        if (std.hash.XxHash64.hash(0, bytes[w_start..][0..@intCast(m.word_count * 4)]) != m.weight_xxh64) {
-            return error.Tfq6ChecksumMismatch;
         }
     }
     return .{ .bytes = bytes, .header = h, .metas = metas, .scales = scales, .su_sv = su_sv, .weights = weights };
@@ -545,6 +553,8 @@ test "TFQ format: shard validation, corruption refusal, and A16/A8 matvec agreem
     try std.testing.expect(dot / @sqrt(n16 * n8) > 0.9999);
     buf[@intCast(off_weights)] ^= 1;
     try std.testing.expectError(error.Tfq6ChecksumMismatch, validateTfp6Shard(buf));
+    const unread = try validateTfp6Layout(buf); // the layout alone: the words' check is the caller's
+    try std.testing.expectError(error.Tfq6ChecksumMismatch, checkWords(&unread.metas[0], std.mem.sliceAsBytes(unread.tensorWords(&unread.metas[0]))));
     buf[@intCast(off_weights)] ^= 1;
     sc[0] = 0x7E00;
     try std.testing.expectError(error.InvalidTfq6Shard, validateTfp6Shard(buf));

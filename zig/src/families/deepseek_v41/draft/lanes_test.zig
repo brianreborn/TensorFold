@@ -11,7 +11,7 @@ const gpa = std.testing.allocator;
 
 const Case = struct { prompt: []const u32, max_new: u32 = 60, sampling: ?lanes.Sampling = null, drafts: bool = true, copies: bool = false };
 
-const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, lane_alloc: bool = false, draft_temp_scale: f64 = 1.0 };
+const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, spec_nucleus: bool = false, lane_alloc: bool = false, draft_temp_scale: f64 = 1.0, draft_temp_adapt: bool = false };
 
 const Prices = enum { served, flat, cheap };
 
@@ -65,7 +65,7 @@ fn run(cases: []const Case, setup: Setup) !Run {
         set.joint = setup.joint;
         set.skip = setup.skip;
         break :d set;
-    }, .spec = .{ .on = setup.spec }, .draft_temp_scale = setup.draft_temp_scale, .lane_alloc = setup.lane_alloc });
+    }, .spec = .{ .on = setup.spec, .nucleus = setup.spec_nucleus }, .draft_temp_scale = setup.draft_temp_scale, .draft_temp_adapt = setup.draft_temp_adapt, .lane_alloc = setup.lane_alloc });
     defer x.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -304,4 +304,124 @@ test "draft_temp_scale preserves exact serial parity at T>0 with spec active" {
             try std.testing.expectEqual(@as(u64, 0), r.spec.miss.get(.inputs));
         }
     }
+}
+
+test "draft_temp_adapt preserves exact serial parity at T>0 with spec active" {
+    const cases = [_]Case{
+        .{ .prompt = &p1, .sampling = hot, .max_new = 40 },
+        .{ .prompt = &p2, .sampling = .{ .temperature = 0.6, .top_p = 0.9, .seed = 7 }, .max_new = 40 },
+    };
+    for (cases) |c| {
+        for ([_]f64{ 0.7, 1.0 }) |scale| {
+            const nucleus = spec_mod.isNucleus(c.sampling);
+            const baseline = try run(&.{c}, .{ .spec = true, .spec_nucleus = nucleus, .draft_temp_scale = scale });
+            defer baseline.deinit();
+            const adapted = try run(&.{c}, .{ .spec = true, .spec_nucleus = nucleus, .draft_temp_scale = scale, .draft_temp_adapt = true });
+            defer adapted.deinit();
+            for ([_]Run{ baseline, adapted }) |r| {
+                try expectSerial(&.{c}, r, .{});
+                try std.testing.expect(r.spec.launched > 0 and r.spec.hit > 0);
+                try std.testing.expectEqual(r.spec.launched, r.spec.hit + r.spec.missed());
+                try std.testing.expectEqual(@as(u64, 0), r.spec.miss.get(.inputs));
+            }
+            for (baseline.out, adapted.out) |a, b| try std.testing.expectEqualSlices(u32, a, b);
+        }
+    }
+}
+
+test "33 to 64 concurrent slots succeed without TooManySlots and match solo bit for bit" {
+    const iface = @import("iface.zig");
+    try std.testing.expectEqual(@as(u32, 64), iface.max_slots);
+    var prompts: [64][5]u32 = undefined;
+    var cases: [64]Case = undefined;
+    for (0..64) |i| {
+        prompts[i] = .{ 2, @intCast(3 + (i % 29)), @intCast(7 + ((i * 5) % 31)), @intCast(1 + (i % 17)), @intCast(4 + (i / 16)) };
+        cases[i] = .{ .prompt = &prompts[i], .max_new = 14, .sampling = if (i % 3 == 0) hot else null };
+    }
+    for ([_]u32{ 33, 64 }) |slots| {
+        const r = try run(cases[0..slots], .{ .slots = slots, .costs = .flat, .spec = true, .depth = .{ .plain_streams = 0 } });
+        defer r.deinit();
+        try expectSerial(cases[0..slots], r, .{});
+        try std.testing.expect(r.widest >= slots);
+    }
+    const t = try twin.Twin.init(gpa, .{}, 65);
+    defer t.deinit();
+    const d = try twin.Drafter.init(gpa, t, 65);
+    defer d.deinit();
+    var prices = try costs_mod.defaults(gpa, 64);
+    defer prices.deinit(gpa);
+    try std.testing.expectError(error.BadOptions, ln.Lanes.init(gpa, t.target(), d.pass(), prices, .{ .shape = d.shape, .slots = 65 }));
+}
+
+test "roundPieces and roundFinals accept 33 to 64 slots and reject 65 with TooManySlots" {
+    const iface = @import("iface.zig");
+    const Rec = struct {
+        pieces_seen: usize = 0,
+        replays_seen: usize = 0,
+        last_piece_slot: u32 = 0,
+        last_replay_slot: u32 = 0,
+        fn prefill(_: *anyopaque, _: u32, _: []const u32, _: ?lanes.Sampling, _: u64) anyerror!u32 {
+            return 1;
+        }
+        fn window(_: *anyopaque, _: []const iface.Segment, _: [][]u32) anyerror!void {}
+        fn keep(_: *anyopaque, _: u32, _: []const u32) anyerror!void {}
+        fn taps(_: *anyopaque, _: u32) iface.Taps {
+            return .{ .address = 0, .rows = 0, .stride = 0 };
+        }
+        fn release(_: *anyopaque, _: u32) void {}
+        fn begin(_: *anyopaque, _: u32, _: []const u32) anyerror!iface.Target.Begun {
+            return .{ .at = 0 };
+        }
+        fn piece(_: *anyopaque, _: u32, _: []const u32, _: u64, _: u64, _: bool) anyerror!void {}
+        fn finish(_: *anyopaque, _: u32, _: []const u32, _: ?lanes.Sampling, _: u64) anyerror!u32 {
+            return 1;
+        }
+        fn pieces(ptr: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.pieces_seen = list.len;
+            r.last_piece_slot = list[list.len - 1].slot;
+        }
+        fn replays(ptr: *anyopaque, list: []const iface.Target.Final) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.replays_seen = list.len;
+            r.last_replay_slot = list[list.len - 1].slot;
+        }
+        const vt: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .begin = begin, .piece = piece, .finish = finish, .pieces = pieces, .replays = replays };
+    };
+    var rec: Rec = .{};
+    const t = try twin.Twin.init(gpa, .{}, 64);
+    defer t.deinit();
+    const d = try twin.Drafter.init(gpa, t, 64);
+    defer d.deinit();
+    var prices = try costs_mod.defaults(gpa, 64);
+    defer prices.deinit(gpa);
+    const x = try ln.Lanes.init(gpa, .{ .ptr = &rec, .vtable = &Rec.vt }, d.pass(), prices, .{ .shape = d.shape, .slots = 64 });
+    defer x.deinit();
+    const be = x.backend();
+    var streams: [64]lanes.Stream = undefined;
+    var ptrs: [65]*lanes.Stream = undefined;
+    var pcs: [65]lanes.backend.Backend.Piece = undefined;
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    for (&streams, 0..) |*s, i| {
+        s.* = try lanes.Stream.init(gpa, .{ .id = "p", .prompt = &prompt, .max_new = 4 });
+        _ = try be.vtable.begin.?(be.ptr, s);
+        ptrs[i] = s;
+        pcs[i] = .{ .stream = s, .start = 0, .end = 4, .save = false };
+    }
+    defer for (&streams) |*s| {
+        be.vtable.release(be.ptr, s);
+        s.deinit(gpa);
+    };
+    ptrs[64] = &streams[0];
+    pcs[64] = pcs[0];
+    for ([_]usize{ 33, 64 }) |n| {
+        try be.vtable.pieces.?(be.ptr, pcs[0..n]);
+        try std.testing.expectEqual(n, rec.pieces_seen);
+        try std.testing.expectEqual(@as(u32, @intCast(n - 1)), rec.last_piece_slot);
+        try be.vtable.finals.?(be.ptr, ptrs[0..n]);
+        try std.testing.expectEqual(n, rec.replays_seen);
+        try std.testing.expectEqual(@as(u32, @intCast(n - 1)), rec.last_replay_slot);
+    }
+    try std.testing.expectError(error.TooManySlots, be.vtable.pieces.?(be.ptr, &pcs));
+    try std.testing.expectError(error.TooManySlots, be.vtable.finals.?(be.ptr, &ptrs));
 }

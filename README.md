@@ -9,96 +9,96 @@
 
 # TensorFold
 
-TensorFold serves language models from a Zig binary on Apple Silicon and NVIDIA GPUs.
-The engine reads checkpoints, tokenizes requests and runs Metal or CUDA kernels directly.
+TensorFold serves language models from a Zig binary on Apple Silicon, NVIDIA and AMD GPUs.
+The engine reads checkpoints, tokenizes requests and runs Metal, CUDA or HIP kernels directly.
 Serving needs no Python or MLX installation.
 
 Building with a coding agent? Have it load the [contributor skill](docs/recipes/SKILL.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md#contributing-with-agents).
 
 ## Quick start
 
-Each platform block is one invocation. It installs TensorFold, chooses a catalog model that fits the machine, downloads its
-pinned checkpoint after confirmation, serves it and sends one test prompt. Model weights have their own licenses.
-`--check` prints one reply and stops the server. To serve until Ctrl-C instead, use the same block without `--check` and set a
-nonempty `TENSORFOLD_API_KEY`; send that value as the bearer credential.
+Go from zero to a running local model wired into your coding agent in two steps.
 
-### Mac with Apple Silicon
+### 1. Install TensorFold
 
-```sh
-brew install ashhart/tensorfold/tensorfold && tensorfold start --check
-```
-
-### Linux with an NVIDIA GPU
-
-Needs glibc 2.28 or newer and NVIDIA driver R580 or newer (CUDA 13.0). The [run guide](docs/run-guide.md#platform-setup)
-lists the archive's requirements.
+**macOS (Apple Silicon — Homebrew):**
 
 ```sh
-sh -c 'set -e
-V=1.4.1
-case "$(uname -m)" in
-  aarch64|arm64) PLATFORM=linux-aarch64 ;;
-  x86_64) PLATFORM=linux-x86_64 ;;
-  *) echo "No release archive for this CPU" >&2; exit 1 ;;
-esac
-curl -fLO "https://github.com/ashhart/TensorFold/releases/download/v$V/tensorfold-$V-$PLATFORM.tar.gz"
-curl -fLO "https://github.com/ashhart/TensorFold/releases/download/v$V/tensorfold-$V-$PLATFORM.tar.gz.sha256"
-sha256sum -c "tensorfold-$V-$PLATFORM.tar.gz.sha256"
-tar -xzf "tensorfold-$V-$PLATFORM.tar.gz"
-"$PWD/tensorfold-$V-$PLATFORM/bin/tensorfold-native" start --check'
+brew install ashhart/tensorfold/tensorfold
 ```
 
-### Windows with an NVIDIA GPU
-
-From the x64 Native Tools Command Prompt with Zig 0.17.0 and CUDA 13.0 installed, pick `-Dsm` for the GPU as the
-[Windows guide](docs/WINDOWS.md) explains, then run this one `cmd.exe` invocation:
-
-```bat
-zig build native install -Dsm=89 -Dstrip=true ^
-  -Dnvcc="%CUDA_PATH%\bin\nvcc.exe" && zig-out\native\bin\tensorfold-native.exe start --check
-```
-
-### Send a request
-
-With the persistent server running, replace `<served-name>` with its name from `/v1/models` and run this from a POSIX shell:
+**macOS & Linux (signature-verifying installer for the v1.5.2 release archive + `PATH` setup):**
 
 ```sh
-curl -fsS http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $TENSORFOLD_API_KEY" \
-  -d '{"model":"<served-name>","messages":[{"role":"user","content":"Say hello in one sentence."}],"max_tokens":128,"temperature":0}'
+V=1.5.2
+curl -fsSLO "https://raw.githubusercontent.com/ashhart/TensorFold/v$V/packaging/install.sh"
+sh install.sh --version "$V" --modify-path
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The API also serves completions, Responses and Anthropic Messages. `/v1/models` lists the served name.
+The installer checks the Ed25519 signature on the [v1.5.2 release](https://github.com/ashhart/TensorFold/releases/tag/v1.5.2) `.sha256` file against the TensorFold release key, then the archive's SHA-256, before it extracts anything. The Ed25519 signature is the integrity control: a `.sha256` file downloaded beside the archive (`shasum -c` alone) only detects a damaged download, not a replaced one.
 
-To talk to a model in the terminal in one command, `tensorfold chat MODEL` starts the server itself, streams each
-reply and stops the server when the chat ends; `/help` lists the chat's commands, and `/bye` or Ctrl-D ends it:
+`--modify-path` adds the install directory to your shell profile so future shells find `tensorfold`; leave it out to edit `~/.zshrc` or `~/.bashrc` yourself.
+
+**Windows (PowerShell) & Linux AMD (ROCm / HIP):** see [Quick Start: Windows PowerShell](docs/quickstart.md#windows-powershell) ([Windows guide](docs/WINDOWS.md)) and [Quick Start: AMD ROCm / HIP](docs/quickstart.md#linux-with-an-amd-gpu-rocm--hip) ([ROCm / HIP runbook](RUNBOOK.md#linux-and-amd-rocm--hip)). Linux NVIDIA archives require glibc 2.28+ and NVIDIA driver R580+ (CUDA 13.0; see [platform setup](docs/run-guide.md#platform-setup)). Release packaging definitions, Homebrew formula templates, and archive verifiers live in [packaging/](packaging/README.md).
+
+### 2. Start a persistent local model and connect your coding agent
+
+**Terminal 1** — verify once (`--check` picks a catalog model that fits this machine, downloads its pinned checkpoint
+after confirmation, prints one reply, and stops), then keep serving until Ctrl-C with a nonempty `TENSORFOLD_API_KEY`:
 
 ```sh
-tensorfold chat mlx-community/Qwen3.5-2B-MLX-4bit
+export TENSORFOLD_API_KEY="local-dev-key"
+tensorfold start --check && tensorfold start
 ```
 
-With the server above still running, `tensorfold chat --url http://127.0.0.1:8080` chats with it instead, and
-`echo "Say hello." | tensorfold chat --url http://127.0.0.1:8080` prints one reply for a script.
-See [the chat command](docs/chat.md) for its flags and the serve flags it passes on.
+**Terminal 2** — make `$HOME/.local/bin` available (for archive installs), export the same `TENSORFOLD_API_KEY`, wire your coding agent, then launch it:
 
-`tensorfold mcp` lets an AI coding assistant such as Claude Code, Codex or Cursor describe this machine, list and
-download models, and start and stop local servers through Model Context Protocol tools. Add it to Claude Code with
-`claude mcp add tensorfold -- tensorfold mcp`. [The MCP guide](docs/mcp.md) covers the tools and other clients.
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+export TENSORFOLD_API_KEY="local-dev-key"
+tensorfold setup claude-code --apply
+claude
+```
+
+Model weights have their own licenses. `tensorfold setup` preserves existing settings, writes atomically with `0600`
+permissions, and wires both the local TensorFold endpoint and `tensorfold mcp` across all five top coding agents:
+
+```sh
+tensorfold setup --list                # list all supported coding agents
+tensorfold setup claude-code --apply   # Claude Code (Anthropic Messages + MCP)
+tensorfold setup codex --apply         # Codex (OpenAI Responses + MCP)
+tensorfold setup cursor --apply        # Cursor (MCP + Settings UI values)
+tensorfold setup opencode --apply      # OpenCode (OpenAI-compatible + MCP)
+tensorfold setup continue --apply      # Continue (OpenAI-compatible + MCP)
+```
+
+Use `--dry-run` to preview (secrets redacted), `--check` to verify wiring, `--no-mcp` to skip MCP changes, or
+`--uninstall` to cleanly restore or remove TensorFold-owned entries. See the [Quick Start guide](docs/quickstart.md)
+for curl requests, persistent serving details, and build-from-source options.
+
+### Chat, API, and MCP
+
+- **Terminal chat:** `tensorfold chat mlx-community/Qwen3.5-2B-MLX-4bit` starts a local server, streams replies, and stops on `/bye` or Ctrl-D; attach to a running server with `--url http://127.0.0.1:8080` ([chat guide](docs/chat.md)).
+- **OpenAI & Anthropic API:** serves `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, and `/v1/models` ([curl example](docs/quickstart.md#send-a-request), [API reference](docs/api.md)).
+- **MCP tools:** `tensorfold mcp` lets Claude Code, Codex, or Cursor inspect hardware, pull models, and start/stop local servers — add directly to Claude Code with `claude mcp add tensorfold -- tensorfold mcp` ([MCP guide](docs/mcp.md)).
 
 ## Docs
 
+- [Quick start](docs/quickstart.md): macOS, Linux NVIDIA, Linux AMD ROCm / HIP, and Windows PowerShell setup, persistent serving, coding-agent wiring, curl requests, and terminal chat.
 - [Run guide](docs/run-guide.md): platform setup, requests, parallel requests, exact decoding, context compaction,
   Cortheon mode, every serve flag, the Mac app and TensorFold Starlight.
 - [Supported models](docs/supported-models.md): which checkpoints run on which machines, models on disk and model discovery.
 - [Living Weights (experimental)](docs/living-weights.md): teach a running model new facts in its own weights.
+- [Model deltas](docs/model-deltas.md): update a model folder from a small pack of what changed with `tensorfold delta`, checked by SHA-256.
 - [Control vectors](docs/control-vectors.md): steer Qwen3.8-27B on Metal with `--glp FILE` and `--glp-alpha ALPHA`, the vector file's format and how one is brought.
-- [Installation runbook](RUNBOOK.md): macOS and CUDA installation, paired Metal serving and troubleshooting.
+- [Installation runbook](RUNBOOK.md): macOS, CUDA and AMD ROCm/HIP installation, paired Metal serving and troubleshooting.
 - [Windows](docs/WINDOWS.md), [TensorFold Web](docs/web.md) and [the Mac app](app/README.md).
 - [API](docs/api.md), [Cortheon mode](docs/cortheon.md) and [known issues](docs/known-issues.md).
 - [Claude Code](docs/claude-code.md): point it at a local server, name its model, and keep its prompt prefix cacheable.
-- [Evaluating TensorFold](docs/evaluating.md) and [community benchmarks](docs/community-benchmarks.md).
+- [Evaluating TensorFold](docs/evaluating.md), [reproducible benchmarks (`tensorfold bench`)](docs/benchmarks/README.md), and [community benchmarks](docs/community-benchmarks.md).
 - [Usable memory profiles](docs/memory-profiling.md): how to record applied budgets, context, cache state and process peaks.
+- [Agent-state proof suite](docs/agent-state-proof.md): reproducible cross-process freeze/thaw, 8-way fork, and signed receipt-chain verification.
 - [Contributing](CONTRIBUTING.md): ATC and agents, builds, tests and the exactness and performance gates.
 - [Changes](CHANGELOG.md), [1.0.0 release notes](docs/release-notes-1.0.0.md) and [the Zig engine preview](docs/zig-preview.md).
 - TensorFold is Apache-2.0: [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [SECURITY.md](SECURITY.md).

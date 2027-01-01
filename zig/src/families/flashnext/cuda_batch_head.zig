@@ -21,19 +21,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .none => {
                     if (self.hooks.streams == 0 and mixer_keep.h == 0) return;
                     try self.writeback(0, n);
-                    try self.copy(self.hooks.streams, s.h, n * wide * 2);
+                    try copyStreams(self, s.h, n);
                     if (mixer_keep.h != 0) try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
                     return;
                 },
                 .all => {
                     try self.writeback(0, n);
-                    try self.copy(self.hooks.streams, s.h, n * wide * 2);
+                    try copyStreams(self, s.h, n);
                     var row0: usize = 0;
                     for (self.lanes) |l| {
                         try self.copy(l.streams, s.h + row0 * wide * 2, l.rows * wide * 2);
                         row0 += l.rows;
                     }
                     try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+                    if (self.hooks.greedy_best) |best| {
+                        if (logits_host != null) return error.UnexpectedTensor;
+                        const sc = self.m.screen orelse return error.UnexpectedTensor;
+                        if (self.m.head.n != vocab) return error.UnexpectedTensor;
+                        try sc.projectGreedyBest(self, self.m.head, best, n);
+                        return;
+                    }
                     const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
                     try self.projectHead(out, n);
                     row0 = 0;
@@ -53,7 +60,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (self.hooks.streams != 0) {
                         // every row written back and kept, then the last row's streams and sums at row 0
                         try self.writeback(0, n);
-                        try self.copy(self.hooks.streams, s.h, n * wide * 2);
+                        try copyStreams(self, s.h, n);
                         if (r > 0) {
                             try self.copy(s.h, s.h + r * wide * 2, wide * 2);
                             try self.copy(s.pss, s.pss + r * pss_n * 4, pss_n * 4);
@@ -78,17 +85,43 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
         }
 
+        /// The pass's `n` rows of streams from `src` to hooks.streams, or by row into its blocks on pages.
+        fn copyStreams(self: anytype, src: u64, n: usize) !void {
+            const sr = self.hooks.stream_rows;
+            if (sr.bases.len == 0) return self.copy(self.hooks.streams, src, n * wide * 2);
+            var i: u32 = 0;
+            while (i < n) {
+                const x = sr.next(i, @intCast(n));
+                try self.copy(x.addr, src + i * wide * 2, x.rows * wide * 2);
+                i += x.rows;
+            }
+        }
+
         /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
         pub fn projectHead(self: anytype, out: u64, n: usize) !void {
             const s = self.s;
+            if (comptime @hasField(@TypeOf(self.m), "head_int4")) if (self.m.head_int4) |mat| {
+                // a GPTQ head: whole vocabulary, rows dims apart in, bf16 logits out (the head's own kernel form)
+                const k = if (self.k.int4) |*ik| ik else return error.UnsupportedQuantization;
+                return cuda.int4.dense(k, self.stream, s.mixed, dims, mat, out, false, n);
+            };
             if (self.m.head.n == vocab) {
                 _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
                 return;
             }
-            if (self.m.head.n != vocab / 2 or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
             const c = self.m.collective orelse return error.TensorParallelUnavailable;
+            if ((c.world != 2 and c.world != 4) or vocab % c.world != 0) return error.UnexpectedTensor;
+            const shard = vocab / c.world;
+            if (self.m.head.n != shard or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
             _ = try self.lane(s.mixed, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
-            for (0..n) |r| try c.gather(self.stream, s.head_local + r * vocab, out + r * vocab * 2, vocab / 2);
+            // Multi-row gathers fit in head_local behind the local slice: one collective, then column copies.
+            if (n > 1 and 2 * (c.world + 1) * n <= c.world * s.head_rows) {
+                const gathered = s.head_local + n * shard * 2;
+                try c.gather(self.stream, s.head_local, gathered, n * shard);
+                for (0..c.world) |rank| try self.copyCols(gathered + rank * n * shard * 2, shard, out + rank * shard * 2, vocab, shard, n);
+                return;
+            }
+            for (0..n) |r| try c.gather(self.stream, s.head_local + r * shard * 2, out + r * vocab * 2, shard);
         }
     };
 }

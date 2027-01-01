@@ -6,11 +6,13 @@ const q = tf.qwen27;
 const lanes = tf.lanes;
 const be = lanes.backend;
 const contract = tf.tree_round;
+const keep = @import("qwen27_keep.zig");
 const gpu_draw = q.gpu_draw;
 const async_step = q.async_step;
 const lb = @import("qwen27_lanes.zig");
 
-pub const ring_len: usize = 64;
+/// Drawn tokens a handle names: streams opened together take up to three each before a round reads them.
+pub const ring_len: usize = 1024;
 const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
 
 /// Planned GPU draws encoded in the verify/advance command buffer tail.
@@ -152,6 +154,7 @@ pub const State = struct {
     pub fn canAsyncQueue(b: *lb.Metal, s: *const lanes.Stream, slot: u32) bool {
         const r = b.runner;
         const vocab: u32 = @intCast(r.model.config.vocab);
+        if (r.path_b) |p| if (p.audit != null) return false;
         if (r.reduce != null or r.failed or r.active != null or r.pending_keep != null) return false;
         if (r.trace != null or r.model.ane != null or r.images != null or r.gdn.marks != null or r.capture_taps) return false;
         if (b.drafter(slot) != null or b.ringOf(slot) != null) return false;
@@ -170,7 +173,7 @@ pub const State = struct {
         const logits = b.runner.model.frame.get(.logits);
         if (p.greedy_any) {
             if (p.greedy_all_rows) {
-                try b.encodeArgmaxRange(e, 0, p.total);
+                try keep.encodeArgmaxRange(b, e, 0, p.total);
             } else {
                 // Encode contiguous greedy-only spans so sampled rows in `b.picks` are never overwritten.
                 var r: usize = 0;
@@ -181,7 +184,7 @@ pub const State = struct {
                     }
                     var n: usize = 1;
                     while (r + n < p.total and p.gpu_row[r + n] and !isSampledRow(p, r + n)) n += 1;
-                    try b.encodeArgmaxRange(e, r, n);
+                    try keep.encodeArgmaxRange(b, e, r, n);
                     r += n;
                 }
             }
@@ -282,3 +285,7 @@ pub const State = struct {
         return to_handle;
     }
 };
+
+test {
+    _ = @import("qwen27_gpu_ring_test.zig");
+}

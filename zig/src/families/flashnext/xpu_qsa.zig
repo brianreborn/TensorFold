@@ -80,7 +80,7 @@ fn select(r: *Runner, rk: usize, pooled: *anyopaque, pos: usize, row: usize, sub
             iq_s, pooled, sub_pos0_i, a.qsa_sc, nb_max, @as(i32, @intCast(sub)),
         });
     }
-    try ctrl_fast.qsaSelect(d, a.qsa_fast, a.qsa_sc, sub_pos0, sub, index.ids, index.nkr, index.spr, nb_max);
+    try ctrl_fast.qsaSelect(d, a.qsa_sc, sub_pos0, sub, index.ids, index.nkr, index.spr, nb_max);
 }
 
 fn attend(r: *Runner, rk: usize, kc: *anyopaque, vc: *anyopaque, pos: usize, row: usize, sub: usize, index: Index) !void {
@@ -112,6 +112,12 @@ fn attend(r: *Runner, rk: usize, kc: *anyopaque, vc: *anyopaque, pos: usize, row
 }
 
 pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kc: *anyopaque, vc: *anyopaque, ikc: *anyopaque, pooled: *anyopaque, pos0: usize, rows: usize, out_f32: *anyopaque) !void {
+    if (r.devs[rk].graph_dpos != null) {
+        try ops.linearBf16(&r.devs[rk], lw.proj, r.acts[rk].mixed, r.acts[rk].proj, rows);
+        if (!try @import("xpu_graph.zig").attnRank(r, rk, lw, kc, vc, ikc, pooled, rows, eps)) return error.ReplayUnavailable;
+        try ops.outputPartials(r, rk, lw.out, r.acts[rk].agated, out_f32, rows);
+        return;
+    }
     try prepare(r, rk, lw, kc, vc, ikc, pooled, pos0, rows);
     const index = Index.local(&r.acts[rk]);
     var row: usize = 0;

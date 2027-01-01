@@ -36,12 +36,16 @@ fn scales(p: *const pk.Pack, prefix: []const u8, k: usize, n: usize, allow_signs
         if (k % 16 != 0 or n % 16 != 0 or !su.?.is(.i16, &.{k / 16}) or !sv.?.is(.i16, &.{n / 16})) return error.BadScales;
         return .{ .format = .packed_signs, .input = su.?, .output = sv.? };
     }
+    if (!@import("builtin").is_test) std.log.warn("{s}: no suh/svh or su/sv scales", .{prefix});
     return error.MissingTensor;
 }
 /// The release's E8M0 scales of `{prefix}` when they have exactly the wanted shape; null when they do not.
 fn releaseScale(p: *const pk.Pack, prefix: []const u8, want: []const usize) !?pk.Info {
     var buf: [256]u8 = undefined;
-    const s = (try p.scale(prefix, &buf)) orelse return error.MissingTensor;
+    const s = (try p.scale(prefix, &buf)) orelse {
+        if (!@import("builtin").is_test) std.log.warn("{s}: no release scale", .{prefix});
+        return error.MissingTensor;
+    };
     if (!s.is(.f8_e8m0, want)) return null;
     return s;
 }
@@ -90,12 +94,13 @@ pub fn releaseOf(p: *const pk.Pack, prefix: []const u8) !Release {
     };
 }
 
-/// Kept dense weights take precedence, matching the Metal matrixAny contract. They still require rotation scales.
+/// Kept dense BF16/F16 weights take precedence (the Metal matrixAny contract); they still need rotation scales.
 pub fn read(p: *const pk.Pack, prefix: []const u8) !Projection {
     var buf: [256]u8 = undefined;
     if (p.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}))) |w| {
         if (w.dtype == .f8_e4m3 or w.dtype == .i8) return release(p, prefix, w);
-        if (w.dtype != .bf16 or w.rank != 2 or w.shape[0] == 0 or w.shape[1] == 0) return error.UnsupportedProjection;
+        const half = w.dtype == .bf16 or w.dtype == .f16;
+        if (!half or w.rank != 2 or w.shape[0] == 0 or w.shape[1] == 0) return error.UnsupportedProjection;
         return .{ .dense = .{ .weight = w, .k = w.shape[1], .n = w.shape[0], .scales = try scales(p, prefix, w.shape[1], w.shape[0], false) } };
     }
     return readTrellis(p, prefix);
@@ -123,6 +128,6 @@ fn readTrellis(p: *const pk.Pack, prefix: []const u8) !Projection {
     if (p.has(try std.fmt.bufPrint(&buf, "{s}.bias", .{prefix}))) return error.UnsupportedBias;
     const marker_name = try p.marker(prefix, &buf);
     const marker = if (marker_name) |name| p.get(name) else null;
-    if (g.k2() % 2 != 0 and (marker_name == null or !std.mem.endsWith(u8, marker_name.?, ".mul1"))) return error.BadMarker;
+    if (g.k2() % 2 != 0 and !pk.halfStepMarker(marker_name)) return error.BadMarker;
     return .{ .exl3 = .{ .trellis = trellis, .geometry = g, .scales = scale, .marker = marker } };
 }

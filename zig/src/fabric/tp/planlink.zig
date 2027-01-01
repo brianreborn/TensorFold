@@ -10,7 +10,6 @@ pub const max_ranks = 64;
 
 /// The CPU a plan thread pinned itself to (TF_TP_PLAN_PIN), -1 until one did; an engine's CPU isolation keeps off it.
 pub var pinned_cpu: std.atomic.Value(i32) = .init(-1);
-const more: u32 = 0x8000; // MSG_MORE: the length and the ints leave as one segment
 
 pub const Error = error{ PeerClosed, TooLarge, NotRankZero, NotFollower };
 
@@ -54,6 +53,15 @@ pub const PlanLink = struct {
 
     pub fn init(rank: u32, world: u32, fds: [max_ranks]sock.Fd) PlanLink {
         return .{ .rank = rank, .world = world, .fds = fds };
+    }
+
+    /// A session's link: its settings' poll and pin; `avoid`: the RoCE proxy's CPU.
+    pub fn of(cfg: *const config.Config, fds: [max_ranks]sock.Fd, avoid: ?u32) PlanLink {
+        var p = init(cfg.rank, cfg.world, fds);
+        p.spin_ns = cfg.plan_spin_ns;
+        p.pin = cfg.plan_pin;
+        p.avoid = avoid;
+        return p;
     }
 
     /// Rank 0: one plan to every other rank (host only); held plans go first, in the same frame when they fit.
@@ -112,7 +120,7 @@ pub const PlanLink = struct {
         const bytes = std.mem.sliceAsBytes(ints);
         const len: u32 = @intCast(bytes.len);
         for (p.fds[1..p.world]) |fd| {
-            if (std.c.send(fd, &len, 4, std.posix.MSG.NOSIGNAL | more) != 4) return error.PeerClosed;
+            sock.sendMore(fd, std.mem.asBytes(&len)) catch return error.PeerClosed; // the length and the ints: one segment
             sock.sendAll(fd, bytes) catch return error.PeerClosed;
         }
         p.sent += 1;
@@ -444,6 +452,60 @@ test "TF_TP_PLAN_LINK=rdma: a spinning follower gets every plan, late or early; 
     try std.testing.expectEqual([3]i64{ 11, 22, 1 }, out);
     try std.testing.expect(ok);
     if (bestCpu(null)) |c| try std.testing.expect((set[c / @bitSizeOf(usize)] >> @intCast(c % @bitSizeOf(usize))) & 1 == 1);
+}
+
+test "a follower's poll ends at spin_ns when nothing comes, and at once when a plan waits" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const bootstrap = @import("bootstrap.zig");
+    const ms = std.time.ns_per_ms;
+    const l = try bootstrap.testListener();
+    defer sock.close(l.fd);
+    const deadline = sock.nowNs() + 5 * std.time.ns_per_s;
+    const a = try sock.connect("localhost", l.port, deadline);
+    const b = try sock.accept(l.fd, deadline);
+    var f0: [max_ranks]sock.Fd = @splat(-1);
+    var f1: [max_ranks]sock.Fd = @splat(-1);
+    f0[1] = b;
+    f1[0] = a;
+    var lead = PlanLink.init(0, 2, f0);
+    var follow = PlanLink.of(&.{ .rank = 1, .world = 2, .plan_spin_ns = 20 * ms }, f1, null);
+    defer follow.close();
+    // rank 0 hangs up in 2 s unless the poll ended: a poll without its bound fails here instead of hanging
+    const HangUp = struct {
+        fn run(link: *PlanLink, ended: *std.atomic.Value(bool)) void {
+            const end = sock.nowNs() + 2 * std.time.ns_per_s;
+            while (!ended.load(.acquire) and sock.nowNs() < end) {
+                var ts: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+            }
+            if (!ended.load(.acquire)) link.close();
+        }
+    };
+    var ended: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, HangUp.run, .{ &lead, &ended });
+    const quiet = sock.nowNs();
+    follow.spin();
+    const waited = sock.nowNs() - quiet;
+    ended.store(true, .release);
+    t.join();
+    defer lead.close();
+    try std.testing.expect(waited >= 20 * ms and waited < 1000 * ms);
+    try lead.send(&.{11});
+    follow.spin_ns = 2000 * ms;
+    const early = sock.nowNs();
+    follow.spin();
+    try std.testing.expect(sock.nowNs() - early < 1000 * ms);
+    var buf: [1]i64 = undefined;
+    try std.testing.expectEqualSlices(i64, &.{11}, try follow.recv(&buf));
+}
+
+test "a session's settings reach its plan link" {
+    const cfg: config.Config = .{ .rank = 1, .world = 2, .plan_spin_ns = 7, .plan_pin = .{ .cpu = 3 } };
+    const p = PlanLink.of(&cfg, @splat(-1), 5);
+    try std.testing.expectEqual(@as(u64, 7), p.spin_ns);
+    try std.testing.expectEqual(config.PlanPin{ .cpu = 3 }, p.pin.?);
+    try std.testing.expectEqual(@as(?u32, 5), p.avoid);
+    try std.testing.expectEqual([2]u32{ 1, 2 }, [2]u32{ p.rank, p.world });
 }
 
 test "held plans leave with the next plan, in order, as one frame; a large plan after them flushes them first" {

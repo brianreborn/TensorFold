@@ -7,8 +7,8 @@ import unittest
 from pdl_sass_diff import compare, TOUCHED
 
 ROOT = Path(__file__).resolve().parents[1]
-COUNTS = {'flashnext_hc.cu': 17, 'flashnext_batch.cu': 18, 'flashnext_attn.cu': 19, 'route_rows.cu': 4, 'flashnext_hc_dense.cuh': 4, 'flashnext_gdn_lanes.cuh': 4, 'flashnext_gdn_tpr.cuh': 2, 'flashnext_gdn_fused.cuh': 2, 'flashnext_qsa_tile.cuh': 1, 'flashnext_attn_lanes.cuh': 5}
-MATH = {'flashnext_hc.cu': 'b674bdcf0dd1566b0e9659cc010b1457b71b9a708078ea2d01f42ea06cd72e36', 'flashnext_batch.cu': '888258abe62a3c971f45e5dc349fb6187d8c9245216e776be3f5a260d3d87ba8', 'flashnext_attn.cu': '2417f277d5d41cf3d8b5b78c6b5d24e00ab84f53feafe91a0af544b6ad6f6410', 'route_rows.cu': 'f593d50c45990e9178f75ecf1f0592b9a0286f3c8f5a9db700901a1ac9799a18', 'flashnext_hc_dense.cuh': '1dccf47826d45b9dd7705692e336541823de14f2ec233f5e131793df04b4c949', 'flashnext_gdn_lanes.cuh': '65cd83cb64cf1b8455fdf6e65c0584741c99a0a647d565f8c642820f44fe46bc', 'flashnext_gdn_tpr.cuh': '9672a43214cd6c716574dc6dccc3939d4ba22760d5804fef473e1c3bece187ef', 'flashnext_gdn_fused.cuh': '49e08c303431ed440d9daa37fb2626f26bd380da4d933dc277e9dc9b3db240de', 'flashnext_qsa_tile.cuh': '021e3cb424a34bef75a756133ef3b4edfb6bbf770ff4b75842a667b763ec91ad', 'flashnext_attn_lanes.cuh': '594346762703dd665d8ec994e479ec71e8150b481c266e32a9e89f33d36b050c'}
+COUNTS = {'flashnext_hc.cu': 17, 'flashnext_ple_lanes.cuh': 1, 'flashnext_batch.cu': 17, 'flashnext_attn.cu': 19, 'route_rows.cu': 4, 'flashnext_hc_dense.cuh': 4, 'flashnext_head_screen.cuh': 8, 'flashnext_gdn_lanes.cuh': 6, 'flashnext_gdn_replay.cuh': 2, 'flashnext_gdn_tpr.cuh': 2, 'flashnext_gdn_fused.cuh': 2, 'flashnext_qsa_tile.cuh': 1, 'flashnext_attn_lanes.cuh': 5}
+MATH = {'flashnext_hc.cu': '6691bccea8a8ec79fff110bdb20f0e510f4380a3704f0ae517fdcfa81ce31220', 'flashnext_ple_lanes.cuh': 'ebf903a658365b156cd0bfe74a828f8c4ddd260afc9fe238db027d6b22fe1965', 'flashnext_batch.cu': '79a9db2d06a95a7e1dd20f8f14c0aa95758c73b9ab6823919c70d5f809373cb0', 'flashnext_attn.cu': '2417f277d5d41cf3d8b5b78c6b5d24e00ab84f53feafe91a0af544b6ad6f6410', 'route_rows.cu': '4920100c1999fd5f4f2ad04066cb97ec311f19971ac588adfd4eb1e4e89212c1', 'flashnext_hc_dense.cuh': '1dccf47826d45b9dd7705692e336541823de14f2ec233f5e131793df04b4c949', 'flashnext_head_screen.cuh': '31da990be2c74fc7d44a9550556cea3f76a2e3aba6edf4ec6eff65cdfe689e07', 'flashnext_gdn_lanes.cuh': '82aa9fd272d12d9993ffb3e2b765382dcddb6bce7b6b170c7e36a5ca236d5f69', 'flashnext_gdn_replay.cuh': '77e741553f02a0946f919eb9dab8efe9915fee7a01c37ac39338843ce01bcaab', 'flashnext_gdn_tpr.cuh': '9596ef5d26e314c176607a08feec7714b66090b698afe12426466fe7eeeb03dc', 'flashnext_gdn_fused.cuh': '49e08c303431ed440d9daa37fb2626f26bd380da4d933dc277e9dc9b3db240de', 'flashnext_qsa_tile.cuh': '021e3cb424a34bef75a756133ef3b4edfb6bbf770ff4b75842a667b763ec91ad', 'flashnext_attn_lanes.cuh': '65f6baf96b77d46f8611710ffa3219df5fc2bee1f12e9def65504200187d7d1c'}
 
 from pdl_early_loads import PLAIN
 
@@ -37,31 +37,62 @@ def source_problems(text, count):
 class Source(unittest.TestCase):
     def test_every_entry_waits_before_any_body_statement(self):
         for name, count in COUNTS.items():
-            text = (ROOT / "zig/kernels/cuda" / name).read_text()
+            text = (ROOT / "zig/kernels/cuda" / name).read_text(encoding="utf-8")
             self.assertFalse(source_problems(text, count), name)
             self.assertTrue(source_problems(text.replace("flashnext_pdl::enter();", "", 1), count), name)
 
     def test_all_original_math_and_reduction_order_stays_byte_identical(self):
         for name, digest in MATH.items():
-            text = (ROOT / "zig/kernels/cuda" / name).read_text()
+            text = (ROOT / "zig/kernels/cuda" / name).read_text(encoding="utf-8")
             text = text.replace(" flashnext_pdl::enter();", "").replace(" __restrict__", "")
             text = text.replace('#include "flashnext_pdl.cuh"\n', "")
             text = text.replace("#define TF_ROUTER_PDL\n", "").replace("#undef TF_ROUTER_PDL\n", "")
             self.assertEqual(digest, hashlib.sha256(text.encode()).hexdigest(), name)
 
     def test_guard_uses_existing_memory_clobber_dependency_primitives(self):
-        text = (ROOT / "zig/kernels/cuda/flashnext_pdl.cuh").read_text()
+        text = (ROOT / "zig/kernels/cuda/flashnext_pdl.cuh").read_text(encoding="utf-8")
         self.assertLess(text.index("qmm_frag::grid_launch();"), text.index("qmm_frag::grid_wait();"))
-        text = (ROOT / "zig/kernels/cuda/common/qmm_frag.cuh").read_text()
+        text = (ROOT / "zig/kernels/cuda/common/qmm_frag.cuh").read_text(encoding="utf-8")
         for instruction in ("griddepcontrol.wait;", "griddepcontrol.launch_dependents;"):
             self.assertIn('asm volatile("' + instruction + '\\n" ::: "memory")', text)
 
     def test_gate_has_all_modified_images_without_a_new_early_load_exception(self):
-        text = (ROOT / "zig/build/cuda.zig").read_text()
+        text = (ROOT / "zig/build/cuda.zig").read_text(encoding="utf-8")
         for name in TOUCHED:
             self.assertIn('std.mem.eql(u8, k.name, "' + name + '")', text)
-        text = (ROOT / "tools/pdl_early_loads.py").read_text()
+        text = (ROOT / "tools/pdl_early_loads.py").read_text(encoding="utf-8")
         self.assertNotIn("flashnext", text)
+
+    def test_min_sm_80_len_checks_carry_capability_guard(self):
+        min80 = set()
+        for line in (ROOT / "zig/build/cuda_kernels.zig").read_text(encoding="utf-8").splitlines():
+            nm = re.search(r'\.name\s*=\s*"([^"]+)"', line)
+            ms = re.search(r"\.min_sm\s*=\s*(\d+)", line)
+            if nm and ms and int(ms.group(1)) >= 80:
+                min80.add(nm.group(1))
+
+        def unguarded(text):
+            bad = []
+            for i, line in enumerate(text.splitlines(), 1):
+                if line.lstrip().startswith("//"):
+                    continue
+                for m in re.finditer(r"\bcuda\.kernels\.([A-Za-z0-9_]+)\.len\b", line):
+                    if m.group(1) in min80 and not re.search(r"(?:cap|currentCapability\(\)\)?)\s*>=\s*(?:80|90)", line):
+                        bad.append((i, m.group(1)))
+            return bad
+
+        checked = 0
+        for p in sorted((ROOT / "zig/src").rglob("*.zig")):
+            if p.name.endswith("_test.zig"):
+                continue
+            text = p.read_text(encoding="utf-8")
+            if "cuda.kernels." not in text:
+                continue
+            checked += sum(1 for m in re.finditer(r"\bcuda\.kernels\.([A-Za-z0-9_]+)\.len\b", text) if m.group(1) in min80)
+            self.assertEqual([], unguarded(text), p.relative_to(ROOT).as_posix())
+        self.assertGreaterEqual(checked, 10)
+        sample = (ROOT / "zig/src/families/flashnext/cuda_batch_kernels.zig").read_text(encoding="utf-8")
+        self.assertTrue(unguarded(sample.replace("cap >= 80 and ", "", 1)))
 
 def fixture():
     good = "code for sm_121\nFunction : fn\n/*0000*/ ACQBULK;\n/*0010*/ LDG.E R0, [R2];\n"

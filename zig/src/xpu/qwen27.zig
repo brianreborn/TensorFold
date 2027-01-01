@@ -10,6 +10,7 @@ const multi = @import("runner_multi.zig");
 const tree = @import("runner_tree.zig");
 const slot_states = @import("slot_states.zig");
 const shape = @import("qwen27_config.zig");
+const shardName = @import("checkpoint_config").index.shardName;
 pub const tp_mod = @import("xpu_tp");
 pub const limits = @import("limits.zig");
 const Prof = dev.Prof;
@@ -187,6 +188,7 @@ fn initDevKernels(d: *Dev, tp: u32) !void {
         .repack = try d.kernel(mg, "repack", 16),
         .gdn_step = try d.kernel(md, "gdn_step", 16),
         .attn_decode = try d.kernel(md, "attn_decode", 16),
+        .attn_decode1 = try d.kernelArgs(md, "attn_decode1", 16, 13),
         .attn_merge = try d.kernel(md, "attn_merge", 16),
         .attn_pref = try d.kernel(md, "attn_pref", 16),
         .attn_pref8 = try d.kernel(md, "attn_pref8", 16),
@@ -224,7 +226,7 @@ fn initDevKernels(d: *Dev, tp: u32) !void {
         .ngen_wide = try d.kernelArgs(mw, "w4g_dpb", 256, 13),
         .ngen_narrow = try d.kernelArgs(mn, "w4g_s4dpb", 256, 14),
     };
-    for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.attn_pref, d.k.attn_pref8, d.k.attn_tail, d.k.gdn_pre, d.k.gdn_step }) |k| try d.g.indirect(k);
+    for ([_]ze.H{ d.k.attn_prep, d.k.attn_decode, d.k.attn_decode1, d.k.attn_pref, d.k.attn_pref8, d.k.attn_tail, d.k.gdn_pre, d.k.gdn_step }) |k| try d.g.indirect(k);
 }
 
 pub const Runner = struct {
@@ -363,7 +365,7 @@ pub const Runner = struct {
             defer seen.deinit(alloc);
             var it = map.?.object.iterator();
             while (it.next()) |e| {
-                if (e.value_ptr.* != .string) return error.BadIndex;
+                if (e.value_ptr.* != .string or !shardName(e.value_ptr.string)) return error.BadIndex;
                 const f = e.value_ptr.string;
                 for (seen.items) |s| {
                     if (std.mem.eql(u8, s, f)) break;

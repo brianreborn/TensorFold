@@ -1,6 +1,7 @@
 //! The `info` command: one checkpoint's family, format, context, weights size and memory floor or startup budget.
 const std = @import("std");
 const info_qwen4 = @import("info_qwen4.zig");
+const info_utq = @import("info_utq.zig");
 const Allocator = std.mem.Allocator;
 const hub = @import("hub.zig");
 const core = @import("core");
@@ -13,9 +14,9 @@ pub const GiB: u64 = 1 << 30;
 pub const runtime_margin = @import("sys").memory_policy.margin;
 
 /// A start `info` prices: --context and --parallel as `serve` reads them.
-pub const Start = struct { context: ?i64 = null, streams: u32 = 64, fixed: bool = false };
+pub const Start = struct { context: ?i64 = null, streams: u32 = core.parallel.presize, fixed: bool = false };
 
-/// `[--context N] [--parallel N|auto]`; null on anything else.
+/// `[--context N] [--parallel N|auto|unlimited]`; null on anything else.
 pub fn parseStart(args: []const []const u8) ?Start {
     var s: Start = .{};
     var i: usize = 0;
@@ -26,13 +27,10 @@ pub fn parseStart(args: []const []const u8) ?Start {
             s.context = std.fmt.parseInt(i64, v, 10) catch return null;
         } else if (!std.mem.eql(u8, args[i], "--parallel")) {
             return null;
-        } else if (std.ascii.eqlIgnoreCase(v, "auto")) {
-            s.streams = 64;
-            s.fixed = false;
         } else {
-            const n = std.fmt.parseInt(i64, v, 10) catch return null;
-            s.streams = @intCast(@max(1, @min(n, 4096)));
-            s.fixed = true;
+            const p = core.parallel.parse(v) orelse return null;
+            s.streams = p.lanes();
+            s.fixed = p.isFixed();
         }
     }
     return s;
@@ -60,6 +58,7 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
         return 1;
     };
     if (try pipelineInfo(a, io, out, model, dir)) |code| return code;
+    if (try info_utq.report(a, io, out, model, dir)) |code| return code;
     var fitq_why: core.fitq.Why = .{};
     var fitq_model = core.fitq.folder.detectModel(a, io, dir, .{ .why = &fitq_why }) catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -80,7 +79,7 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
         if (bytes) |b| if (try info_qwen4.report(a, io, out, dir, b)) |code| return code;
     }
     const family = hub.family(model_type) orelse {
-        try out.print("{s}: no registered Zig family serves model_type {s}; the 0.6 line may: tensorfold@0.6\n", .{ model, model_type });
+        try core.unserved.print(out, model, model_type);
         return 1;
     };
     const flash_metal = fitq_model == null and flashMetal(model_type);
@@ -95,10 +94,11 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
     const title = if (details.is_bolt) "Nemotron 3.5 Bolt" else family.title;
     try out.print("family: {s} ({s})\n", .{ title, family.model_type });
     if (fitq_model) |*fm| {
+        const ver: []const u8 = if (fm.isFitq2()) " 2.0" else "";
         if (fm.default_code) |code|
-            try out.print("format: FITQ ({s})\n", .{code})
+            try out.print("format: FITQ{s} ({s})\n", .{ ver, code })
         else
-            try out.writeAll("format: FITQ\n");
+            try out.print("format: FITQ{s}\n", .{ver});
         var dwhy: core.fitq.Why = .{};
         var bundled = core.fitq.folder.discoverDrafter(a, io, fm, null, .{ .why = &dwhy }) catch |e| {
             if (e == error.OutOfMemory) return e;
@@ -122,6 +122,10 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
             }
             try out.writeAll(")\n");
         }
+    } else if (@import("info_tfq.zig").hasSplitShards(io, dir)) {
+        try out.writeAll("format: TFQ\n");
+    } else if (std.mem.eql(u8, model_type, "glm5_next") and @import("info_tfq.zig").hasTfq3(io, dir)) {
+        try out.writeAll("format: TFQ3\n");
     } else {
         try out.print("format: full precision\n", .{});
     }
@@ -582,9 +586,10 @@ test "info --context and --parallel parse as serve reads them" {
     try t.expectEqualDeep(Start{ .streams = 64 }, parseStart(&.{}).?);
     try t.expectEqualDeep(Start{ .context = 65536 }, parseStart(&.{ "--context", "65536" }).?);
     try t.expectEqualDeep(Start{ .context = 8192, .streams = 2, .fixed = true }, parseStart(&.{ "--parallel", "2", "--context", "8192" }).?);
-    try t.expectEqualDeep(Start{ .streams = 1, .fixed = true }, parseStart(&.{ "--parallel", "0" }).?);
+    for ([_][]const u8{ "0", "unlimited" }) |auto| try t.expectEqualDeep(Start{ .streams = 64 }, parseStart(&.{ "--parallel", auto }).?);
+    try t.expectEqualDeep(Start{ .streams = 5000, .fixed = true }, parseStart(&.{ "--parallel", "5000" }).?);
     try t.expectEqualDeep(Start{ .streams = 64 }, parseStart(&.{ "--parallel", "AUTO" }).?);
-    for ([_][]const []const u8{ &.{"--context"}, &.{ "--context", "lots" }, &.{ "--parallel", "two" }, &.{ "--drafter", "x" } }) |bad| try t.expect(parseStart(bad) == null);
+    for ([_][]const []const u8{ &.{"--context"}, &.{ "--context", "lots" }, &.{ "--parallel", "two" }, &.{ "--parallel", "-1" }, &.{ "--drafter", "x" } }) |bad| try t.expect(parseStart(bad) == null);
 }
 
 test {

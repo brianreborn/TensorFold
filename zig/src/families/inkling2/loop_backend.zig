@@ -3,8 +3,11 @@ const std = @import("std");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const engine = @import("loop_engine.zig");
+const round = @import("loop_round.zig");
 const ops = @import("ops.zig");
+const draw = @import("loop_draw.zig");
 const dspark = @import("dspark.zig");
+const cuda_vision = @import("cuda_vision.zig");
 
 const Model = engine.Model;
 const Kernels = engine.Kernels;
@@ -27,6 +30,16 @@ const Lane = struct {
     rule: u64,
     sampled: bool = false,
     first: ?LogRow = null, // the first token's logprob row, with `logprobs`
+    encoded: ?cuda_vision.Encoded = null,
+
+    /// Frees the encoded rows once `s` has drained: a queued splice may still be reading them.
+    fn clearImages(l: *Lane, s: cuda.Stream) void {
+        if (l.encoded) |*e| {
+            if (e.buf != null) s.synchronize() catch {};
+            e.deinit();
+        }
+        l.encoded = null;
+    }
 };
 
 /// The bytes a slot's lane buffers ask for: a vocabulary row of last logits and a sampling rule.
@@ -54,9 +67,12 @@ pub const Backend = struct {
     meta: cuda.DeviceBuffer,
     words: cuda.DeviceBuffer, // logprob words, a round's rows of row_words
     slot: [engine.max_slots][2]cuda.DeviceBuffer = undefined, // each slot's last prompt logits and sampling rule
+    bits: ?cuda.DeviceBuffer = null,
     next: u64 = 0,
     held: usize = 0, // slots with buffers
+    copy_drafts: bool = true, // CLI --drafts / --no-drafts toggle for core lanes.SuffixLookup prompt copies
     sink: ?be.FeatureSink = null,
+    vision: ?*cuda_vision.Vision = null,
 
     const be = lanes.backend;
 
@@ -96,8 +112,14 @@ pub const Backend = struct {
     }
 
     pub fn deinit(b: *Backend) void {
-        for (&b.lanes_) |*x| if (x.*) |*l| l.rows.deinit(b.gpa);
+        for (&b.lanes_) |*x| {
+            if (x.*) |*l| {
+                l.clearImages(b.s);
+                l.rows.deinit(b.gpa);
+            }
+        }
         for (b.slot[0..b.held]) |*pair| for (pair) |*x| x.free();
+        if (b.bits) |*bits| bits.free();
         b.words.free();
         b.meta.free();
         b.logits16.free();
@@ -149,8 +171,9 @@ pub const Backend = struct {
         return .{ .ptr = b, .vtable = &vtable };
     }
 
-    pub fn facts(_: *const Backend) lanes.Model {
-        return .{ .exact_width = window_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = engine.max_slots, .streams_exact = true };
+    pub fn facts(b: *const Backend) lanes.Model {
+        // a drafter's window_costs price lone rounds alone: shared rounds keep its shared_costs
+        return .{ .window_costs_lone = true, .exact_width = window_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = engine.max_slots, .streams_exact = true, .copy_drafts = b.copy_drafts };
     }
 
     pub fn admits(b: *const Backend, prompt: usize, max_new: usize) bool {
@@ -208,11 +231,14 @@ pub const Backend = struct {
         const prompt = s.prompt();
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len > b.m.context or s.max_new > b.m.context - prompt.len) return error.PastContext;
-        if (b.slotOf(s) == null) {
+        const claimed = b.slotOf(s) == null;
+        if (claimed) {
             const i = b.freeSlot() orelse return error.NoFreeSlot;
             b.lanes_[i] = .{ .last = b.slot[i][0].ptr, .rule = b.slot[i][1].ptr };
             b.streams[i] = s;
         }
+        // Callers attach their errdefer release only after opening() returns: undo a new claim here.
+        errdefer if (claimed) release(b, s);
         const l = try b.laneOf(s);
         l.sampled = false;
         l.first = null;
@@ -223,6 +249,11 @@ pub const Backend = struct {
         l.len = 0;
         try b.m.reset(b.s);
         const at = b.resumeSaved(s);
+        l.clearImages(b.s);
+        if (s.images.len > 0) {
+            const vis = b.vision orelse return error.Inkling2LoopTextOnly;
+            l.encoded = try vis.encodeStream(b.s, s.images, prompt.len, at);
+        }
         l.len = at;
         l.fill = at;
         s.fill_at.store(@intCast(at), .monotonic);
@@ -233,15 +264,24 @@ pub const Backend = struct {
         const prompt = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
-        // A drafter's tap buffers hold prompt_rows rows; TFQ checkpoints keep prompt_rows passes too (wide: ModelOpt).
-        const wide = b.m.s.taps == 0 and b.m.taps == 0 and b.k.tfq3 == null and b.k.tfq5 == null;
-        const step = if (wide) pass_rows else prompt_rows;
+        // DSpark's taps hold prompt_rows rows (DFlash2's a whole pass); TFQ checkpoints keep prompt_rows passes too.
+        const wide = b.m.s.taps == 0 and b.k.tfq3 == null and b.k.tfq5 == null;
+        const step = if (wide) b.m.pass_rows else prompt_rows;
         var end = @min(prompt.len, (at / step + 1) * step);
         for (s.reuse.marks) |mark| {
             if (mark > at and mark < end) end = mark;
         }
         const done = end == prompt.len;
-        try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
+        if (l.encoded) |*enc| {
+            if (enc.view()) |im| {
+                const chain = [_]round.Chain{.{ .slot = b.m.slot, .p0 = at, .tokens = prompt[at..end] }};
+                try round.forwardWithImages(b.m, b.k, b.s, &chain, end - at - 1, @intFromBool(done), false, im);
+            } else try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
+            if (done) {
+                try b.s.synchronize(); // the last chunk read them
+                l.clearImages(b.s);
+            }
+        } else try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
         l.base = at;
         l.tap_rows = end - at;
         l.tap_row0 = 0;
@@ -259,15 +299,6 @@ pub const Backend = struct {
         const h = b.next;
         b.next += 1;
         return @intCast(h % token_ring);
-    }
-
-    fn drawRows(b: *Backend, l: *const Lane, logits: u64, rows: usize, position0: u64, at: usize) !void {
-        const v = b.m.w.c.text.unpadded_vocab;
-        if (!l.sampled) return ops.top1(&b.k.glue, b.s, logits, rows, v, v, 0, b.m.s.t + at * 4, b.tokens.ptr + at * 4);
-        try ops.tobf(&b.k.glue, b.s, logits, rows, v, v, b.logits16.ptr, v, 0, v);
-        const metadata = [4]i32{ @intCast(position0 - 1), 0, 0, 0 };
-        try b.upload(b.meta.ptr, std.mem.asBytes(&metadata));
-        try b.k.draws.draw(b.s, b.logits16.ptr, v, l.rule, b.meta.ptr, 0, b.tokens.ptr + at * 4, rows, null, null);
     }
 
     /// Logprob words at word row `word_row` for `rows` fp32 rows drawn at tokens `at`: the bf16 rows a draw reads.
@@ -289,7 +320,9 @@ pub const Backend = struct {
     const vtable: be.Backend.VTable = .{
         .prefill = prefill,
         .prefill_step = prefillStep,
+        .prefill_whole_images = true,
         .first = first,
+        .first_masked = firstMasked,
         .queue = queue,
         .prepare_features = prepareFeatures,
         .features = features,
@@ -319,12 +352,17 @@ pub const Backend = struct {
     }
 
     fn first(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+        return firstMasked(ptr, s, position, &.{});
+    }
+
+    fn firstMasked(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
         const b = self(ptr);
         const l = try b.laneOf(s);
         if (position != l.len or l.fill != null) return error.PositionMismatch;
+        if (mask.len != 0) _ = try draw.rowWords(b.m.w.c.text.unpadded_vocab, 1, mask);
         const h = b.next;
         const at = b.handle();
-        try b.drawRows(l, l.last, 1, position, at);
+        try draw.drawRows(b, l, l.last, 1, position, at, mask, 0);
         if (s.logprobs) |k| {
             try b.wordRows(l, l.last, 1, at, k, 0);
             var w: [row_words]u32 = undefined;
@@ -358,7 +396,7 @@ pub const Backend = struct {
         try b.m.forwardChains(b.k, b.s, &.{.{ .slot = b.m.slot, .p0 = l.len, .tokens = &.{token} }}, 0, 1, false);
         l.len += 1;
         const h = b.next;
-        try b.drawRows(l, b.m.s.logits, 1, position, b.handle());
+        try draw.drawRows(b, l, b.m.s.logits, 1, position, b.handle(), &.{}, 0);
         return h;
     }
 
@@ -371,10 +409,10 @@ pub const Backend = struct {
         for (windows, 0..) |w, i| {
             if (w.held != 0) return error.NoHeldDrafts;
             if (w.parents != null) return error.ChainsOnly;
-            if (w.masks.len != 0) return error.StructuresUnsupported;
             const l = try b.laneOf(w.stream);
             const n = w.rows();
             if (n == 0 or n > window_rows) return error.WindowTooWide;
+            if (w.masks.len != 0) _ = try draw.rowWords(b.m.w.c.text.unpadded_vocab, n, w.masks);
             l.base = l.len;
             l.rows.clearRetainingCapacity();
             try l.rows.append(b.gpa, w.pending);
@@ -393,7 +431,7 @@ pub const Backend = struct {
         for (windows, out) |w, o| {
             const l = try b.laneOf(w.stream);
             const n = l.rows.items.len;
-            try b.drawRows(l, b.m.s.logits + at * v * 4, n, w.positions[0], token_ring + at);
+            try draw.drawRows(b, l, b.m.s.logits + at * v * 4, n, w.positions[0], token_ring + at, w.masks, at);
             if (o.rows.len > 0) {
                 if (o.rows.len != n) return error.LogprobRowsMismatch;
                 try b.wordRows(l, b.m.s.logits + at * v * 4, n, token_ring + at, w.stream.logprobs orelse return error.LogprobRowsMismatch, at);
@@ -495,12 +533,15 @@ pub const Backend = struct {
     fn release(ptr: *anyopaque, s: *lanes.Stream) void {
         const b = self(ptr);
         const i = b.slotOf(s) orelse return;
-        if (b.lanes_[i]) |*l| l.rows.deinit(b.gpa);
+        if (b.lanes_[i]) |*l| {
+            l.clearImages(b.s);
+            l.rows.deinit(b.gpa);
+        }
         b.lanes_[i] = null;
         b.streams[i] = null;
     }
 };
 
-test "Mini CUDA offers no grammar first draw: discovery reports no structures, and named tool choices refuse early" {
-    try std.testing.expect(Backend.vtable.first_masked == null);
+test "Inkling grammar: Mini CUDA exposes the native host structures capability through first_masked" {
+    try std.testing.expect(Backend.vtable.first_masked != null);
 }

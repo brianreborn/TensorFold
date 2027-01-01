@@ -275,7 +275,7 @@ pub fn filter(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw: [
         if (attribute == null and pos[0] != .str) return rt.fail("filter name must be a string", .{});
         var out: std.ArrayList(Value) = .empty;
         for (try access.iterate(rt, value)) |item| {
-            const x = (if (attribute) |at| attrPath(c, item, at, default) else callFilter(c, pos[0].str.s, item, pos[1..], kw)) catch |err| return lazy(c, out.items, err);
+            const x = (if (attribute) |at| attrPath(c, item, at, default) else mapped(c, pos[0].str.s, item, pos[1..], kw)) catch |err| return lazy(c, out.items, err);
             try out.append(rt.a, x);
         }
         return rt.iter(out.items, null);
@@ -290,7 +290,13 @@ pub fn filter(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw: [
     if (eq(u8, name, "unique")) {
         const b = try bind(rt, "unique", &.{ "case_sensitive", "attribute" }, 0, pos, kw);
         var out: std.ArrayList(Value) = .empty;
-        var seen: std.ArrayList(Value) = .empty;
+        var seen_str: std.StringHashMapUnmanaged(void) = .empty;
+        var seen_int: std.AutoHashMapUnmanaged(i64, void) = .empty;
+        var seen_float: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var seen_big: std.StringHashMapUnmanaged(void) = .empty;
+        var seen_none = false;
+        var seen_undef = false;
+        var seen_other: std.ArrayList(Value) = .empty;
         for (try access.iterate(rt, value)) |item| {
             var key = (if (b[1]) |at| attrPath(c, item, at, null) else item) catch |err| return lazy(c, out.items, err);
             if (!(b[0] != null and v.truthy(b[0].?))) key = ignoreCase(c, key) catch |err| return lazy(c, out.items, err);
@@ -298,10 +304,38 @@ pub fn filter(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw: [
                 rt.msg = try std.fmt.allocPrint(rt.a, "unhashable type: '{s}'", .{v.typeName(key)});
                 return lazy(c, out.items, error.TemplateError);
             }
-            if (for (seen.items) |s| {
-                if (v.eql(s, key)) break true;
-            } else false) continue;
-            try seen.append(rt.a, key);
+            const dup = switch (key) {
+                .missing, .undef => blk: {
+                    const had = seen_undef;
+                    seen_undef = true;
+                    break :blk had;
+                },
+                .none => blk: {
+                    const had = seen_none;
+                    seen_none = true;
+                    break :blk had;
+                },
+                .str => |s| (try seen_str.getOrPut(rt.a, s.s)).found_existing,
+                .boolean => |bv| (try seen_int.getOrPut(rt.a, @intFromBool(bv))).found_existing,
+                .int => |iv| (try seen_int.getOrPut(rt.a, iv)).found_existing,
+                .float => |fv| blk: {
+                    if (std.math.isNan(fv)) break :blk false;
+                    if (fv == @floor(fv) and @abs(fv) < 9.223372036854775808e18)
+                        break :blk (try seen_int.getOrPut(rt.a, @intFromFloat(fv))).found_existing;
+                    const bits: u64 = @bitCast(if (fv == 0) @as(f64, 0) else fv);
+                    break :blk (try seen_float.getOrPut(rt.a, bits)).found_existing;
+                },
+                .big => |bs| (try seen_big.getOrPut(rt.a, bs)).found_existing,
+                else => blk: {
+                    const hit = for (seen_other.items) |s| {
+                        try c.enter();
+                        if (v.eql(s, key)) break true;
+                    } else false;
+                    if (!hit) try seen_other.append(rt.a, key);
+                    break :blk hit;
+                },
+            };
+            if (dup) continue;
             try out.append(rt.a, item);
         }
         return rt.iter(out.items, null);
@@ -356,6 +390,13 @@ pub fn filter(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw: [
         return methods.callMethod(rt, &m, args.items, &.{});
     }
     return rt.fail("filter '{s}' is not supported", .{name});
+}
+
+/// The filter `map` applies to one item, a call level down: a chain of maps ends at the depth limit, not the stack's.
+fn mapped(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw: []const Kw) Error!Value {
+    try c.deeper();
+    defer c.depth -= 1;
+    return callFilter(c, name, value, pos, kw);
 }
 
 fn callFilter(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw: []const Kw) Error!Value {
@@ -424,6 +465,7 @@ pub fn testValue(c: *Ctx, name: []const u8, value: Value, pos: []const Value, kw
         if (n == 0) return rt.fail("integer division or modulo by zero", .{});
         if (value == .float) return @mod(value.float, @as(f64, @floatFromInt(n))) == 0;
         if (value != .int and value != .boolean) return rt.fail("unsupported operand type(s) for %", .{});
+        if (n == -1) return true;
         return @mod(if (value == .int) value.int else @intFromBool(value.boolean), n) == 0;
     }
     if (eq(u8, name, "sameas")) return switch (value) {

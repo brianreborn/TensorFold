@@ -104,6 +104,7 @@ pub const Experts = struct {
     mixed_d: u32 = 0, // bit k2 for each down width
     shx: bool, // every expert's gate and up share one input rotation: a prompt rotates a row once, not once a pick
     codebook: Codebook = .mcg, // every expert's, by its marker tensor
+    fitq: ?cuda.exl3.fitq2_tiles.Tables = null, // a FITQ layer's checked tables
 
     /// The gate, up and down width tables.
     pub fn tables(w: Experts) [3]u64 {
@@ -148,10 +149,17 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
 
 /// `load` for experts whose every projection carries `book`'s marker (mcg or mul1); others are refused.
 pub fn loadAs(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Span, mixed: bool, book: Codebook) !Experts {
+    if (@hasField(@TypeOf(L.*), "fitq")) if (L.fitq) |p| {
+        const cuts = try L.gpa.alloc(Span, count);
+        defer L.gpa.free(cuts);
+        for (cuts, 0..) |*c, e| c.* = try L.w.share.moeExpert(&L.w.config, i, e);
+        return @import("cuda_fitq_load.zig").experts(L, p, i, dims, inter, cuts);
+    };
     if (dims % 128 != 0 or cut.lo % 128 != 0 or cut.hi % 128 != 0) return error.UnreadableExl3;
     const want = magic(book) orelse return error.UnreadableExl3;
     const width = cut.len();
     var out: Experts = undefined;
+    out.fitq = null;
     out.shx = true;
     out.codebook = book;
     const k2s = try L.gpa.alloc(i32, 3 * count); // gate's, up's, down's by expert
@@ -281,6 +289,7 @@ pub fn layer(w: Experts, count: usize, dims: usize, width: usize, limit: f32) co
         .mixed_gu = w.mixed_gu,
         .mixed_d = w.mixed_d,
         .shared_input = w.shx,
+        .fitq = w.fitq,
     };
 }
 /// A chunk's compacted picks ahead of the common scratch, 256-aligned; the usize keeps @min from narrowing to u7.
@@ -294,7 +303,7 @@ fn decodeBytes(l: common.Layer, n: usize) !usize {
 }
 /// The scratch `run` takes: the prompt kernels' when `prefill` and they take the layer, else the grouped path's.
 pub fn scratchFor(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) [4]usize {
-    const l = layer(w, cuda.grouped.max_experts, dims, width, 0);
+    const l = layer(w, if (w.fitq) |t| t.gate.experts else cuda.grouped.max_experts, dims, width, 0);
     if (prefill and common.prompt.eligible(l)) return .{ common.prompt.bytes(l, @min(rows, prompt_rows), top_k + 1) catch unreachable, 4, 4, 4 };
     const n: usize = @min(rows, chunk_rows);
     return .{ picksBytes(rows) + (decodeBytes(l, n) catch unreachable), 4, 4, 4 };
@@ -314,7 +323,7 @@ fn copyRows(stream: cuda.Stream, dst: u64, dpitch: usize, src: u64, spitch: usiz
 }
 pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
     _ = xd;
-    if (slots != top_k + 1) return error.UnsupportedTopK;
+    if (slots < 2 or slots > top_k + 1 or slots - 1 > count) return error.UnsupportedTopK;
     if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
     const l = layer(w, count, dims, width, limit);
     if (prompt and common.prompt.eligible(l)) {
@@ -354,16 +363,17 @@ pub fn directOut(w: Experts, sc: Scratch, rows: usize, count: usize, dims: usize
 /// Compact routed picks and output for decode or prompt layers without the whole-pass kernel.
 fn compact(k: *const Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, ey: u64) !void {
     const l = layer(w, count, dims, width, limit);
+    const picks_per_row = slots - 1;
     const cap: usize = @min(rows, chunk_rows);
     const arena = sc.picks + picksBytes(rows);
     var at: usize = 0;
     while (at < rows) : (at += chunk_rows) {
         const n: usize = @min(chunk_rows, rows - at);
-        try copyRows(stream, sc.picks, top_k * 4, picks + at * slots * 4, slots * 4, top_k * 4, n, "EXL3 compact route rows");
-        const scratch = try common.scratch(arena, l, cap, top_k);
+        try copyRows(stream, sc.picks, picks_per_row * 4, picks + at * slots * 4, slots * 4, picks_per_row * 4, n, "EXL3 compact route rows");
+        const scratch = try common.scratch(arena, l, cap, picks_per_row);
         try k.runSlots(stream, l, x + at * x_stride * 2, x_stride, .bf16, sc.picks, n, scratch);
         const output = scratch.y;
-        try copyRows(stream, ey + at * slots * dims * 4, slots * dims * 4, output, top_k * dims * 4, top_k * dims * 4, n, "EXL3 routed output slots");
+        try copyRows(stream, ey + at * slots * dims * 4, slots * dims * 4, output, picks_per_row * dims * 4, picks_per_row * dims * 4, n, "EXL3 routed output slots");
     }
 }
 

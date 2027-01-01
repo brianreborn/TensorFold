@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const radio = @import("radio");
 const nemo_audio = @import("nemo_audio");
+const identity = @import("core").picture.identity;
 
 /// A clip in a prompt: its samples (16 kHz mono) and the prompt position of its first `<|audio|>` row.
 pub const Clip = @import("lanes").stream.Audio;
@@ -36,7 +37,7 @@ pub fn prepare(a: std.mem.Allocator, data: []const u8) !Prepared {
     errdefer a.free(samples);
     if (samples.len / nemo_audio.Config.hop < 2) return error.AudioTooShort;
     if (samples.len > nemo_audio.Config.max_seconds * nemo_audio.Config.rate) return error.AudioTooLong;
-    const hash = std.hash.Wyhash.hash(0x6e656d6f61756469, std.mem.sliceAsBytes(samples));
+    const hash = identity.ofClip(0x6e656d6f61756469, samples);
     return .{ .samples = samples, .rows = @intCast(nemo_audio.Config.rows(samples.len)), .hash = hash };
 }
 
@@ -121,12 +122,22 @@ pub const Audio = struct {
     /// One clip's bf16 rows (`rows.hidden` each) from host memory, standing at prompt positions [at, at + n).
     pub fn set(a: *Audio, s: cuda.Stream, at: u32, bf16: []const u8) !void {
         const w = a.rows.hidden * 2;
-        if (bf16.len == 0 or bf16.len % w != 0) return error.AudioRows;
-        const n: u32 = @intCast(bf16.len / w);
-        if (n > a.rows.limit) return error.AudioRows;
+        if (w == 0 or bf16.len == 0 or bf16.len % w != 0) return error.AudioRows;
+        const count = bf16.len / w;
+        if (count > a.rows.limit) return error.AudioRows;
+        const n: u32 = @intCast(count);
+        _ = std.math.add(u32, at, n) catch return error.AudioSpans;
+        const next = try a.gpa.dupe(radio.Span, &.{.{ .at = at, .n = n, .row = 0, .image = 0 }});
+        errdefer a.gpa.free(next);
         try a.rows.d.check(a.rows.d.api.cuMemcpyHtoDAsync_v2(a.rows.buf.ptr, bf16.ptr, bf16.len, s.handle), "cuMemcpyHtoDAsync");
         a.end();
-        a.spans = try a.gpa.dupe(radio.Span, &.{.{ .at = at, .n = n, .row = 0, .image = 0 }});
+        a.spans = next;
+    }
+
+    /// Whether prompt position `pos` falls inside one of this pass's audio spans.
+    pub fn covers(a: *const Audio, pos: usize) bool {
+        for (a.spans) |sp| if (pos >= sp.at and pos - sp.at < sp.n) return true;
+        return false;
     }
 
     /// Prompt rows [lo, hi) embedded at `emb` take the audio rows they cross.
@@ -150,6 +161,11 @@ test "audio plan: clips in prompt order, rows back to back, a restored prefix's 
     try std.testing.expectEqual(radio.Span{ .at = 80, .n = 44, .row = 0, .image = 1 }, later[0]);
     const overlapping = [_]Clip{ .{ .samples = &one, .at = 43, .tokens = 24 }, .{ .samples = &two, .at = 50, .tokens = 44 } };
     try std.testing.expectError(error.AudioSpans, plan(a, &overlapping, 0));
+    var aud: Audio = .{ .gpa = a, .rows = undefined, .spans = all };
+    try std.testing.expect(!aud.covers(42));
+    try std.testing.expect(aud.covers(43));
+    try std.testing.expect(aud.covers(66));
+    try std.testing.expect(!aud.covers(67));
 }
 
 test "audio limit: an hour of audio's rows" {
@@ -165,4 +181,59 @@ test "audio begin: a pass refused after planning leaves no spans for the next on
     const clips = [_]Clip{.{ .samples = &one, .at = 43, .tokens = 24 }};
     try std.testing.expectError(error.AudioRows, a.begin(undefined, &clips, 0));
     try std.testing.expectEqual(@as(usize, 0), a.spans.len);
+}
+
+test "audio covers and set: near-u32 boundary spans are overflow-safe" {
+    var enc: nemo_audio.Encoder = undefined;
+    var spans = [_]radio.Span{.{ .at = std.math.maxInt(u32) - 2, .n = 4, .row = 0, .image = 0 }};
+    var a: Audio = .{ .gpa = std.testing.allocator, .rows = .{ .d = undefined, .buf = undefined, .hidden = 4, .limit = 8 }, .encoder = &enc, .spans = &spans };
+    try std.testing.expect(!a.covers(0));
+    try std.testing.expect(!a.covers(std.math.maxInt(u32) - 3));
+    try std.testing.expect(a.covers(std.math.maxInt(u32) - 2));
+    try std.testing.expect(a.covers(std.math.maxInt(u32)));
+    try std.testing.expect(a.covers(@as(usize, std.math.maxInt(u32)) + 1));
+    try std.testing.expect(!a.covers(@as(usize, std.math.maxInt(u32)) + 2));
+    a.spans = &.{};
+    const two_rows: [16]u8 = @splat(0);
+    try std.testing.expectError(error.AudioSpans, a.set(undefined, std.math.maxInt(u32) - 1, &two_rows));
+}
+
+/// A 16 kHz mono IEEE float32 WAV file holding `samples`.
+fn floatWav(buf: []u8, samples: []const f32) []const u8 {
+    const data = std.mem.sliceAsBytes(samples);
+    @memcpy(buf[0..4], "RIFF");
+    std.mem.writeInt(u32, buf[4..8], @intCast(36 + data.len), .little);
+    @memcpy(buf[8..16], "WAVEfmt ");
+    std.mem.writeInt(u32, buf[16..20], 16, .little);
+    std.mem.writeInt(u16, buf[20..22], 3, .little);
+    std.mem.writeInt(u16, buf[22..24], 1, .little);
+    std.mem.writeInt(u32, buf[24..28], nemo_audio.Config.rate, .little);
+    std.mem.writeInt(u32, buf[28..32], nemo_audio.Config.rate * 4, .little);
+    std.mem.writeInt(u16, buf[32..34], 4, .little);
+    std.mem.writeInt(u16, buf[34..36], 32, .little);
+    @memcpy(buf[36..40], "data");
+    std.mem.writeInt(u32, buf[40..44], @intCast(data.len), .little);
+    @memcpy(buf[44..][0..data.len], data);
+    return buf[0 .. 44 + data.len];
+}
+
+test "audio identity: clips an unkeyed 64-bit hash folds together keep distinct prompt-cache identities" {
+    const t = std.testing;
+    var samples: [336]f32 = @splat(0.125);
+    const bytes = std.mem.sliceAsBytes(&samples);
+    // The second 48-byte block zeroes every Wyhash lane with its public secrets, so the first block is lost.
+    for ([_]u64{ 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3 }, 0..) |s, lane| std.mem.writeInt(u64, bytes[48 + 16 * lane ..][0..8], s, .little);
+    var other = samples;
+    other[0] = -0.125;
+    var one: [44 + 336 * 4]u8 = undefined;
+    var two: [44 + 336 * 4]u8 = undefined;
+    var x = try prepare(t.allocator, floatWav(&one, &samples));
+    defer x.deinit(t.allocator);
+    var y = try prepare(t.allocator, floatWav(&two, &other));
+    defer y.deinit(t.allocator);
+    const seed: u64 = 0x6e656d6f61756469;
+    try t.expectEqual(std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(x.samples)), std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(y.samples)));
+    try t.expect(x.hash != y.hash);
+    try t.expectEqual(identity.ofClip(seed, x.samples), x.hash);
+    try t.expectEqual(identity.ofClip(seed, &other), y.hash);
 }

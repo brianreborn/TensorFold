@@ -68,6 +68,7 @@ class ImageSessionFailures(unittest.TestCase):
             image = Path(directory) / "fixture.png"
             image.write_bytes(png())
             output = Path(directory) / "receipt.jsonl"
+            output.write_text("previous receipt\n")
             argv = [sys.executable, str(CLIENT), base, "--image", str(image), "--model", "fixture",
                     "--turns", str(turns), "--out", str(output), "--api-key-env", ENV]
             result = subprocess.run(argv, capture_output=True, text=True, timeout=15,
@@ -93,6 +94,31 @@ class ImageSessionFailures(unittest.TestCase):
         self.assertIsNone(summary["sha256"][-1])
         self.assertEqual(summary["completion_tokens"], 4 if previous else None)
         self.assertEqual(summary["cached_tokens"], 2 if previous else None)
+
+    def test_output_cannot_overwrite_the_input_image(self):
+        original = png()
+        for alias in ("same path", "symlink", "hardlink"):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as directory:
+                image = Path(directory) / "fixture.png"
+                image.write_bytes(original)
+                out = Path(directory) / "receipt.jsonl"
+                try:
+                    if alias == "symlink":
+                        out.symlink_to(image)
+                    elif alias == "hardlink":
+                        out.hardlink_to(image)
+                    else:
+                        out = image
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"{alias} unavailable: {exc}")
+                with server([(200, reply())]) as (base, bodies):
+                    argv = [sys.executable, str(CLIENT), base, "--image", str(image), "--model", "fixture",
+                            "--turns", "1", "--out", str(out)]
+                    result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+                self.assertEqual(image.read_bytes(), original)
+                self.assertEqual(bodies, [])
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("error: --out must not refer to --image", result.stderr)
 
     def test_clean_eof_never_qualifies_a_turn_even_with_usage_or_finish_reason(self):
         for wire in (b"", event({"choices": [{"delta": {"content": KEY}}]}), reply(KEY, done=False),
@@ -129,6 +155,22 @@ class ImageSessionFailures(unittest.TestCase):
             self.assertIsNone(got["completion_tokens"])
             self.assertIsNone(got["cached_tokens"])
             self.assertEqual(got["reply"], "budget reached" if chunks else "")
+
+    def test_compact_done_null_choices_usage_and_null_error_chunks_succeed(self):
+        wire = (event({"error": None, "choices": [{"delta": {"content": "hello"}}]})
+                + event({"choices": None, "usage": {"completion_tokens": 3,
+                                                    "prompt_tokens_details": {"cached_tokens": 2}}})
+                + b"data:[DONE]\n\n")
+        with patch.object(bench_image_session.urllib.request, "urlopen", return_value=io.BytesIO(wire)):
+            got = bench_image_session.turn("http://unused", "fixture", [], 4, 0, None, None)
+        self.assertEqual(got["reply"], "hello")
+        self.assertEqual(got["completion_tokens"], 3)
+        self.assertEqual(got["cached_tokens"], 2)
+
+        with patch.object(bench_image_session.urllib.request, "urlopen",
+                          return_value=io.BytesIO(b"data: null\n\n" + DONE)):
+            with self.assertRaises(RuntimeError):
+                bench_image_session.turn("http://unused", "fixture", [], 4, 0, None, None)
 
 
 if __name__ == "__main__":

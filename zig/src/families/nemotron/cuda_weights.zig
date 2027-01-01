@@ -10,6 +10,7 @@ const draft_ids = @import("draft_ids.zig");
 pub const Source = @import("cuda_source.zig").Source;
 const host4 = core.affine4_host;
 const modelopt = @import("cuda_modelopt.zig");
+const tfq6 = @import("cuda_tfq6.zig");
 const latent = @import("cuda_latent.zig");
 
 pub const QLinear = kern.QLinear;
@@ -28,8 +29,8 @@ pub const Mamba = struct { in_proj: QLinear, out_proj: QLinear, conv_w: u64, con
 pub const Attention = struct { qkv: QLinear, o: QLinear, o_rest: u64 = 0, adapter: ?Adapter = null };
 /// The pocket kernels' neurons (config's pocket): input weights and outputs, [n, D] fp32 each, from the 4-bit codes.
 pub const Pocket = kern.Pocket;
-/// The shared expert's down projection rest in two halves (experts E and E + 1); its learned change reads both.
-pub const MoE = struct { router: u64, bias: u64, experts: Experts, rest: [2]u64 = .{ 0, 0 }, adapter: ?Adapter = null, pocket: ?Pocket = null, latent: ?latent.Latent = null, bolt: ?BoltLatent = null };
+/// rest: the shared expert's down rest in halves (experts E, E + 1). shared: those two where the file has them bf16.
+pub const MoE = struct { router: u64, bias: u64, experts: Experts, shared: ?Experts = null, rest: [2]u64 = .{ 0, 0 }, adapter: ?Adapter = null, pocket: ?Pocket = null, latent: ?latent.Latent = null, bolt: ?BoltLatent = null };
 
 /// LatentMoE's parts (Bolt): latent-width projections around the routed `experts`; `shared` reads full-width rows.
 pub const BoltLatent = struct { fc1: QLinear, fc2: QLinear, shared: Experts };
@@ -61,9 +62,11 @@ pub const Weights = struct {
     draft_coverage: ?draft_ids.Coverage = null, // the draft ids as a set where the draft head and the whole head both draft
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
+    tfq6: ?cuda.tfq6.Tfp6Store = null, // the matrices TFQ v6 shards hold (cuda_tfq6.zig)
 
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
+        if (w.tfq6) |*s| s.deinit();
         for (w.named.items) |n| w.gpa.free(n.name);
         w.buffers.deinit(w.gpa);
         w.named.deinit(w.gpa);
@@ -82,6 +85,7 @@ pub const Loader = struct {
     host: std.ArrayList(u8) = .empty,
     held: std.ArrayList([]align(4) u8) = .empty, // learned projections' made codes, kept until the load's uploads finish
     learned: usize = 0, // projections loaded from a lesson's bf16
+    tfq6_taken: usize = 0, // projections loaded from TFQ v6 shards
 
     pub fn alloc(L: *Loader, name: []const u8, bytes: usize) !u64 {
         try L.w.buffers.ensureUnusedCapacity(L.gpa, 1);
@@ -147,8 +151,12 @@ pub const Loader = struct {
         const k8 = parts[0][0].dim(1);
         for (parts) |pt| {
             if (pt[0].dtype != .u32 or pt[1].dtype != .bf16 or pt[2].dtype != .bf16) return error.UnsupportedQuantization;
+            const rows = pt[0].dim(0);
             if (pt[0].dim(1) != k8 or pt[1].dim(1) * 8 != k8) return error.UnexpectedTensor;
-            n += pt[0].dim(0);
+            // uploads copy each tensor whole, so its bytes must match the rows this scratch is sized for
+            if (pt[1].dim(0) != rows or pt[2].dim(0) != rows or pt[2].dim(1) != pt[1].dim(1)) return error.UnexpectedTensor;
+            if (pt[0].bytes.len != rows * k8 * 4 or pt[1].bytes.len != rows * (k8 / 8) * 2 or pt[2].bytes.len != pt[1].bytes.len) return error.UnexpectedTensor;
+            n += rows;
         }
         const k = k8 * 8;
         const kg = k / 64;
@@ -226,13 +234,13 @@ pub const Loader = struct {
 
     /// A projection of row-stacked parts in the checkpoint's format; a ModelOpt one reads its format from its tensors.
     pub fn dense(L: *Loader, ck: *core.Checkpoint, name: []const u8, prefixes: []const []const u8) !QLinear {
-        if (L.w.config.format == .modelopt) return modelopt.dense(L, ck, name, prefixes);
+        if (L.w.config.format == .modelopt) return try tfq6.take(L, ck, prefixes) orelse modelopt.dense(L, ck, name, prefixes);
         return L.denseRest(ck, name, prefixes, null);
     }
 
     /// `dense`, with `rest` taking a lesson's change when an MLX weight is bf16 (else that is refused).
     fn denseRest(L: *Loader, ck: *core.Checkpoint, name: []const u8, prefixes: []const []const u8, rest_out: ?*u64) !QLinear {
-        if (L.w.config.format == .modelopt) return modelopt.dense(L, ck, name, prefixes);
+        if (L.w.config.format == .modelopt) return try tfq6.take(L, ck, prefixes) orelse modelopt.dense(L, ck, name, prefixes);
         if (rest_out) |out| if (try L.lesson(ck, prefixes[0], "")) |l| {
             out.* = try L.rest(name, l, 0, l.k);
             return .{ .affine4 = try L.tile(name, &.{l.parts}) };
@@ -463,7 +471,13 @@ pub const PendingLoad = @import("cuda_load.zig").Pending;
 pub fn loadMtp(gpa: std.mem.Allocator, io: std.Io, L: *Loader, main: *core.Checkpoint, dir: []const u8, c: Config) !void {
     var ck: core.Checkpoint = .{ .gpa = gpa, .io = io };
     defer core.checkpoint.cache.close(&ck);
-    try ck.add(dir, mtp_file);
+    ck.add(dir, mtp_file) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.log.info("[tensorfold] nemotron: no {s} in checkpoint; MTP head disabled", .{mtp_file});
+            return;
+        },
+        else => return err,
+    };
     try L.src.add(&ck);
     L.w.mtp = .{
         .enorm = try L.raw("mtp.enorm", try ck.get("layers.0.enorm.weight")),

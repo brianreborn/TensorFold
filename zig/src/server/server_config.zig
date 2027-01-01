@@ -37,7 +37,8 @@ pub const Config = struct {
     /// --loop-guard-stop: a guarded reply ends where the guard fires, with a loop error and no answer or calls.
     loop_stop: bool = false,
     tool_think_close: bool = false,
-    responses_strict: bool = false, // --tool-think-close: a required or named call closes thinking in time
+    usage_spec: bool = false, // --usage-spec: usage.spec counters when a reply drafted
+    responses_strict: bool = false, // --responses-strict: a required or named call closes thinking in time
     keep_warm_s: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     /// Seconds of idle past the last request before the engine closes; the next request reloads it (0: never).
     idle_unload_s: i64 = 0,
@@ -53,6 +54,8 @@ pub const Config = struct {
     vision_pdf: bool = false,
     /// --vision-image-cache-mib: MiB of prepared images kept across requests (image_cache.zig); 0: off.
     vision_image_cache_mib: u32 = 0,
+    /// --vision-max-side, --vision-max-pixels and --vision-max-image-bytes (vision_limits_cli.zig).
+    vision_limits: @import("vision_limits_cli.zig").Limits = .{},
     seed_salt: i64 = 0,
     silence_mid: bool = false,
     silence_guard: bool = false,
@@ -70,6 +73,10 @@ pub const Config = struct {
     /// TENSORFOLD_PHASE_METRICS=1: /metrics adds the queue phase's histogram; unset, its families are as before.
     phase_metrics: bool = false,
     cache_why: bool = false, // TF_CACHE_WHY=1: each reply's tensorfold block says why its prompt resumed no further
+    /// TF_PASS_UNOFFERED_TOOLS=1: well-formed unoffered tool envelopes pass through as tool_calls; default 0.
+    pass_unoffered_tools: bool = false,
+    /// TF_SESSION_AUTO_PARK_MS: idle agent sessions park at a turn boundary after this long (0: off, the default).
+    session_auto_park_ms: u32 = 0,
     /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
     spark_stats: bool = false,
     /// Null keeps every reply identical to a server that has no compaction.
@@ -78,6 +85,8 @@ pub const Config = struct {
     compact_keep: ?u32 = null,
     /// Directory of the stored note, or null when notes are not stored.
     compact_memory: ?[]const u8 = null,
+    /// --precog-dir: allowed directory for request-local PCKV splice/capture files (null: off).
+    precog_dir: ?[]const u8 = null,
     /// --slide-graph: the file holding the Sliding Weights fact graph; null keeps the graph in memory.
     slide_graph: ?[]const u8 = null,
     slide_forget: bool = false,
@@ -86,6 +95,9 @@ pub const Config = struct {
     slide_forget_fail: u32 = 0, // a fact a delete fails to check, to test its put-back (0: none; test-hook builds)
     /// --cortheon: Cortheon's program and server-run web research for chat requests; off changes no reply.
     cortheon: bool = false,
+    /// --allow-myelin-install: opt in to POST /v1/myelin/install (disabled by default even with --myelin).
+    allow_myelin_install: bool = false,
+    session_dir: ?[]const u8 = null, // --session-dir: the /v1/sessions routes answer only with it, never under --confidential
     /// BRAVE_SEARCH_API_KEY: Cortheon searches through Brave instead of DuckDuckGo.
     cortheon_search_key: ?[]const u8 = null,
     /// --learn-conversations: /v1/imprint answers; without it each of its routes refuses and names the flag.
@@ -95,12 +107,17 @@ pub const Config = struct {
     confidential: bool = false, // --confidential: Responses are stateless, nothing kept for a later read
     /// --confidential-keep-seconds: the most a request's ``keep_seconds`` may ask (0: the field is refused).
     confidential_keep_seconds: u32 = 0,
+    /// --dsv41-assets, --dsv41-engram-dir and --experimental (cli_dsv41.zig): the engine's start-up inputs as flags
+    dsv41_assets: ?[]const u8 = null,
+    dsv41_engram_dir: ?[]const u8 = null,
+    experimental: ?[]const u8 = null,
     timeouts: http_conn.Timeouts = .{},
     max_connections: u32 = @import("http_admission.zig").default_limit,
     /// --max-connections-per-address, --trusted-proxy: one address's share from three quarters full.
     peering: @import("http_admission.zig").Peering = .{},
     /// --max-inflight, --max-inflight-per-key, --requests-per-second, --request-burst; all zero: no admission.
     admission: @import("request_admission.zig").Limits = .{},
+    queue_depth: ?u32 = null, // --queue-depth: requests past the lanes before 429, in force as max_inflight
     /// The open /health names these after its other keys; empty fields are left out.
     identity: Identity = .{},
     /// The process environment GET /v1/benchmark/manifest reads (revision and the hardware probe); null: none.

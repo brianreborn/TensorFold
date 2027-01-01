@@ -9,8 +9,16 @@ pub fn shardName(buffer: []u8, layer: usize) ![]const u8 {
     return std.fmt.bufPrint(buffer, "moe_L{d:0>2}.tffp5", .{layer});
 }
 
+/// Whether `dir` holds a TFQ5 routed pack.
+pub fn hasPack(io: std.Io, dir: []const u8) bool {
+    var folder = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
+    defer folder.close(io);
+    folder.access(io, "moe_L00.tffp5", .{}) catch return false;
+    return true;
+}
+
 pub fn geometry(c: *const cfg.Config) !void {
-    if (c.experts != experts or c.top_k != top) return error.Qwen4RouterGeometry;
+    return @import("moe_geometry.zig").routerGeometry(c);
 }
 
 pub fn shape(t: anytype, rows: usize, width: usize, kind: arena.Kind) !void {
@@ -35,7 +43,7 @@ pub fn matches(a: std.mem.Allocator, io: std.Io, dir: []const u8, tag: []const u
     };
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
     defer a.free(path);
-    const config_text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return false;
+    const config_text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return false;
     defer a.free(config_text);
     var doc = std.json.parseFromSlice(std.json.Value, a, config_text, .{}) catch return false;
     defer doc.deinit();
@@ -51,7 +59,7 @@ pub fn matches(a: std.mem.Allocator, io: std.Io, dir: []const u8, tag: []const u
 pub fn mlxDense(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
     defer a.free(path);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return false;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return false;
     defer a.free(text);
     return mlxDenseText(a, text);
 }
@@ -110,4 +118,12 @@ test "Qwen4 TFQ5 packs with MLX-quantised dense layers are told apart from Model
     try std.testing.expect(mlxDenseText(a, "{\"quantization_config\":{\"group_size\":32,\"bits\":4,\"mode\":\"affine\"}}"));
     try std.testing.expect(!mlxDenseText(a, "{\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}}"));
     try std.testing.expect(!mlxDenseText(a, "{\"model_type\":\"qwen4_moe\"}"));
+}
+
+/// Include the grouped prompt workspace only on backends that allocate it.
+pub fn residentBytes(comptime G: type, a: std.mem.Allocator, io: std.Io, dir: []const u8, c: anytype, o: anytype, p: *cfg.Problem) !usize {
+    const packed_bytes = try bytes(a, io, dir, c, p);
+    if (!@hasDecl(G, "tfq5ScratchBytes")) return packed_bytes;
+    const rows = try @import("native_admission.zig").maxBatchRows(o);
+    return std.math.add(usize, packed_bytes, try G.tfq5ScratchBytes(c, rows));
 }

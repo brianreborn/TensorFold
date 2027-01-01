@@ -5,6 +5,15 @@ const alloc = @import("allocate.zig");
 const Engine = @import("engine.zig").Engine;
 const depth = @import("depth.zig");
 const ctx = @import("ctx_bucket.zig");
+const blocks = @import("block_pay.zig");
+
+/// Model.pair_drafts: a round whose head drafts go to exactly two readers caps each reader at `most` (0: off).
+pub fn pairCap(most: u32, depths: []i64) void {
+    var readers: usize = 0;
+    for (depths) |d| readers += @intFromBool(d > 0);
+    if (most == 0 or readers != 2) return;
+    for (depths) |*d| d.* = @min(d.*, most);
+}
 
 pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
     const a = e.arena.allocator();
@@ -38,7 +47,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
         const shared = if (e.cfg.shared_drafts > 0) e.cfg.shared_drafts else e.cfg.most_drafts; // Model.shared_drafts
         const chain = if (e.cfg.shared_mtp_cap > 0) e.cfg.shared_mtp_cap else e.cfg.most_drafts; // Model.shared_mtp_cap
         const most = @min(cap, shared, chain, e.cfg.most_drafts, if (limits) |l| l.depths[i] else e.cfg.most_drafts, @as(u32, @intCast(@max(0, s.draftRoom() - 1))));
-        if (most == 0) continue;
+        if (most == 0 or !blocks.worthwhile(e, s, s.draftRoom())) continue;
         head.* = true;
         const cached = s.draft_chances.items;
         // a legacy cap prices by the rule's rates; a cut never starts the tail, so the measured prefix prices the rest
@@ -64,14 +73,18 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     const bucket = ctx.of(@intCast(ctx_sum / live));
     const paired = e.rule.sharedPriceAt(live, bucket, sampled);
     const counts = if (paired) |p|
-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) })
+        try alloc.allocateDrafts(a, fixed, probs, e.cfg.verifyCosts(live), if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) })
     else
-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMsAt(@intCast(live), bucket, sampled), e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMsAt(live, bucket, sampled), .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) });
+        try alloc.allocateDrafts(a, fixed, probs, e.cfg.verifyCosts(live), e.rule.overheadMsAt(@intCast(live), bucket, sampled), e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMsAt(live, bucket, sampled) + e.rule.k.verify_row_ms * @as(f64, @floatFromInt(ctx_sum / live)), .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) });
     for (heads, out) |i, *budget| {
         budget.* = if (neural[i]) counts[i] else 0;
     }
+    if (e.cfg.shared_most > 0 and limits == null and !blocks.pay(e, plans, fixed, probs, neural, counts)) @memset(out, 0);
     if (limits) |l| {
         if (e.cfg.granted_depth) {
+            if (e.rule.k.keep_probes and e.rule.plain_guard) for (l.who, heads, out) |w, i, *budget| if (neural[i] and w.granted == 0) {
+                budget.* = @intCast(probs[i].len);
+            };
             try payReserved(e, l.who, probs, heads, sampled, bucket, out);
         } else if (e.rule.k.hold_costs.len > 0) try payPass(e, l.who, probs, heads, sampled, out);
     }
@@ -92,7 +105,10 @@ fn costLimits(e: *Engine, plans: []const win.Plan, heads: []const usize, sampled
     if (!e.cfg.granted_depth and !e.cfg.limit_shared_drafts) return null;
     const a = e.arena.allocator();
     const who = try a.alloc(depth.Who, heads.len);
-    for (heads, who) |i, *w| w.* = win.who(plans[i].stream);
+    for (heads, who) |i, *w| {
+        w.* = win.who(plans[i].stream);
+        w.streams = plans.len;
+    }
     const probe: depth.Probe = .{ .ptr = e, .copy = noCopy };
     const bucket = ctx.ofPlans(plans);
     if (e.cfg.granted_depth) {
@@ -131,10 +147,11 @@ pub fn markTrimmed(who: depth.Who, kept: usize, offered: usize) void {
     const st = &(who.state.* orelse return);
     if (st.depth_rounds == 0) return;
     const end = @min(offered, st.seen.len);
+    if (kept >= end) return; // a grant past the stream's seen table (prior shorter than the drafts) marks nothing
     for (kept..end) |j| st.seen[j] = st.depth_rounds;
 }
 
-/// Price only reserved holds; a historical zero-grant probe survives only if it received fresh rows.
+/// Price only reserved holds; a zero-grant probe survives if it received fresh rows, or by `keep_probes`.
 fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads: []const usize, sampled: bool, bucket: u8, out: []i64) !void {
     depth.Rule.capPass(out, e.rule.batch_rows);
     if (e.rule.k.hold_costs.len == 0) return;
@@ -362,4 +379,49 @@ test "tailRate: unobserved tail scales from last fresh depth without mutating pr
     try r.observeDepth(w, 3, 3);
     const updated = 1.0 - (1.0 - (try r.rates(w))[2]) * (1.0 - prior[3]) / (1.0 - prior[2]);
     try std.testing.expectApproxEqAbs(updated, try tailRate(&r, w, 3), 1e-12);
+}
+
+test "markTrimmed: a grant past the stream's seen table marks nothing" {
+    const a = std.testing.allocator;
+    const empty: @import("table.zig").Table = .{};
+    const prior = [_]f64{ 0.85, 0.75 };
+    var r: depth.Rule = .{
+        .gpa = a,
+        .prior = &prior,
+        .most_drafts = 2,
+        .family_costs = &empty,
+        .shared_costs = &empty,
+        .mtp_step_ms = 0,
+        .plain_guard = false,
+        .node_probabilities = true,
+        .batch_rows = 32,
+    };
+    defer r.deinit();
+    var st: ?depth.State = null;
+    defer if (st) |*s| s.deinit(a);
+    const w: depth.Who = .{ .state = &st, .draft_room = 100, .finished = false, .forced = false };
+    try r.observeDepth(w, 2, 2);
+    const before = st.?.seen[0..2].*;
+    markTrimmed(w, 3, 7);
+    try std.testing.expectEqualSlices(u64, &before, st.?.seen);
+}
+
+test "shared draft prices: the pair cap takes rounds of exactly two drafting readers only" {
+    const Case = struct { most: u32, in: []const i64, want: []const i64 };
+    const cases = [_]Case{
+        .{ .most = 3, .in = &.{ 7, 7 }, .want = &.{ 3, 3 } },
+        .{ .most = 3, .in = &.{ 2, 7 }, .want = &.{ 2, 3 } },
+        .{ .most = 3, .in = &.{ 7, 0, 5 }, .want = &.{ 3, 0, 3 } },
+        .{ .most = 3, .in = &.{7}, .want = &.{7} },
+        .{ .most = 3, .in = &.{ 7, 0 }, .want = &.{ 7, 0 } },
+        .{ .most = 3, .in = &.{ 7, 7, 7 }, .want = &.{ 7, 7, 7 } },
+        .{ .most = 3, .in = &.{ 7, 7, 7, 7 }, .want = &.{ 7, 7, 7, 7 } },
+        .{ .most = 0, .in = &.{ 7, 7 }, .want = &.{ 7, 7 } },
+    };
+    for (cases) |c| {
+        var depths: [4]i64 = undefined;
+        @memcpy(depths[0..c.in.len], c.in);
+        pairCap(c.most, depths[0..c.in.len]);
+        try std.testing.expectEqualSlices(i64, c.want, depths[0..c.in.len]);
+    }
 }

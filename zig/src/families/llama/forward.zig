@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const lanes = @import("lanes");
 const cfg = @import("config.zig");
+const looped = @import("looped.zig");
 const st = @import("state.zig");
 const wts = @import("weights.zig");
 const tfq5_metal = @import("../../core/tfq5_metal.zig");
@@ -10,6 +11,7 @@ const rows = @import("../../core/row_projection.zig");
 const affine_mm = @import("../../core/affine_mm.zig");
 const mv = @import("../../core/bf16_matvec.zig");
 const Model = @import("model.zig").Model;
+const loop = @import("../../core/loop_order.zig");
 const Glue = @import("model.zig").Glue;
 
 /// The glue kernels' constants (glue.metal's ll_args).
@@ -29,6 +31,7 @@ const Enc = struct {
     e: mtl.ComputeEncoder,
     m: *const Model,
     s: *st.Scratch,
+    row_prompt: bool = false,
 
     fn glue(x: Enc, g: Glue, args: anytype, bufs: []const B, grid: [3]usize, group: [3]usize, groups: bool) void {
         x.e.setPipeline(x.m.pipe(g));
@@ -93,12 +96,13 @@ const Enc = struct {
                 .four => .matvec_1_o4,
                 .eight => .matvec_1_o8,
             } else if (n_rows <= 2) .matvec_2 else if (n_rows <= 4) .matvec_4 else if (n_rows <= 8) .matvec_8 else if (n_rows <= 16) .matvec_16 else .matvec_32;
-            e.setPipeline(x.m.pipe(variant));
+            const pair = x.row_prompt and n_rows == 16 and looped.pairedProjection(d.k, d.n);
+            e.setPipeline(x.m.pipe(if (pair) .matvec_16_o2 else variant));
             e.setBuffer(in, 0, 0);
             e.setBuffer(d.buf, d.off, 1);
             e.setValue(MArgs{ .rows = @intCast(n_rows), .n = @intCast(d.n), .k = @intCast(d.k), .ldy = @intCast(ldy) }, 2);
             e.setBuffer(out, out_off, 3);
-            e.dispatchGroups(mtl.Size.of(mv.groups(d.n, mv.forRows(n_rows, x.m.matvec_outputs)), 1, 1), mtl.Size.of(256, 1, 1));
+            e.dispatchGroups(mtl.Size.of(mv.groups(d.n, if (pair) .two else mv.forRows(n_rows, x.m.matvec_outputs)), 1, 1), mtl.Size.of(256, 1, 1));
             return;
         }
         x.gemmOn(d, in, out, out_off, n_rows, ldy);
@@ -152,7 +156,7 @@ const Enc = struct {
         const M: usize = n_rows;
         const tn = (d.n + 127) / 128;
         const tm = (M + 63) / 64;
-        e.setPipeline(x.m.gemm[@intFromBool(M % 64 == 0)][@intFromBool(d.n % 128 == 0)]);
+        e.setPipeline(x.m.gemm.?[@intFromBool(M % 64 == 0)][@intFromBool(d.n % 128 == 0)]);
         e.setBuffer(in, 0, 0);
         e.setBuffer(d.buf, d.off, 1);
         var p: [16]i32 = @splat(0);
@@ -191,6 +195,8 @@ pub const Timing = struct { encode: f64 = 0, gpu: f64 = 0 };
 /// A stream's rows in a forward: the next `rows` of ids at positions cache.len.., its keys and values into its cache.
 pub const Segment = struct { cache: *st.Cache, rows: usize };
 
+const SingleLayerSegment = struct { cache: *st.SingleLayerCache, rows: usize };
+
 /// One stream's `ids` at positions cache.len.. (len unmoved).
 pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, out: Out) !void {
     return runShared(m, s, &.{.{ .cache = cache, .rows = ids.len }}, ids, out);
@@ -198,12 +204,78 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
 
 /// Several streams' rows in one forward, each segment's attention over its own cache: every row keeps its solo bits.
 pub fn runShared(m: *const Model, s: *st.Scratch, segments: []const Segment, ids: []const u32, out: Out) !void {
-    return runImpl(m, s, segments, ids, out, false);
+    return runImpl(m, s, segments, ids, out, false, .none);
 }
 
-/// Qwen3 prompt-only pooling: the final normalized last row in s.x, without an output projection.
-pub fn runHidden(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32) !void {
-    return runImpl(m, s, &.{.{ .cache = cache, .rows = ids.len }}, ids, .{}, true);
+const Prompt = enum { none, intermediate, last };
+
+/// A row prompt's intermediate chunks only populate KV. Even a reuse mark stores no logits.
+pub fn runPrompt(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, last: bool) !void {
+    const mode: Prompt = if (!m.config.row_prompts) .none else if (last) .last else .intermediate;
+    const segments = [_]Segment{.{ .cache = cache, .rows = ids.len }};
+    return runImpl(m, s, &segments, ids, .{}, false, mode);
+}
+
+/// Qwen3 single-chunk prompt-only pooling: the final normalized last row in s.x, using O(1) single-layer KV.
+pub fn runHidden(m: *const Model, s: *st.Scratch, cache: *st.SingleLayerCache, ids: []const u32) !void {
+    const segments = [_]SingleLayerSegment{.{ .cache = cache, .rows = ids.len }};
+    return runImpl(m, s, &segments, ids, .{}, true, .none);
+}
+
+/// Qwen3 multi-chunk prompt-only pooling: layer-major pass sharing one KV layer across all layers, last row in small.x.
+pub fn runHiddenLayerMajor(m: *const Model, small: *st.Scratch, prompt: *st.Scratch, cache: *st.SingleLayerCache, hidden_buf: mtl.Buffer, ids: []const u32) !void {
+    const c = &m.config;
+    if (ids.len == 0 or ids.len > cache.capacity) return error.LlamaContextFull;
+    if (c.loops != 1) return error.LlamaLoopedHidden;
+    for (ids) |id| if (id >= c.vocab) return error.InvalidLlamaToken;
+    const h = c.hidden;
+    const W = m.weights;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    var at: usize = 0;
+    while (at < ids.len) {
+        const n = @min(st.prompt_rows, ids.len - at);
+        const sc = if (n <= st.batch_rows) small else prompt;
+        @memcpy(sc.ids.slice(u32, n), ids[at..][0..n]);
+        const cb = m.queue.commandBuffer();
+        const x = Enc{ .e = cb.compute(.serial), .m = m, .s = sc };
+        embedTo(x, b(sc.ids), bo(hidden_buf, at * h * 2), n);
+        x.e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("llama hidden embed: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        at += n;
+    }
+    const cb = m.queue.commandBuffer();
+    const enc = cb.compute(.serial);
+    for (W.layers, 0..) |l, i| {
+        cache.len = 0;
+        var pos: usize = 0;
+        while (pos < ids.len) {
+            const n = @min(st.prompt_rows, ids.len - pos);
+            const sc = if (n <= st.batch_rows) small else prompt;
+            const resid = bo(hidden_buf, pos * h * 2);
+            const x = Enc{ .e = enc, .m = m, .s = sc };
+            const normed = Args{ .rows = @intCast(n), .width = @intCast(h), .eps = c.eps };
+            x.glue(.norm, normed, &.{ resid, t(l.input_norm), A, b(sc.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+            const segments = [_]SingleLayerSegment{.{ .cache = cache, .rows = n }};
+            try layer(x, &segments, l, i, n, true, null, resid);
+            cache.len += n;
+            pos += n;
+        }
+    }
+    const x_end = Enc{ .e = enc, .m = m, .s = small };
+    x_end.glue(.norm, Args{ .rows = 1, .width = @intCast(h), .eps = c.eps }, &.{ bo(hidden_buf, (ids.len - 1) * h * 2), t(W.norm), A, b(small.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
+    enc.end();
+    cb.commit();
+    cb.wait();
+    if (cb.failure()) |msg| {
+        std.log.err("llama hidden forward: {s}", .{msg});
+        return error.GpuFailed;
+    }
 }
 
 /// Partial forward through layer `layer_sem`, copying BF16 residuals at `layer_lex` and `layer_sem` (synced).
@@ -221,7 +293,7 @@ pub fn runPartial(
     const c = &m.config;
     if (n == 0 or n > s.rows) return error.LlamaRowsExceeded;
     if (cache.len + n > cache.capacity) return error.LlamaContextFull;
-    if (layer_lex > layer_sem or layer_sem >= m.weights.layers.len) return error.InvalidLayerTap;
+    if (layer_lex > layer_sem or layer_sem >= m.weights.layers.len or c.loops != 1) return error.InvalidLayerTap;
     for (ids) |id| if (id >= c.vocab) return error.InvalidLlamaToken;
     @memcpy(s.ids.slice(u32, n), ids);
 
@@ -241,7 +313,7 @@ pub fn runPartial(
     var i: usize = 0;
     while (i <= layer_sem) : (i += 1) {
         const next_norm: ?wts.Tensor = if (i < layer_sem) W.layers[i + 1].input_norm else null;
-        try layer(x, &segments, W.layers[i], i, n, false, next_norm);
+        try layer(x, &segments, W.layers[i], i, n, false, next_norm, b(x.s.resid));
         if (i == layer_lex and layer_lex < layer_sem) {
             // Strict wait before CPU memcpy from shared `s.resid` -> zero GPU race!
             x.e.end();
@@ -270,14 +342,16 @@ pub fn runPartial(
     }
 }
 
-fn runImpl(m: *const Model, s: *st.Scratch, segments: []const Segment, ids: []const u32, out: Out, comptime hidden_only: bool) !void {
+fn runImpl(m: *const Model, s: *st.Scratch, segments: anytype, ids: []const u32, out: Out, comptime hidden_only: bool, prompt: Prompt) !void {
     const n = ids.len;
     const c = &m.config;
     if (n == 0 or n > s.rows or (out.all and n > st.batch_rows) or (!out.all and segments.len != 1)) return error.LlamaRowsExceeded;
+    if (hidden_only and c.loops != 1) return error.LlamaLoopedHidden; // the last pass's rows are not in s.x
     var total: usize = 0;
     for (segments) |seg| {
         if (seg.rows == 0 or seg.cache.len + seg.rows > seg.cache.capacity) return error.LlamaContextFull;
-        if (segments.len > 1 and seg.rows > st.window_rows) return error.LlamaRowsExceeded;
+        // row prompts have no tensor-unit GEMM or prompt attention: every forward is decode windows
+        if ((segments.len > 1 or c.row_prompts) and seg.rows > st.window_rows) return error.LlamaRowsExceeded;
         total += seg.rows;
     }
     if (total != n) return error.InvalidLlamaSegments;
@@ -292,19 +366,35 @@ fn runImpl(m: *const Model, s: *st.Scratch, segments: []const Segment, ids: []co
     defer pool.pop();
     const t0 = if (out.timing != null) seconds() else 0;
     const cb = m.queue.commandBuffer();
-    const x = Enc{ .e = cb.compute(.serial), .m = m, .s = s };
+    var x = Enc{ .e = cb.compute(.serial), .m = m, .s = s, .row_prompt = prompt != .none };
     const W = m.weights;
     embed(x, out.ids orelse b(s.ids), n);
     const normed = Args{ .rows = nr, .width = @intCast(h), .eps = c.eps };
     x.glue(.norm, normed, &.{ b(s.resid), t(W.layers[0].input_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-    for (W.layers, 0..) |l, i| try layer(x, segments, l, i, n, hidden_only, if (i + 1 < W.layers.len) W.layers[i + 1].input_norm else null);
+    // a looped stack's later passes: s.x and s.resid trade buffers, so the normed pass output is the next residual
+    var swapped = s.*;
+    std.mem.swap(mtl.Buffer, &swapped.resid, &swapped.x);
+    const order = try loop.Order.init(c.layers, 0, c.layers, c.loops);
+    for (0..order.len) |slot| {
+        const v = order.at(slot);
+        if (v.repeat_start) {
+            x.s = if (v.pass % 2 == 1) &swapped else s;
+            x.glue(.norm, normed, &.{ b(x.s.resid), t(W.layers[v.layer].input_norm), A, b(x.s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+        }
+        // the add closing a pass norms by the model's norm: the next pass's input, or the head's rows
+        const next: ?wts.Tensor = if (slot + 1 == order.len) null else if (order.at(slot + 1).repeat_start) W.norm else W.layers[order.at(slot + 1).layer].input_norm;
+        try layer(x, segments, W.layers[v.layer], slot, n, hidden_only, next, b(x.s.resid));
+    }
+    const r = x.s.resid; // the normed rows go to x.s.x: s.x may be r's buffer
     if (out.all) {
-        x.glue(.norm, normed, &.{ b(s.resid), t(W.norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-        x.dense(W.head, s.x, s.logits_all, 0, n, c.vocab);
-    } else {
-        x.glue(.norm, normed, &.{ bo(s.resid, (n - 1) * h * 2), t(W.norm), A, b(s.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
-        if (!hidden_only) x.dense(W.head, s.x, segments[0].cache.logits, 0, 1, c.vocab);
-        if (out.draw) |d| pick(x, segments[0].cache.logits, d);
+        x.glue(.norm, normed, &.{ b(r), t(W.norm), A, b(x.s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+        x.dense(W.head, x.s.x, s.logits_all, 0, n, c.vocab);
+    } else if (prompt != .intermediate) {
+        x.glue(.norm, normed, &.{ bo(r, (n - 1) * h * 2), t(W.norm), A, b(x.s.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
+        if (!hidden_only) {
+            x.dense(W.head, x.s.x, segments[0].cache.logits, 0, 1, c.vocab);
+            if (out.draw) |d| pick(x, segments[0].cache.logits, d);
+        }
     }
     x.e.end();
     if (out.timing) |tm| tm.encode += seconds() - t0;
@@ -365,18 +455,22 @@ fn pick(x: Enc, logits: mtl.Buffer, d: Draw) void {
 
 /// The embedding rows of the `n` token ids at `ids` into the residual: the bf16 table's, or MLX's dequantized ones.
 fn embed(x: Enc, ids: B, n: usize) void {
+    embedTo(x, ids, b(x.s.resid), n);
+}
+
+fn embedTo(x: Enc, ids: B, dst: B, n: usize) void {
     const E = x.m.weights.embed;
     const h = x.m.config.hidden;
     const t3: [3]usize = .{ 256, 1, 1 };
     if (E.affine) |a| {
         const args = EArgs{ .rows = @intCast(n), .width = @intCast(h), .bits = a.bits, .group = @intCast(a.group) };
-        return x.glue(.embed_affine, args, &.{ ids, bo(a.w, a.w_off), bo(a.scales, a.s_off), bo(a.biases, a.b_off), A, b(x.s.resid) }, .{ h, n, 1 }, t3, false);
+        return x.glue(.embed_affine, args, &.{ ids, bo(a.w, a.w_off), bo(a.scales, a.s_off), bo(a.biases, a.b_off), A, dst }, .{ h, n, 1 }, t3, false);
     }
-    x.glue(.embed, Args{ .rows = @intCast(n), .width = @intCast(h) }, &.{ ids, bo(E.buf, E.off), A, b(x.s.resid) }, .{ h, n, 1 }, t3, false);
+    x.glue(.embed, Args{ .rows = @intCast(n), .width = @intCast(h) }, &.{ ids, bo(E.buf, E.off), A, dst }, .{ h, n, 1 }, t3, false);
 }
 
 /// Layer `i` on every segment's rows (s.x their input norm); its last add norms the residual by `next`.
-fn layer(x: Enc, segments: []const Segment, l: wts.Layer, i: usize, n: usize, comptime head_norm: bool, next: ?wts.Tensor) !void {
+fn layer(x: Enc, segments: anytype, l: wts.Layer, i: usize, n: usize, comptime head_norm: bool, next: ?wts.Tensor, resid: B) !void {
     const s = x.s;
     const c = &x.m.config;
     const h = c.hidden;
@@ -409,7 +503,7 @@ fn layer(x: Enc, segments: []const Segment, l: wts.Layer, i: usize, n: usize, co
         base += seg.rows;
     }
     x.dense(l.attn.o, s.att, s.y, 0, n, h);
-    x.glue(.add_norm, normed, &.{ b(s.resid), b(s.y), t(l.post_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+    x.glue(.add_norm, normed, &.{ resid, b(s.y), t(l.post_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
     if (l.mlp.gate.int4 != null and n <= st.batch_rows) {
         x.q4Rows(&.{ l.mlp.gate, l.mlp.up }, s.x, s.gu, 0, n, 2 * c.intermediate);
     } else {
@@ -419,12 +513,12 @@ fn layer(x: Enc, segments: []const Segment, l: wts.Layer, i: usize, n: usize, co
     x.glue(.silu_gu, Args{ .rows = nr, .width = @intCast(c.intermediate) }, &.{ b(s.gu), A, b(s.act) }, .{ c.intermediate, n, 1 }, .{ 256, 1, 1 }, false);
     x.dense(l.mlp.down, s.act, s.y, 0, n, h);
     if (next) |w| {
-        x.glue(.add_norm, normed, &.{ b(s.resid), b(s.y), t(w), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-    } else x.glue(.add, Args{ .rows = nr, .width = @intCast(h) }, &.{ b(s.resid), b(s.y), A }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);
+        x.glue(.add_norm, normed, &.{ resid, b(s.y), t(w), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+    } else x.glue(.add, Args{ .rows = nr, .width = @intCast(h) }, &.{ resid, b(s.y), A }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);
 }
 
 /// One stream's scratch rows base..: q and k rotated, k and v into its cache at their positions, attention to s.att.
-fn attention(x: Enc, cache: *st.Cache, i: usize, base: usize, n: usize) !void {
+fn attention(x: Enc, cache: anytype, i: usize, base: usize, n: usize) !void {
     const s = x.s;
     const c = &x.m.config;
     const start = cache.len;
@@ -438,7 +532,7 @@ fn attention(x: Enc, cache: *st.Cache, i: usize, base: usize, n: usize) !void {
     x.glue(.prep, pa, &.{ bo(s.q, base * c.qkvWidth() * 2), b(x.m.inv), A, qn, keys, values }, .{ c.heads + c.kv_heads, n, 1 }, .{ 32, 1, 1 }, true);
     const e = x.e;
     if (n > st.window_rows) { // a prompt chunk: 32 rows of a head a tile, over every key the rows see
-        e.setPipeline(x.m.prompt_attn);
+        e.setPipeline(x.m.prompt_attn.?);
         for ([_]B{ qn, keys, values, o }, 0..) |r, slot| e.setBuffer(r.buf, r.off, slot);
         e.setValue([2]i32{ @intCast(n), @intCast(start) }, 4);
         e.dispatchGroups(mtl.Size.of((n + 31) / 32, c.heads, 1), mtl.Size.of(cfg.head_dim / 64 * 32, 1, 1));

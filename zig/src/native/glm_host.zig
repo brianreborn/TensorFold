@@ -2,11 +2,12 @@
 const std = @import("std");
 const mtl = @import("metal");
 const api = @import("engine_api");
+const vision_bridge = api.vision_bridge;
 const tf = @import("tensorfold");
 const lanes = tf.lanes;
 const glm = tf.glm;
 const ge = glm.engine;
-const glm_disk = @import("glm_disk.zig");
+pub const glm_disk = @import("glm_disk.zig");
 const cache_fit = @import("cache_fit.zig");
 const order = @import("glm_order.zig");
 const Allocator = std.mem.Allocator;
@@ -53,10 +54,19 @@ fn startupWarmRequested() !bool {
 }
 
 /// Streams fitting beside the weights under the load limit, at most `want` (`fixed`: all or none); pooled: KDA only.
-fn fit(eng: *const ge.Engine, want: u32, fixed: bool, pool_tokens: ?u32) !u32 {
+pub fn fit(eng: *const ge.Engine, want: u32, fixed: bool, pool_tokens: ?u32) !u32 {
     const per = glm.state.stateBytes(&eng.c, if (glm.pool.on(eng)) 0 else eng.s.cap, true) + 64 * 1024 + glm.metal_dflash_load.streamBytes(eng);
-    const used = eng.w.bytes + eng.arena.bytes + glm.vision.heldBytes(eng.vision) + glm.metal_dflash_load.heldBytes(eng);
+    const f32_fixed: usize = if (eng.c.isF32())
+        2 * @as(usize, glm.state.max_rows) * eng.c.hidden * 4 + @as(usize, eng.c.hidden) * 4 + 3 * glm.state.max_rows * 4 + 64 * 4
+    else
+        0;
+    const used = eng.w.bytes + eng.arena.bytes + glm.vision.heldBytes(eng.vision) + glm.metal_dflash_load.heldBytes(eng) + f32_fixed;
     const limit = eng.limit.bytes;
+    if (eng.c.isF32() and used > limit) {
+        var buf: [320]u8 = undefined;
+        std.log.err("glm: {s}", .{glm.pool_size.fitProblem(&buf, @max(want, 1), eng.s.cap, limit, eng.limit.source(), 0, pool_tokens)});
+        return error.OverMemoryLimit;
+    }
     const room: u64 = if (limit > used) (limit - used) / per else 0;
     const n: u32 = @intCast(@min(@as(u64, @max(want, 1)), 1 + room));
     if (n < want and fixed) {
@@ -71,11 +81,27 @@ fn fit(eng: *const ge.Engine, want: u32, fixed: bool, pool_tokens: ?u32) !u32 {
 const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 1, .planned = true, .min_prompt = 0 };
 
 /// Kept prompt states' room: --prompt-cache-gib, else 16 GiB, inside what the load limit read at load leaves.
-fn cacheBudget(eng: *const ge.Engine, gib: ?f64) u64 {
+pub fn cacheBudget(eng: *const ge.Engine, gib: ?f64) u64 {
     const want: u64 = @intFromFloat((gib orelse 16) * (1 << 30));
     const used = eng.w.bytes + eng.arena.bytes + glm.vision.heldBytes(eng.vision) + glm.metal_dflash_load.heldBytes(eng);
     const limit = eng.limit.bytes;
     return if (limit > used) @min(want, limit - used) else 0;
+}
+
+/// Draft KV capacity and dtype reported to the server: DFlash2 stays bf16, built-in MTP matches activation dtype.
+pub fn draftKv(eng: *const ge.Engine) ?api.DraftKv {
+    if (eng.dflash) |d| {
+        const c = d.model.backend.config;
+        return .{ .bytes = @as(usize, c.layers) * (c.window + 16) * c.kvWidth() * 4, .dtype = .bf16 };
+    }
+    if (eng.hasMtp()) {
+        return .{
+            .bytes = @as(usize, eng.s.cap) * eng.c.kv_lora * eng.c.actBytes(),
+            .dtype = if (eng.c.isF32()) .f32 else .bf16,
+            .scope = .stream_limit,
+        };
+    }
+    return null;
 }
 
 /// The host's memory counts: `cache_fit.hostMemory` with this engine's configured load limit.
@@ -92,13 +118,13 @@ fn learnedStates(gpa: Allocator, io: std.Io, dir: []const u8, eng: *const ge.Eng
 }
 
 /// A GLM-5.3-Flash checkpoint served: `window` tokens of cache a stream, warmed first (the pair: `speed_up`).
-pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: ?[]const u8, streams: u32, fixed: bool, cache_gib: ?f64, decode_share: ?f64, learn: ?Learn, vision: ?api.VisionOpen, drafter: ?[]const u8, drafter_name: ?[]const u8, drafter_bits: u8) !*Host {
+pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: ?[]const u8, streams: u32, fixed: bool, cache_gib: ?f64, decode_share: ?f64, learn: ?Learn, vision: ?api.VisionOpen, drafter: ?[]const u8, drafter_name: ?[]const u8, drafter_bits: u8, allow_mtp: bool) !*Host {
     const startup_warm = try startupWarmRequested();
     // a prompt's tower rows and images: the images' budget, and every video's frame groups beside it
     const limits: ?glm.vision.Limits = if (vision) |v| .{ .image_tokens = v.image_tokens + v.video_tokens, .max_images = v.max_images + v.max_videos * ((v.max_frames + 1) / 2) } else null;
     const pool_tokens = try glm.pool_size.fromEnv();
     try glm.pool_size.needsPool(pool_tokens, speed_up != null);
-    const eng = try ge.Engine.loadWith(gpa, io, dir, glm.pool_size.cacheTokens(window, pool_tokens), speed_up, learn != null, limits, true, pool_tokens, drafter != null);
+    const eng = try ge.Engine.loadWith(gpa, io, dir, glm.pool_size.cacheTokens(window, pool_tokens), speed_up, learn != null, limits, true, pool_tokens, drafter != null, allow_mtp);
     errdefer eng.deinit();
     if (drafter) |d| try glm.metal_dflash_load.load(gpa, io, eng, d, drafter_bits); // freed with the engine
     var toks: [96]u32 = undefined;
@@ -150,10 +176,7 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
         }
     }
     // sampled draws and structured output on one Mac (the pair refuses them per request)
-    const draft_kv: ?api.DraftKv = if (eng.dflash) |d| blk: {
-        const c = d.model.backend.config;
-        break :blk .{ .bytes = @as(usize, c.layers) * (c.window + 16) * c.kvWidth() * 4, .dtype = .bf16 };
-    } else if (eng.hasMtp()) .{ .bytes = @as(usize, eng.s.cap) * eng.c.kv_lora * 2, .dtype = .bf16, .scope = .stream_limit } else null;
+    const draft_kv = draftKv(eng);
     h.host = api.LaneHost.init(gpa, io, &h.core, .{ .benchmark_ranks = if (eng.ep != null) 2 else 1, .benchmark_group = if (eng.ep) |p| p.benchmark_group else null, .name = "glm-zig", .draft_kv = draft_kv, .lanes = n, .context_window = serves, .prefill_step = eng.chunk_rows, .decode_share = decode_share, .greedy_only = eng.ep != null, .structures = glm.slot_masks.supported(eng.ep != null), .draft_sources = .{ .drafter = if (drafter) |d| .{ .kind = "DFlash2", .name = drafter_name orelse d } else null }, .admit = if (h.slots.pool != null) .{ .ctx = &h.back, .fits = glm.backend.Backend.fits } else null, .vision = offer });
     h.host.memory = .{ .ctx = h, .read = readMemory };
     // a reply that ends soon goes first beside a long prompt; the pair and a share someone set keep main's order
@@ -169,6 +192,7 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
         h.slots.expire = .{ .ctx = h, .f = expireSnap }; // invalidate now, reclaim after restore borrowers release
         h.slots.borrowed = .{ .ctx = h, .f = borrowedState }; // an outstanding lookup spares its state's rows
     }
+    @import("planned_warm.zig").enable(&h.host);
     errdefer if (h.cache) |*store| store.deinit();
     if (learn) |l| if (l.conversations) {
         if (eng.ep != null) return error.LearnConversationsOnPair;
@@ -235,32 +259,15 @@ fn borrowedState(ctx: *anyopaque, saved: *anyopaque) bool {
 /// Info.vision's prepare: an image's bytes to the tower's patches (families/glm/image.zig), on the HTTP thread.
 fn prepareImage(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
     const h: *Host = @ptrCast(@alignCast(ctx));
-    const p = try glm.image.prepare(h.wall.io, a, bytes, h.eng.vision.?.c, max_tokens);
-    return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+    return vision_bridge.preparedImage(try glm.image.prepare(h.wall.io, a, bytes, h.eng.vision.?.c, max_tokens));
 }
 
 /// Info.vision's video offer: a decoded video's frames to the tower's frame groups (glm/video.zig), on the HTTP thread.
 fn prepareVideo(ctx: *anyopaque, a: Allocator, src: api.VideoSource, max_tokens: u32, max_frames: u32) anyerror!api.PreparedVideo {
     const h: *Host = @ptrCast(@alignCast(ctx));
-    const Adapter = struct {
-        src: api.VideoSource,
-        fn decode(c: *anyopaque, indices: []const u32, sink: *glm.video.Sink) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(c));
-            const into = struct {
-                fn take(s: *anyopaque, k: usize, rgb: []const u8, w: u32, hh: u32, stride: usize) anyerror!void {
-                    const g: *glm.video.Sink = @ptrCast(@alignCast(s));
-                    try g.take(k, rgb, w, hh, stride);
-                }
-            }.take;
-            try self.src.decode(self.src.ctx, indices, .{ .ctx = sink, .take = into });
-        }
-    };
-    var ad: Adapter = .{ .src = src };
-    const s: glm.video.Source = .{ .frames = src.frames, .rate_num = src.rate_num, .rate_den = src.rate_den, .width = src.width, .height = src.height, .ctx = &ad, .decode = Adapter.decode };
-    const p = try glm.video.prepare(a, s, h.eng.vision.?.c, max_tokens, max_frames);
-    const groups = try a.alloc(api.PreparedImage, p.groups.len);
-    for (groups, p.groups) |*g, q| g.* = .{ .pixels = q.pixels, .gh = q.gh, .gw = q.gw, .tokens = q.tokens, .hash = q.hash };
-    return .{ .groups = groups, .times = p.times };
+    var ad: vision_bridge.VideoAdapter(glm.video.Sink, glm.video.Source) = .{ .src = src };
+    const p = try glm.video.prepare(a, ad.source(), h.eng.vision.?.c, max_tokens, max_frames);
+    return .{ .groups = try vision_bridge.preparedGroups(a, p.groups), .times = p.times };
 }
 
 fn follow(h: *Host) void {

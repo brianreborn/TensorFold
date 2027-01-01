@@ -14,8 +14,8 @@ const affine_mm = @import("../../core/affine_mm.zig");
 const weights = @import("weights.zig");
 const contracts = @import("contracts.zig");
 
-pub const glue_names = [_][:0]const u8{ "ll_embed", "ll_norm", "ll_add", "ll_add_norm", "ll_prep", "ll_silu_gu", "ll_decode_vec", "ll_merge_vec", "ll_argmax", "ll_matvec_1", "ll_matvec_1_o2", "ll_matvec_1_o4", "ll_matvec_1_o8", "ll_matvec_2", "ll_matvec_4", "ll_matvec_8", "ll_matvec_16", "ll_matvec_32", "ll_q4_matvec_1", "ll_q4_matvec_2", "ll_q4_matvec_4", "ll_q4_matvec_8", "ll_q4_matvec_16", "ll_q4_matvec_32", "ll_q4_dequant", "ll_add_qkv_bias", "ll_embed_affine" };
-pub const Glue = enum { embed, norm, add, add_norm, prep, silu_gu, decode_vec, merge_vec, argmax, matvec_1, matvec_1_o2, matvec_1_o4, matvec_1_o8, matvec_2, matvec_4, matvec_8, matvec_16, matvec_32, q4_matvec_1, q4_matvec_2, q4_matvec_4, q4_matvec_8, q4_matvec_16, q4_matvec_32, q4_dequant, add_qkv_bias, embed_affine };
+pub const glue_names = [_][:0]const u8{ "ll_embed", "ll_norm", "ll_add", "ll_add_norm", "ll_prep", "ll_silu_gu", "ll_decode_vec", "ll_merge_vec", "ll_argmax", "ll_matvec_1", "ll_matvec_1_o2", "ll_matvec_1_o4", "ll_matvec_1_o8", "ll_matvec_2", "ll_matvec_4", "ll_matvec_8", "ll_matvec_16", "ll_matvec_16_o2", "ll_matvec_32", "ll_q4_matvec_1", "ll_q4_matvec_2", "ll_q4_matvec_4", "ll_q4_matvec_8", "ll_q4_matvec_16", "ll_q4_matvec_32", "ll_q4_dequant", "ll_add_qkv_bias", "ll_embed_affine" };
+pub const Glue = enum { embed, norm, add, add_norm, prep, silu_gu, decode_vec, merge_vec, argmax, matvec_1, matvec_1_o2, matvec_1_o4, matvec_1_o8, matvec_2, matvec_4, matvec_8, matvec_16, matvec_16_o2, matvec_32, q4_matvec_1, q4_matvec_2, q4_matvec_4, q4_matvec_8, q4_matvec_16, q4_matvec_32, q4_dequant, add_qkv_bias, embed_affine };
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -26,12 +26,12 @@ pub const Model = struct {
     weights: weights.Weights,
     glue: [glue_names.len]mtl.Pipeline,
     matvec_outputs: mv.Count,
-    /// Prompt attention on the tensor units; decode attention is glue's ll_decode_vec.
-    prompt_attn: mtl.Pipeline,
+    /// Prompt attention on the tensor units (none for row prompts); decode attention is glue's ll_decode_vec.
+    prompt_attn: ?mtl.Pipeline,
     /// A sampled step's keyed draw over the whole vocabulary (host twin: lanes' gpu_full).
     sample_full: mtl.Pipeline,
-    /// Prompt chunks' bf16 GEMM on the tensor units, by whole M and N tiles.
-    gemm: [2][2]mtl.Pipeline,
+    /// Prompt chunks' bf16 GEMM on the tensor units, by whole M and N tiles (none for row prompts).
+    gemm: ?[2][2]mtl.Pipeline,
     /// RoPE's inverse frequencies: fp32 [head_dim / 2].
     inv: mtl.Buffer,
     /// The queue is another model's (a drafter's commands behind the served model's, in its residency set).
@@ -68,8 +68,8 @@ pub const Model = struct {
         m.tfq5_pipes = null;
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
-        // prompt chunks' GEMM and attention run on Metal 4 tensor units: an M5 or later
-        if (!contracts.available(m.device)) return error.LlamaNeedsTensorUnits;
+        // prompt chunks' GEMM and attention run on Metal 4 tensor units (an M5 or later), unless prompts take rows
+        if (!config.row_prompts and !contracts.available(m.device)) return error.LlamaNeedsTensorUnits;
         m.shared_queue = queue != null;
         m.queue = queue orelse try m.device.queue();
         errdefer if (!m.shared_queue) m.queue.deinit();
@@ -96,45 +96,36 @@ pub const Model = struct {
         {
             const src = try contracts.glueSource(gpa);
             defer gpa.free(src);
-            const lib = try mtl.Library.fromSource(m.device, src, .{ .language = mtl.CompileOptions.mlx().language, .math_functions = .precise });
-            defer lib.deinit();
-            var made: usize = 0;
-            errdefer for (m.glue[0..made]) |p| p.deinit();
-            for (glue_names, 0..) |n, i| {
-                m.glue[i] = try mtl.Pipeline.init(m.device, lib, n, false);
-                made += 1;
-            }
+            try mtl.Pipeline.fromSourceAll(m.device, src, mtl.CompileOptions.mlxPrecise(), glue_names, &m.glue);
         }
         errdefer for (m.glue) |p| p.deinit();
-        {
+        m.prompt_attn = null;
+        if (!config.row_prompts) {
             const src = try contracts.attentionSourceHeads(m.device, gpa, m.config.heads, m.config.kv_heads);
             defer gpa.free(src);
-            const lib = try mtl.Library.fromSource(m.device, src, mtl.CompileOptions.mlx());
-            defer lib.deinit();
-            m.prompt_attn = try mtl.Pipeline.init(m.device, lib, "ll_prompt_attention", false);
+            m.prompt_attn = try mtl.Pipeline.fromSource(m.device, src, mtl.CompileOptions.mlx(), "ll_prompt_attention");
         }
-        errdefer m.prompt_attn.deinit();
-        {
-            const lib = try mtl.Library.fromSource(m.device, ks.nemotron_sample, mtl.CompileOptions.mlx());
-            defer lib.deinit();
-            m.sample_full = try mtl.Pipeline.init(m.device, lib, "tf_sample_full", false);
-        }
+        errdefer if (m.prompt_attn) |p| p.deinit();
+        m.sample_full = try mtl.Pipeline.fromSource(m.device, ks.nemotron_sample, mtl.CompileOptions.mlx(), "tf_sample_full");
         errdefer m.sample_full.deinit();
-        {
+        m.gemm = null;
+        if (!config.row_prompts) {
             const body = try contracts.gemmSource(m.device, gpa);
             defer gpa.free(body);
             const lib = try mtl.Library.fromSource(m.device, body, mtl.CompileOptions.mlx());
             defer lib.deinit();
+            var gemm: [2][2]mtl.Pipeline = undefined;
             var made: usize = 0;
-            errdefer for (0..made) |i| m.gemm[i / 2][i % 2].deinit();
+            errdefer for (0..made) |i| gemm[i / 2][i % 2].deinit();
             for (0..4) |i| {
                 var nm: [16]u8 = undefined;
                 const full = try std.fmt.bufPrintSentinel(&nm, "ll_gemm_{d}{d}", .{ i / 2, i % 2 }, 0);
-                m.gemm[i / 2][i % 2] = try mtl.Pipeline.init(m.device, lib, full, false);
+                gemm[i / 2][i % 2] = try mtl.Pipeline.init(m.device, lib, full, false);
                 made += 1;
             }
+            m.gemm = gemm;
         }
-        errdefer for (m.gemm) |row| for (row) |p| p.deinit();
+        errdefer if (m.gemm) |g| for (g) |row| for (row) |p| p.deinit();
         m.inv = try m.device.buffer(cfg.head_dim / 2 * 4, mtl.ResourceOptions.shared);
         errdefer m.inv.deinit();
         m.config.inverseFrequencies(m.inv.slice(f32, cfg.head_dim / 2));
@@ -177,9 +168,9 @@ pub const Model = struct {
         if (m.mm) |pipes| for (pipes) |p| p.deinit();
         if (m.rows) |*r| r.deinit();
         m.inv.deinit();
-        for (m.gemm) |row| for (row) |p| p.deinit();
+        if (m.gemm) |g| for (g) |row| for (row) |p| p.deinit();
         m.sample_full.deinit();
-        m.prompt_attn.deinit();
+        if (m.prompt_attn) |p| p.deinit();
         for (m.glue) |p| p.deinit();
         m.weights.deinit(m.gpa);
         if (m.tfq5_pipes) |*p| p.deinit();

@@ -11,15 +11,15 @@ const loop_math = @import("loop_math_cuda.zig");
 const round = @import("loop_round.zig");
 const dspark = @import("dspark.zig");
 const kept_state = @import("kept_state.zig");
+const scratch = @import("loop_scratch.zig");
 
 /// An attention call's rows at most: a prompt pass's attention runs in calls cut on this grid (loop_round.zig).
 pub const prompt_rows: usize = 2048;
-/// A prompt pass's rows: the row-wise kernels read each weight once for all of them (a drafter's taps keep 2048).
+/// A prompt pass's rows: the row-wise kernels read each weight once for all of them (DSpark's taps keep 2048).
 pub const pass_rows: usize = 8192;
 pub const window_rows: usize = 16;
 /// A shared forward's rows at most: several streams' windows in one pass (loop_round.zig).
 pub const round_rows: usize = 128;
-
 pub const Kernels = struct {
     glue: ops.Kernels,
     attn: attention.Kernels,
@@ -27,6 +27,7 @@ pub const Kernels = struct {
     loop: loop_math.Kernels,
     sample_mod: cuda.Module,
     draws: cuda.sample.Draws,
+    grammar_mask: cuda.Function,
     tfq3: ?cuda.tfq3.Kernels = null,
     tfq5: ?cuda.tfq5.Kernels = null,
     draft: ?dspark.Kernels = null,
@@ -69,6 +70,7 @@ pub const Kernels = struct {
             .loop = lm,
             .sample_mod = sample_mod,
             .draws = try cuda.sample.Draws.resolve(sample_mod),
+            .grammar_mask = try sample_mod.function("tf_grammar_mask"),
             .tfq3 = tfq3,
             .tfq5 = tfq5,
         };
@@ -91,6 +93,7 @@ const Scratch = struct {
     pos: u64,
     seg_of: u64,
     segs: u64,
+    conv_segs: u64, // ops.ConvArgs.segs of every stream (int4 each), then their histories' addresses (u64 each)
     tiles: u64,
     blocks: [ops.max_blocks]u64 = @splat(0),
     partial_a: u64,
@@ -98,35 +101,35 @@ const Scratch = struct {
     prelude: u64,
     bank0: u64,
     bank1: u64,
-    raw: u64, // three FP32 AR/gate rows per token
-    zeta: u64, // each of a site's 3 gates' 64 BF16 bottleneck values per token, between its down and up halves
-    messages: u64, // four FP32 message rows per token
-    normalized: u64, // three BF16 rows per token
-    t: u64,
-    q_raw: u64,
-    rel_raw: u64,
-    sink: u64,
-    gate: u64,
-    k_raw: u64,
-    v_raw: u64,
-    k_conv: u64,
-    v_conv: u64,
-    k_dynamic: u64,
-    v_dynamic: u64,
-    q_prepared: u64,
-    rel_prepared: u64,
-    rel_table: u64,
-    part_o: u64,
-    part_ml: u64,
-    attn_heads: u64,
-    attn_out: u64,
-    route_scores: u64,
-    route_pick: u64,
-    route_weights: u64,
-    moe_out: u64,
-    moe_scratch: u64,
-    hidden: u64,
-    logits: u64,
+    raw: u64 = 0, // three FP32 AR/gate rows per token
+    zeta: u64 = 0, // each of a site's 3 gates' 64 BF16 bottleneck values per token, between its down and up halves
+    messages: u64 = 0, // four FP32 message rows per token
+    normalized: u64 = 0, // three BF16 rows per token
+    t: u64 = 0,
+    q_raw: u64 = 0,
+    rel_raw: u64 = 0,
+    sink: u64 = 0,
+    gate: u64 = 0,
+    k_raw: u64 = 0,
+    v_raw: u64 = 0,
+    k_conv: u64 = 0,
+    v_conv: u64 = 0,
+    k_dynamic: u64 = 0,
+    v_dynamic: u64 = 0,
+    q_prepared: u64 = 0,
+    rel_prepared: u64 = 0,
+    rel_table: u64 = 0,
+    part_o: u64 = 0,
+    part_ml: u64 = 0,
+    attn_heads: u64 = 0,
+    attn_out: u64 = 0,
+    route_scores: u64 = 0,
+    route_pick: u64 = 0,
+    route_weights: u64 = 0,
+    moe_out: u64 = 0,
+    moe_scratch: u64 = 0,
+    hidden: u64 = 0,
+    logits: u64 = 0, // in the transient arena too: valid until the next forward starts
     taps: u64 = 0, // allocated only when a DSpark drafter attaches
 };
 
@@ -152,6 +155,7 @@ pub const Model = struct {
     d: *const cuda.Driver,
     w: *const weights_.Weights,
     context: usize,
+    pass_rows: usize = pass_rows,
     layout: loop.CacheLayout,
     caches: cuda.DeviceBuffer = undefined, // every slot's cache, slot i at i * slotAllocs()[0]: a slot is an offset
     slots: [max_slots]Slot = undefined,
@@ -175,7 +179,7 @@ pub const Model = struct {
     /// The current forward's four normalized hidden-state taps, packed [row][tap][hidden] BF16.
     pub fn prepareDFlashTaps(m: *Model) !void {
         if (m.taps != 0) return error.TapsAlreadyPrepared;
-        m.dflash2_taps_buf = try cuda.DeviceBuffer.alloc(m.d, prompt_rows * tap_layers.len * m.w.c.text.hidden * 2);
+        m.dflash2_taps_buf = try cuda.DeviceBuffer.alloc(m.d, m.pass_rows * tap_layers.len * m.w.c.text.hidden * 2);
         m.taps = m.dflash2_taps_buf.?.ptr;
     }
     pub fn clearDFlashTaps(m: *Model) void {
@@ -189,7 +193,7 @@ pub const Model = struct {
     }
     /// One pitched copy leaves all four taps in the drafter's row-major layout on the target stream.
     pub fn captureTap(m: *Model, s: cuda.Stream, src: u64, rows: usize, row0: usize, channel: usize) !void {
-        if (m.taps == 0 or channel >= tap_layers.len or rows == 0 or row0 > prompt_rows or rows > prompt_rows - row0) return error.BadTapCapture;
+        if (m.taps == 0 or channel >= tap_layers.len or rows == 0 or row0 > m.pass_rows or rows > m.pass_rows - row0) return error.BadTapCapture;
         const width = m.w.c.text.hidden * 2;
         const transfer: cuda.abi.Memcpy2D = .{
             .src = src,
@@ -355,69 +359,29 @@ pub const Model = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize) !Model {
+        const rows = @import("loop_prompt_rows.zig").read(prompt_rows, pass_rows);
+        const arena = try scratch.plan(&w.c.text, rows, prompt_rows, round_rows, context); // refuses before any narrowing
         const layout = try loop.CacheLayout.init(&w.c.text, &w.p, @intCast(context));
-        var m: Model = .{
-            .gpa = gpa,
-            .d = d,
-            .w = w,
-            .context = context,
-            .layout = layout,
-        };
+        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = context, .pass_rows = rows, .layout = layout };
         errdefer m.deinitBuffers();
-        const c = w.c.text;
-        const h: usize = c.hidden;
-        const q: usize = @as(usize, c.global.q) * c.global.dim;
-        const kv: usize = @as(usize, c.local.kv) * c.local.dim;
-        const rows = pass_rows;
-        const rel_rows = prompt_rows * c.global.q * attention.extent;
-        const local = attention.Layer.sliding(c.window, @intCast(@min(prompt_rows, context)));
-        const global = attention.Layer.global(@intCast(context));
-        const local_slots = attention.slotsFor(local, context);
-        const global_slots = attention.slotsFor(global, context);
-        const part_slots = prompt_rows * @max(c.local.q * local_slots, c.global.q * global_slots);
+        const h: usize = w.c.text.hidden;
         m.s = .{
             .ids = try m.alloc(rows * 4),
             .pos = try m.alloc(rows * 4),
             .seg_of = try m.alloc(rows * 4),
             .segs = try m.alloc(max_slots * @sizeOf(attention.Seg)),
+            .conv_segs = try m.alloc(max_slots * (16 + 8)),
             .tiles = try m.alloc(max_slots * 2 * 128 * @sizeOf(attention.Tile)),
             .partial_a = try m.alloc(rows * h * 2),
             .partial_b = try m.alloc(rows * h * 2),
             .prelude = try m.alloc(rows * h * 2),
             .bank0 = try m.alloc(rows * h * 2),
             .bank1 = try m.alloc(rows * h * 2),
-            .raw = try m.alloc(3 * rows * h * 4),
-            .zeta = try m.alloc(3 * rows * loop_math.rank * 2),
-            .messages = try m.alloc(4 * rows * h * 4),
-            .normalized = try m.alloc(3 * rows * h * 2),
-            .t = try m.alloc(rows * h * 4),
-            .q_raw = try m.alloc(rows * q * 2),
-            .rel_raw = try m.alloc(rows * c.global.q * c.d_rel * 2),
-            .sink = try m.alloc(rows * c.global.q * 2),
-            .gate = try m.alloc(rows * q * 2),
-            .k_raw = try m.alloc(rows * kv * 2),
-            .v_raw = try m.alloc(rows * kv * 2),
-            .k_conv = try m.alloc(rows * kv * 2),
-            .v_conv = try m.alloc(rows * kv * 2),
-            .k_dynamic = try m.alloc(rows * c.global.kv * config.conv_taps * 4),
-            .v_dynamic = try m.alloc(rows * c.global.kv * config.conv_taps * 4),
-            .q_prepared = try m.alloc(rows * q * 2),
-            .rel_prepared = try m.alloc(rows * c.global.q * c.d_rel * 2),
-            .rel_table = try m.alloc(rel_rows * 2),
-            .part_o = try m.alloc(part_slots * attention.head_dim * 4),
-            .part_ml = try m.alloc(part_slots * 8),
-            .attn_heads = try m.alloc(rows * q * 2),
-            .attn_out = try m.alloc(rows * h * 2),
-            .route_scores = try m.alloc(rows * c.experts * 4),
-            .route_pick = try m.alloc(rows * c.experts * 4),
-            .route_weights = try m.alloc(rows * c.experts * 4),
-            .moe_out = try m.alloc(rows * h * 2),
-            .moe_scratch = try m.alloc(try modelopt.scratchBytes(rows, c.topk, h, c.expert_inter)),
-            .hidden = try m.alloc(rows * h * 2),
-            .logits = try m.alloc(round_rows * c.unpadded_vocab * 4),
         };
+        const transient = try m.alloc(arena.bytes); // loop_scratch.zig: buffers no step holds together share bytes
+        inline for (comptime std.enums.values(scratch.Buf)) |b| @field(m.s, @tagName(b)) = arena.ptr(transient, b);
         for (0..ops.max_blocks) |i| m.s.blocks[i] = try m.alloc(rows * h * 2);
-        try m.addSlots(s, 1);
+        try @import("cuda_pack.zig").callPaused(Model.addSlots, .{ &m, s, 1 });
         return m;
     }
 
@@ -494,7 +458,7 @@ pub const Model = struct {
 
     /// One prompt chunk or one decode window of the current slot. `record` keeps every convolution input for rollback.
     pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, tokens: []const u32, p0: usize, head0: usize, heads: usize, record: bool) !void {
-        if (tokens.len == 0 or tokens.len > pass_rows or (!record and heads > window_rows)) return error.BadLoopRows;
+        if (tokens.len == 0 or tokens.len > m.pass_rows or (!record and heads > window_rows)) return error.BadLoopRows;
         if (record and tokens.len > window_rows) return error.WindowTooWide;
         return round.forward(m, k, s, &.{.{ .slot = m.slot, .p0 = p0, .tokens = tokens }}, head0, heads, record);
     }

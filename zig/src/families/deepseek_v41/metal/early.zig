@@ -17,6 +17,12 @@ const slot_plan_ints = 68;
 pub const raced = picks_.raced;
 pub const supported = picks_.supported;
 
+/// Whether a verify window plus its speculative next DSpark block stays inside `positions` RoPE rows.
+pub fn fitsTables(start: u64, win_len: usize, block: u32, positions: usize) bool {
+    const tail: u64 = std.math.add(u64, win_len, block) catch return false;
+    return tail <= positions and start <= @as(u64, positions) - tail;
+}
+
 pub const Stats = struct {
     /// chains queued behind a window (`keyed`: sampled windows); passes the lanes took, and those dropped
     queued: u64 = 0,
@@ -135,6 +141,8 @@ pub const Early = struct {
     pub fn queue(e: *Early, group: []const iface.Segment, logits: mtl.Buffer, logits_off: usize, taps: []const mtl.Buffer) void {
         const n_armed = e.n_armed;
         defer e.n_armed = 0;
+        // Early GPU picks do not apply grammar masks; the normal pass can use the target's host picks instead.
+        for (group) |g| if (g.masks.len > 0) return;
         const x = e.x;
         const c = x.c;
         const G = group.len;
@@ -155,7 +163,7 @@ pub const Early = struct {
             if (!matched or g.slot >= x.runs.len) return;
             for (group[0..j]) |prev| if (prev.slot == g.slot) return;
             if (!picks_.supported(g.sampling, c.vocab)) return;
-            if (g.draws.len != n or n == 0 or n > c.dspark_block + 1 or total_rows + n > R) return;
+            if (g.draws.len != n or n == 0 or total_rows + n > R) return;
             B = @min(B, x.blockOf(g.slot));
             const keyed = if (g.sampling) |s| s.temperature > 0 else false;
             any_keyed = any_keyed or keyed;
@@ -166,7 +174,7 @@ pub const Early = struct {
             total_rows += n;
         }
         if (G * B > R) return;
-        for (group) |g| if (g.start + g.tokens.len + B > x.tables.positions) return;
+        for (group) |g| if (!fitsTables(g.start, g.tokens.len, B, x.tables.positions)) return;
         ch.block = B;
         ch.gpu = gpu;
         ch.use_topk = gpu and x.mk != null and x.mk.?.topk > 0 and any_topk;
@@ -210,7 +218,7 @@ pub const Early = struct {
                 const m = all_plans[(j * R + acc) * slot_plan_ints ..][0..slot_plan_ints];
                 for (0..n) |r| {
                     m[r] = @intCast(g.start + r);
-                    const dest = if (r <= acc) plan_.ringRow(c, g.slot, g.start + r) else plan_.blockRow(c, g.slot, @intCast(r - acc - 1));
+                    const dest = if (r <= acc) plan_.ringRow(c, g.slot, g.start + r) else plan_.blockRow(c, g.slot, @intCast((r - acc - 1) % c.dspark_block));
                     m[R + r] = @intCast(dest);
                 }
                 const start_next = g.start + acc + 1;

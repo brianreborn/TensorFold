@@ -66,6 +66,71 @@ class MetalLint(unittest.TestCase):
     def test_fixed_standard_methods_do_not_hide_unknown_member_calls(self):
         self.assertEqual([f.name for f in m.lint("kernel void f() { object.misspelled(); }")], ["misspelled"])
 
+    def test_template_member_calls_keep_the_member_whitelist(self):
+        text = "kernel void f() { tA.template slice<64, 128>(0, 0); p->template slice<64, 128>(0, 0); tA.template bogus<64>(0); }"
+        self.assertEqual([f.name for f in m.lint(text)], ["bogus"])
+
+    def test_metal4_cooperative_tensor_queries(self):
+        text = '''#if __METAL_VERSION__ >= 400
+kernel void f() {
+ auto acc = op.get_destination_cooperative_tensor<float>();
+ for (uint i = 0; i < acc.get_capacity(); ++i) {
+  if (acc.is_valid_element(i)) { acc[i] = 0.0f; }
+ }
+ acc_ptr->get_capacity(); acc_ptr->is_valid_element(0);
+}
+#endif'''
+        self.assertEqual(m.lint(text, 400), [])
+
+    def test_metal41_fp8_unpack(self):
+        text = '''#if __METAL_VERSION__ >= 410
+kernel void f() {
+ packed_metal_fp8_e4m3<8> pk;
+ const vec<bfloat, 8> u0 = unpack<bfloat>(pk);
+ const vec<bfloat, 8> u1 = metal::unpack<bfloat>(pk);
+ u0[0]; u1[0];
+}
+#endif'''
+        self.assertEqual(m.lint(text, 410), [])
+        self.assertEqual(m.lint(text.replace("unpack", "misspelled"), 410),
+                         [m.Finding(4, "unknown-call", "misspelled"),
+                          m.Finding(5, "unknown-call", "misspelled")])
+
+    def test_helper_tensor_threadgroup_views(self):
+        for kind in ("tensor", "tensor_view"):
+            for opening in (f"{kind}<", f"{kind} <\n", f"metal::{kind}<"):
+                with self.subTest(opening=opening):
+                    text = ('inline void helper(threadgroup int8_t* sm_a) {\n'
+                            f' {opening}threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> '
+                            'tA(sm_a, dextents<int32_t, 2>(128, 16));\n'
+                            '}')
+                    self.assertEqual(m.lint(text, 400), [])
+
+    def test_helper_threadgroup_storage_still_fails(self):
+        text = 'inline void helper() {\n threadgroup float sm[8];\n threadgroup int x;\n}'
+        self.assertEqual(m.lint(text), [m.Finding(2, "threadgroup-scope", "threadgroup"),
+                                       m.Finding(3, "threadgroup-scope", "threadgroup")])
+
+    def test_tensor_view_does_not_hide_adjacent_helper_storage(self):
+        text = '''inline void helper(threadgroup int8_t* sm_a) {
+ tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(sm_a, dextents<int32_t, 2>(128, 16));
+ threadgroup float sm[8];
+ threadgroup int x;
+}'''
+        self.assertEqual(m.lint(text), [m.Finding(3, "threadgroup-scope", "threadgroup"),
+                                       m.Finding(4, "threadgroup-scope", "threadgroup")])
+
+    def test_tensor_queries_only_allow_known_member_calls(self):
+        text = ('kernel void f() { acc.get_capacity(); acc.is_valid_element(0); '
+                'acc.bogus_call(); get_capacity(); is_valid_element(0); }')
+        self.assertEqual(m.lint(text), [m.Finding(1, "unknown-call", "bogus_call"),
+                                       m.Finding(1, "unknown-call", "get_capacity"),
+                                       m.Finding(1, "unknown-call", "is_valid_element")])
+
+    def test_other_template_arguments_do_not_exempt_threadgroup(self):
+        text = 'inline void helper() { Other<threadgroup float> value; }'
+        self.assertEqual(m.lint(text), [m.Finding(1, "threadgroup-scope", "threadgroup")])
+
     def test_macro_lifetime_ends_at_undef(self):
         text = "#define VALUE(x) (x)\nkernel void f() { VALUE(1); }\n#undef VALUE\nkernel void g() { VALUE(1); }"
         self.assertEqual([(f.name, f.line) for f in m.lint(text)], [("VALUE", 4)])

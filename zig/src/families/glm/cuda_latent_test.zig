@@ -15,7 +15,12 @@ const Seen = struct { id: usize, grid: [3]u32, block: u32, shared: u32, args: [1
 /// Argument sizes (8 or 4 bytes) of the launches whose values the tests read, by fake handle.
 fn sizes(id: usize) []const u8 {
     return switch (id) {
-        ids.chunks_16, ids.chunks_32, mla_ids.chunks => "888888888884488",
+        ids.chunks_16, ids.chunks_32, ids.chunks_16_skip, ids.chunks_32_skip, mla_ids.chunks => "888888888884488",
+        ids.chunks_16_fp8, ids.chunks_16_fp8_skip, ids.chunks_32_fp8, ids.chunks_32_fp8_skip => "88888888888844",
+        ids.chunks_16_fp8_paged, ids.chunks_32_fp8_paged, ids.chunks_16_fp8_paged_skip, ids.chunks_32_fp8_paged_skip => "8888888888884488",
+        ids.chunks_32_fused => "88888888844884",
+        ids.chunks_32_fp8_fused => "8888888888444",
+        ids.chunks_32_fp8_paged_fused => "888888888844884",
         ids.merge => "888888844",
         ids.lat_write => "8888888",
         ids.absorb_q, ids.expand_v => "888888",
@@ -79,10 +84,23 @@ const ids = struct {
     const lat_write = fieldId("lat_write");
     const chunks_16 = fieldId("chunks_16");
     const chunks_32 = fieldId("chunks_32");
+    const chunks_16_fp8 = fieldId("chunks_16_fp8");
+    const chunks_32_fp8 = fieldId("chunks_32_fp8");
+    const chunks_16_fp8_paged = fieldId("chunks_16_fp8_paged");
+    const chunks_32_fp8_paged = fieldId("chunks_32_fp8_paged");
     const merge = fieldId("merge");
     const rmsnorm_512 = fieldId("rmsnorm_512");
     const rmsnorm_1536 = fieldId("rmsnorm_1536");
     const bmm_tile = fieldId("bmm_tile");
+    const chunks_16_skip = fieldId("chunks_16_skip");
+    const chunks_32_skip = fieldId("chunks_32_skip");
+    const chunks_16_fp8_skip = fieldId("chunks_16_fp8_skip");
+    const chunks_32_fp8_skip = fieldId("chunks_32_fp8_skip");
+    const chunks_32_fused = fieldId("chunks_32_fused");
+    const chunks_32_fp8_fused = fieldId("chunks_32_fp8_fused");
+    const chunks_16_fp8_paged_skip = fieldId("chunks_16_fp8_paged_skip");
+    const chunks_32_fp8_paged_skip = fieldId("chunks_32_fp8_paged_skip");
+    const chunks_32_fp8_paged_fused = fieldId("chunks_32_fp8_paged_fused");
 };
 const mla_ids = struct {
     const chunks = 201;
@@ -210,6 +228,119 @@ test "GLM latent: roped rows keep 16 heads a block, as 32 would take 113,408 byt
     try t.expect(wide32 > 101_376 and cuda.mla.chunksSmem(16) <= 101_376);
 }
 
+test "GLM latent: TF_GLM_OVN_MLA_FUSEMERGE fuses a 32-head launch from fuse_rows rows, and bounds the tile loop below it" {
+    var f: Fakes = undefined;
+    f.init();
+    const set: glue.Set = .{ .glue = &f.ks, .mla_ovn = .{ .fuse_rows = 64, .skip = true } };
+
+    // 70 dense rows on 32-head blocks: chunks and merge as one launch, the partials untouched
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = flash_ps }, 0x70, p, 0x80, 0x90, 70, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(@as(usize, 1), Launch.n);
+    try t.expectEqual(ids.chunks_32_fused, Launch.seen[0].id);
+    try t.expectEqual([3]u32{ 70, 1, 1 }, Launch.seen[0].grid); // one block a row and head block walks the chunks
+    try t.expectEqual(glue.chunksSmem(32), Launch.seen[0].shared);
+    try t.expectEqualSlices(u64, &.{ 0x40, 0x50, 0x70, 0, 0, 0x80, 70, 32, 0, @as(u32, @bitCast(@as(f32, 0.0625))), 0, 0x60, flash_ps, 2 }, Launch.seen[0].args[0..14]);
+
+    // the same over a token list: the merge's sparse step in registers; a count-0 row is left alone by the kernel
+    Launch.n = 0;
+    try latent.sparseAttention(set, f.stream(), 0x40, 0x50, .{ .pt = 0x60, .ps = flash_ps }, 0xa0, 0xb0, 2051, p, 0x80, 70, 32, 512, 0.0625);
+    try t.expectEqual(ids.chunks_32_fused, Launch.seen[0].id);
+    try t.expectEqualSlices(u64, &.{ 0x40, 0x50, 0, 0xa0, 0xb0, 0x80, 70, 32, 2051, @as(u32, @bitCast(@as(f32, 0.0625))), 1, 0x60, flash_ps, 5 }, Launch.seen[0].args[0..14]);
+
+    // below fuse_rows: today's chunk programs with the bounded tiles, and the merge after them
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = flash_ps }, 0x70, p, 0x80, 0x90, 63, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_skip, Launch.seen[0].id);
+    try t.expectEqual([3]u32{ 63, 1, 2 }, Launch.seen[0].grid); // a chunk a block, as today
+    try t.expectEqual(ids.merge, Launch.seen[1].id);
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{}, 0x70, p, 0x80, 0x90, 2, 32, 512, 2, 0.0625, latent.heads_tile);
+    try t.expectEqual(ids.chunks_16_skip, Launch.seen[0].id);
+
+    // the E4M3 cache: the fused and bounded entries take tf_glm_chunks_32_fp8's argument list (no page table)
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0x55, .{}, 0x70, p, 0x80, 0x90, 70, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_fp8_fused, Launch.seen[0].id);
+    try t.expectEqualSlices(u64, &.{ 0x40, 0x50, 0x55, 0x70, 0, 0, 0x80, 70, 32, 0, @as(u32, @bitCast(@as(f32, 0.0625))), 0, 2 }, Launch.seen[0].args[0..13]);
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0x55, .{}, 0x70, p, 0x80, 0x90, 63, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_fp8_skip, Launch.seen[0].id);
+}
+
+test "GLM latent: TF_GLM_OVN_MLA_FUSEMERGE runs the paged E4M3 forms on the page table, and the knob off keeps upstream's" {
+    var f: Fakes = undefined;
+    f.init();
+    const set: glue.Set = .{ .glue = &f.ks, .mla_ovn = .{ .fuse_rows = 64, .skip = true } };
+    const paged: latent.Table = .{ .pt = 0x60, .ps = flash_ps, .page_rows = 512 };
+
+    // a paged E4M3 prompt: one launch walks the row's chunks, reading the keys through the page table
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0x55, paged, 0x70, p, 0x80, 0x90, 70, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_fp8_paged_fused, Launch.seen[0].id);
+    try t.expectEqual([3]u32{ 70, 1, 1 }, Launch.seen[0].grid); // one block a row and head block walks the chunks
+    try t.expectEqual(glue.chunksSmem(32), Launch.seen[0].shared);
+    try t.expectEqualSlices(u64, &.{ 0x40, 0x50, 0x55, 0x70, 0, 0, 0x80, 70, 32, 0, @as(u32, @bitCast(@as(f32, 0.0625))), 0, 0x60, flash_ps, 2 }, Launch.seen[0].args[0..15]);
+
+    // the same rows over a logical token list: positions are the paged forms' units, so the fused launch runs
+    Launch.n = 0;
+    try latent.sparseAttentionFormat(set, f.stream(), 0x40, 0x50, 0x55, .{ .pt = 0x60, .ps = flash_ps, .page_rows = 512, .logical = true }, 0xa0, 0xb0, 2051, p, 0x80, 70, 32, 512, 0.0625);
+    try t.expectEqual(ids.chunks_32_fp8_paged_fused, Launch.seen[0].id);
+    try t.expectEqualSlices(u64, &.{ 0x40, 0x50, 0x55, 0, 0xa0, 0xb0, 0x80, 70, 32, 2051, @as(u32, @bitCast(@as(f32, 0.0625))), 1, 0x60, flash_ps, 5 }, Launch.seen[0].args[0..15]);
+
+    // a decode window: the bounded entry, with tf_glm_chunks_16_fp8_paged's argument list
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0x55, paged, 0x70, p, 0x80, 0x90, 2, 32, 512, 2, 0.0625, latent.heads_tile);
+    try t.expectEqual(ids.chunks_16_fp8_paged_skip, Launch.seen[0].id);
+    try t.expectEqual([3]u32{ 2, 2, 2 }, Launch.seen[0].grid); // a chunk a block, as today
+    try t.expectEqualSlices(u64, &.{ 0x40, 0x50, 0x55, 0x70, 0, 0, 0x1000, 0x2000, 0x3000, 2, 32, 0, @as(u32, @bitCast(@as(f32, 0.0625))), 0, 0x60, flash_ps }, Launch.seen[0].args[0..16]);
+
+    // knob off: upstream's own paged launches, with the arguments the fused forms are fed
+    Launch.n = 0;
+    try latent.attentionFormat(.{ .glue = &f.ks }, f.stream(), 0x40, 0x50, 0x55, paged, 0x70, p, 0x80, 0x90, 70, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_fp8_paged, Launch.seen[0].id);
+    try t.expectEqual([3]u32{ 70, 1, 2 }, Launch.seen[0].grid);
+    const off = Launch.seen[0].args;
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0x55, paged, 0x70, p, 0x80, 0x90, 70, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    const on = Launch.seen[0].args;
+    // the same keys reach both forms; only the partials/out slots differ
+    try t.expectEqualSlices(u64, off[0..6], on[0..6]);
+    try t.expectEqual(off[9], on[7]); // rows
+    try t.expectEqual(off[10], on[8]); // heads
+    try t.expectEqual(off[11], on[9]); // the list width
+    try t.expectEqual(off[12], on[10]); // scale
+    try t.expectEqual(off[13], on[11]); // sparse
+    try t.expectEqual(off[14], on[12]); // the page table
+    try t.expectEqual(off[15], on[13]); // the page step
+}
+
+test "GLM latent: TF_GLM_OVN_MLA_FUSEMERGE falls back to chunks and merge on combinations it doesn't cover" {
+    var f: Fakes = undefined;
+    f.init();
+    const set: glue.Set = .{ .glue = &f.ks, .mla_ovn = .{ .fuse_rows = 64, .skip = true } };
+
+    // a paged E4M3 sparse list of row indices (not positions): the guard keeps chunks(), refusing it as upstream's
+    Launch.n = 0;
+    try t.expectError(error.TokenUnits, latent.sparseAttentionFormat(set, f.stream(), 0x40, 0x50, 0x55, .{ .pt = 0x60, .ps = flash_ps, .page_rows = 512, .logical = false }, 0xa0, 0xb0, 2051, p, 0x80, 70, 32, 512, 0.0625));
+    try t.expectEqual(@as(usize, 0), Launch.n);
+
+    // and a BF16 paged cache with a logical list is not a covered combination either
+    Launch.n = 0;
+    try t.expectError(error.TokenUnits, latent.sparseAttentionFormat(set, f.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = flash_ps, .page_rows = 512, .logical = true }, 0xa0, 0xb0, 2051, p, 0x80, 70, 32, 512, 0.0625));
+    try t.expectEqual(@as(usize, 0), Launch.n);
+
+    // roped rows are not covered: the guard fires before fused()'s refusal, refusing nothing knob-off wouldn't
+    var f2: Fakes = undefined;
+    f2.init();
+    const roped: glue.Set = .{ .glue = &f2.ks, .mla = &f2.m, .mla_ovn = .{ .fuse_rows = 64, .skip = true } };
+    Launch.n = 0;
+    try latent.attentionFormat(roped, f2.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = full_ps }, 0x70, p, 0x80, 0x90, 64, 22, latent.roped_row, 2, 0.0625, 16);
+    try t.expectEqual(@as(usize, mla_ids.chunks), Launch.seen[0].id); // cuda.mla's roped 16-head tiles, not a fused launch
+    try t.expectEqual(ids.merge, Launch.seen[1].id);
+    try t.expectEqual(@as(usize, 2), Launch.n);
+}
+
 /// A rank's DSA layer at either shape, its indexer at GLM-5.3-Flash's pools of 4 or full GLM-5.3's every key.
 fn layer(full: bool) dsa.Layer {
     return .{ .proj = .{ .bf16 = 0 }, .q_norm = 0, .kv_norm = 0, .q_b = .{ .bf16 = 0 }, .wk = 0x11_0000, .wv = 0x12_0000, .o = .{ .bf16 = 0 }, .index = .{ .kw = .{ .bf16 = 0 }, .gate = 0, .ln_w = 0, .ln_b = 0, .ape = 0, .qb = .{ .bf16 = 0 }, .heads = 32, .d = 128, .geom = if (full) .{ .pool = 1, .topk = 2048 } else .{} }, .heads = if (full) 22 else 32, .qk = if (full) 192 else 256, .dv = 256, .lw = 512, .q_lora = if (full) 2048 else 1536, .dims = 6144, .eps = 1e-5, .dense_limit = 1 << 20, .rope = if (full) 64 else 0, .rope_inv = if (full) 0x13_0000 else 0 };
@@ -266,6 +397,24 @@ test "GLM DSA block: a window's rows from r0 rope full GLM-5.3's keys and querie
     f.init();
     const k: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = &f.m }, .ops = .{ .d = &f.d, .handle = null } };
     try t.expectError(error.NoRopeFreqs, dsa.attend(k, f.stream(), l, .{ .lc = 0, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0 }, s, 0, 3, 0x850_0000, 5, 1, 3));
+}
+
+test "GLM DSA block: a shared batch's keys-only rows from r0 land as the same rows' attention writes them, at both widths" {
+    for ([_]bool{ false, true }) |full| {
+        var f: Fakes = undefined;
+        const l = layer(full);
+        const c: dsa.Caches = .{ .lc = 0x800_0000, .ik = 0x810_0000, .ig = 0x820_0000, .pk = 0x830_0000, .pk_rows = 4098 };
+        var wrote: [2][2]Seen = undefined; // each path's latent write, and its roped keys on full GLM-5.3
+        for (&wrote, 0..) |*w, path| {
+            f.init();
+            const k: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = if (full) &f.m else null }, .ops = .{ .d = &f.d, .handle = null } };
+            if (path == 0) try dsa.attend(k, f.stream(), l, c, scratch(), 2, 3, 0x850_0000, 0, 1, 3) else try dsa.writeKeysAt(k, f.stream(), l, c, scratch(), 2, 3, 0x850_0000);
+            var got: [8]Seen = undefined;
+            w[0] = Launch.of(ids.lat_write, &got)[0];
+            w[1] = if (full) Launch.of(mla_ids.rope, &got)[0] else w[0];
+        }
+        try t.expectEqual(wrote[0], wrote[1]);
+    }
 }
 
 test "prefill exact: boundary dense prefix keeps the full chunk's head block" {
@@ -394,4 +543,22 @@ test "prefill exact: keys-only commit slices only safe KV and never reads poison
     try t.expectEqualSlices(u64, &.{ s.dp + l.q_lora * 2, l.q_lora + l.row(), l.kv_norm, s.lat, l.row(), s.xs_lat }, wide_norm[0].args[0..6]);
     try t.expectEqual(@as(usize, 0), Launch.of(ids.rmsnorm_1536, &mb).len);
     try t.expectEqual(@as(usize, 0), Launch.of(ids.absorb_q, &mb).len);
+}
+
+test "GLM latent: TF_GLM_OVN_MLA_FUSEMERGE fuses from the prompt rows for 1 to 64, from N above, and not at all for 0" {
+    try t.expectEqual(glue.Mla{}, glue.Mla.from(0));
+    for ([_]u64{ 1, 2, 63, 64 }) |n| try t.expectEqual(glue.Mla{ .fuse_rows = latent.prompt_rows, .skip = true }, glue.Mla.from(n));
+    try t.expectEqual(glue.Mla{ .fuse_rows = 65, .skip = true }, glue.Mla.from(65));
+    try t.expectEqual(glue.Mla{ .fuse_rows = 4096, .skip = true }, glue.Mla.from(4096));
+
+    // what dispatch does with a setting of 2: 8 rows keep the bounded chunks and the merge, 64 fuse
+    var f: Fakes = undefined;
+    f.init();
+    const set: glue.Set = .{ .glue = &f.ks, .mla_ovn = glue.Mla.from(2) };
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = flash_ps }, 0x70, p, 0x80, 0x90, 8, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_skip, Launch.seen[0].id);
+    Launch.n = 0;
+    try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = flash_ps }, 0x70, p, 0x80, 0x90, 64, 32, 512, 2, 0.0625, latent.heads_tile_wide);
+    try t.expectEqual(ids.chunks_32_fused, Launch.seen[0].id);
 }

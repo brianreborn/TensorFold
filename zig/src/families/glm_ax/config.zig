@@ -1,5 +1,7 @@
 //! GLM-5.3's shape (model_type glm_moe_dsa) from an MLX pack's config.json: one Mac, one stored width.
 const std = @import("std");
+const fields = @import("config_fields");
+const cf = fields.Family(error.BadConfig);
 
 pub const max_layers = 96;
 /// The longest context the family admits: the checkpoint's max_position_embeddings.
@@ -57,18 +59,10 @@ pub const Config = struct {
 pub const Error = error{ NotGlmMoeDsa, BadConfig, UnsupportedRope, UnsupportedGlmShape, NotMlxAffine, UnsupportedGlmQuantization };
 
 fn int(o: std.json.ObjectMap, key: []const u8) Error!u32 {
-    const v = o.get(key) orelse return error.BadConfig;
-    if (v != .integer) return error.BadConfig;
-    return std.math.cast(u32, v.integer) orelse error.BadConfig;
+    return cf.int(u32, o, key, .{});
 }
 
-fn float(o: std.json.ObjectMap, key: []const u8) Error!f64 {
-    return switch (o.get(key) orelse return error.BadConfig) {
-        .float => |f| f,
-        .integer => |i| @floatFromInt(i),
-        else => error.BadConfig,
-    };
-}
+const float = cf.floatField;
 
 fn text(o: std.json.ObjectMap, key: []const u8, default: []const u8) []const u8 {
     const v = o.get(key) orelse return default;
@@ -160,7 +154,7 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8) !Config {
 pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
     defer gpa.free(bytes);
     return parse(gpa, bytes);
 }
@@ -189,7 +183,7 @@ pub fn opens(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     const manifest = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, exlr8_manifest }) catch return false;
     if (std.Io.Dir.cwd().access(io, manifest, .{})) |_| return false else |_| {}
     const path = std.fmt.bufPrint(&buf, "{s}/config.json", .{dir}) catch return false;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22)) catch return false;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch return false;
     defer gpa.free(bytes);
     return isMlx(gpa, bytes);
 }

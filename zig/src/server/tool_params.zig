@@ -4,6 +4,7 @@ const json = @import("json");
 const reply_text = @import("reply_text.zig");
 const tool_specs = @import("tool_specs.zig");
 const tool_kinds = @import("tool_kinds.zig");
+const normalize = @import("tool_schema_normalize.zig");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -20,6 +21,7 @@ pub fn parseObject(a: Allocator, text: []const u8) Allocator.Error!?Value {
 pub const Tool = struct {
     properties: *const json.Object,
     root: Value,
+    normalize_arguments: bool = false,
 };
 
 /// Each offered tool's parameter schemas by lowercase name.
@@ -47,7 +49,7 @@ pub fn schemas(a: Allocator, tools: []const Value) Allocator.Error!Schemas {
             if (v == .object) try kept.put(a, k, v);
         };
         const name = try tool_specs.toolName(a, tool);
-        try out.put(a, try std.ascii.allocLowerString(a, name), .{ .properties = kept, .root = parameters });
+        try out.put(a, try std.ascii.allocLowerString(a, name), .{ .properties = kept, .root = parameters, .normalize_arguments = normalize.enabled(function) });
     }
     return out;
 }
@@ -56,13 +58,14 @@ pub fn schemas(a: Allocator, tools: []const Value) Allocator.Error!Schemas {
 pub const Schema = struct {
     value: Value,
     root: Value,
+    normalize_arguments: bool = false,
 };
 
 /// The schema of ``key`` in tool ``name``, or an empty one.
 pub fn schemaOf(s: *const Schemas, name: []const u8, key: []const u8, a: Allocator) Allocator.Error!Schema {
     const lower = try std.ascii.allocLowerString(a, name);
     const tool = s.get(lower) orelse return try emptySchema(a);
-    return .{ .value = tool.properties.get(key) orelse .{ .object = try json.newObject(a) }, .root = tool.root };
+    return .{ .value = tool.properties.get(key) orelse .{ .object = try json.newObject(a) }, .root = tool.root, .normalize_arguments = tool.normalize_arguments };
 }
 
 /// The schema of a parameter no tool declares.
@@ -162,6 +165,7 @@ pub fn closedJson(a: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
 
 /// ``decode_parameter``: the schema's type if the text spells one, else the text; ``python`` reads Python's spellings.
 pub fn decode(a: Allocator, value: []const u8, schema: Schema, python: bool) Allocator.Error!Value {
+    if (schema.normalize_arguments) return normalize.member(a, .{ .string = value }, schema.root, schema.value);
     const kinds = (try tool_kinds.schemaKinds(a, schema.value, schema.root)) orelse return .{ .string = value };
     if (!tool_kinds.takesJson(kinds)) return .{ .string = value };
     const closed: ?[]const u8 = if (kinds.contains(.array) or kinds.contains(.object)) try closedJson(a, value) else null;
@@ -366,7 +370,9 @@ const Literal = struct {
                 'x', 'u', 'U' => blk: {
                     const n: usize = if (e == 'x') 2 else if (e == 'u') 4 else 8;
                     if (p.i + n > p.s.len) return error.Invalid;
-                    const v = std.fmt.parseInt(u21, p.s[p.i .. p.i + n], 16) catch return error.Invalid;
+                    const hex = p.s[p.i .. p.i + n];
+                    for (hex) |digit| if (!std.ascii.isHex(digit)) return error.Invalid;
+                    const v = std.fmt.parseInt(u21, hex, 16) catch return error.Invalid;
                     p.i += n;
                     try appendCode(p.a, out, v);
                     break :blk null;
@@ -399,6 +405,8 @@ const Literal = struct {
             ((p.s[p.i] == '+' or p.s[p.i] == '-') and p.i > start and (p.s[p.i - 1] == 'e' or p.s[p.i - 1] == 'E')))) p.i += 1;
         const text = p.s[start..p.i];
         if (text.len == 0) return error.Invalid;
+        // Check the whole token so a single underscore after a base prefix stays valid.
+        if (text[0] == '_' or text[text.len - 1] == '_' or std.mem.indexOf(u8, text, "__") != null) return error.Invalid;
         const sign: []const u8 = if (negative) "-" else "";
         if (text.len > 2 and text[0] == '0' and std.ascii.findIgnoreCase("xob", text[1..2]) != null) {
             const base: u8 = switch (std.ascii.toLower(text[1])) {
@@ -431,6 +439,38 @@ fn parseSchema(a: Allocator, text: []const u8) Allocator.Error!Schema {
     return .{ .value = value, .root = value };
 }
 
+test "invalid Python integer separators keep the original parameter text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try parseSchema(a, "{\"type\":\"integer\"}");
+    for ([_][]const u8{ "_", "_12", "1__2", "12_", "0x__F", "0b_", "0o__1", "0x1_", "0_xF", " -_12 " }) |text| {
+        try std.testing.expect(try pythonLiteral(a, text) == null);
+        try std.testing.expectEqualStrings(text, (try decode(a, text, schema, true)).string);
+    }
+}
+
+test "Python integers allow one separator between digits or after the base prefix" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try parseSchema(a, "{\"type\":\"integer\"}");
+    const cases = [_][2][]const u8{
+        .{ "1_000", "1000" },
+        .{ "0x_F", "15" },
+        .{ "0b_1010", "10" },
+        .{ "0o_77", "63" },
+        .{ "12", "12" },
+        .{ "-1_000", "-1000" },
+        .{ "0X_A_B", "171" },
+        .{ "0_0", "0" },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqualStrings(c[1], (try pythonLiteral(a, c[0])).?.int);
+        try std.testing.expectEqualStrings(c[1], (try decode(a, c[0], schema, true)).int);
+    }
+}
+
 test "decode parameters" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -444,4 +484,23 @@ test "decode parameters" {
     const py = try decode(a, "['a', None, True]", arr, true);
     try std.testing.expectEqualStrings("[\"a\", null, true]", try json.stringify(a, py, .{}));
     try std.testing.expectEqual(Value.null, (try decode(a, " None ", try parseSchema(a, "{\"type\": \"null\"}"), true)));
+}
+
+pub fn normalizeArguments(a: Allocator, s: *const Schemas, name: []const u8, args: Value) Allocator.Error!Value {
+    if (args != .object) return args;
+    const tool = s.get(try std.ascii.allocLowerString(a, name)) orelse return args;
+    return if (tool.normalize_arguments) normalize.normalize(a, args, tool.root) else args;
+}
+
+test "invalid Python hex escapes keep the original array text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try parseSchema(a, "{\"type\":\"array\"}");
+    for ([_][]const u8{ "['\\x+1']", "['\\u0_41']", "['\\U0000_041']" }) |text| {
+        try std.testing.expect(try pythonLiteral(a, text) == null);
+        try std.testing.expectEqualStrings(text, (try decode(a, text, schema, true)).string);
+    }
+    const valid = try decode(a, "['\\x41\\u00e9\\U0001F600']", schema, true);
+    try std.testing.expectEqualStrings("Aé😀", valid.array[0].string);
 }

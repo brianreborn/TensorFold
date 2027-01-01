@@ -115,6 +115,13 @@ pub const Rig = struct {
             return error.GpuFailed;
         }
     }
+
+    /// Ends a pass whose encoding failed and returns its error: Metal aborts on an encoder released unended.
+    pub fn cancel(_: *Rig, p: Pass, err: anytype) @TypeOf(err) {
+        p.e.end();
+        p.pool.pop();
+        return err;
+    }
 };
 
 /// A pipeline's bytes of static threadgroup memory, from Metal's own reflection.
@@ -124,7 +131,12 @@ pub fn tgMemory(p: mtl.Pipeline) usize {
 
 /// One kernel of a source compiled as the engine compiles (MLX's options).
 pub fn pipeline(device: mtl.Device, source: []const u8, name: []const u8) !mtl.Pipeline {
-    const lib = try mtl.Library.fromSource(device, source, mtl.CompileOptions.mlx());
+    return pipelineWith(device, source, name, mtl.CompileOptions.mlx());
+}
+
+/// One kernel of a source compiled with explicit Metal options.
+pub fn pipelineWith(device: mtl.Device, source: []const u8, name: []const u8, options: mtl.CompileOptions) !mtl.Pipeline {
+    const lib = try mtl.Library.fromSource(device, source, options);
     defer lib.deinit();
     return mtl.Pipeline.init(device, lib, name, false);
 }

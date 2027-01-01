@@ -1,6 +1,9 @@
 //! Row-store host regressions, kept separate from the storage owner.
 
 test {
+    _ = @import("active_kv_spill_test.zig");
+    _ = @import("active_kv_spill_policy_test.zig");
+    _ = @import("rows_forget_test.zig");
     _ = @import("handover_stores.zig");
     _ = @import("handover_bundle.zig");
     _ = @import("handover_bundle_test.zig");
@@ -8,6 +11,7 @@ test {
     _ = @import("rows_image.zig");
     _ = @import("rows_chain.zig");
     _ = @import("rows_file.zig");
+    _ = @import("rows_file_direct_test.zig");
     _ = @import("rows_write.zig").io;
     _ = @import("rows_test.zig");
     _ = @import("rows_spill_test.zig");
@@ -41,4 +45,5 @@ test {
     _ = @import("rows_cadence_floor_test.zig");
     _ = @import("rows_cadence_audit_test.zig");
     _ = @import("rows_cadence_slice_test.zig");
+    _ = @import("rows_point_test.zig");
 }

@@ -17,7 +17,9 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .link_libc = true,
         .imports = &.{ .{ .name = "core", .module = engine }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "template", .module = template }, .{ .name = "native_engines", .module = engines }, .{ .name = "living", .module = living }, .{ .name = "checkpoint_cli", .module = checkpoint_cli } },
     }) });
-    exe.root_module.addOptions("build_options", build_options);
+    const bom = build_options.createModule();
+    exe.root_module.addImport("build_options", bom);
+    engines.addImport("build_options", bom); // the served families read the engine version (the pair's identity fingerprint)
     _ = server_build.addTo(b, exe.root_module, target, .ReleaseSafe);
     if (test_step == null) {
         exe.root_module.strip = true;
@@ -27,6 +29,8 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const native = b.step("native", "tensorfold-native with the Metal engines into zig-out/native/bin (bundles: -Dcpu=apple_m1)");
     native.dependOn(&install.step);
     if (no_compiler) |fail| native.dependOn(fail);
+    const native_runtime = b.step("native-runtime", "tensorfold-native with runtime-compiled Metal engines (Day-0 / Myelin / MSL-from-source) without precompiled metallibs");
+    native_runtime.dependOn(&install.step);
     // Link libSystem's memcpy to avoid compiler-rt's weak replacement.
     const libc_mem = b.addSystemCommand(&.{ "sh", "-c", "nm -m \"$0\" | grep -q 'external _memcpy (from libSystem)' || { echo 'tensorfold-native links its own memcpy: find the typed std.json int parse or 128-bit float conversion that pulled in compiler-rt'; exit 1; }" });
     libc_mem.addArtifactArg(exe);
@@ -109,7 +113,13 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const flint_draft_host = b.step("test-flint-draft-host", "Flint draft config, taps and first-token metadata without devices");
     for ([_]*std.Build.Module{ engine, api.import_table.get("lanes").? }) |module|
         flint_draft_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"Flint DFlash2"} })).step);
+    const clef = b.step("test-clef2-metal-host", "Clef-2 host reductions and native Metal admission without a checkpoint");
+    const decisions = b.createModule(.{ .root_source_file = b.path("zig/src/native/clef_metal.zig"), .target = target, .optimize = .Debug, .link_libc = true });
+    for (engines.import_table.keys(), engines.import_table.values()) |name, module| decisions.addImport(name, module);
+    clef.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = core, .filters = &.{"Clef-2"} })).step);
+    clef.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = decisions })).step);
     const native_tests = b.step("test-native", "The Metal engines module's host-side tests");
+    native_tests.dependOn(clef);
     native_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engines })).step);
     const capabilities = b.createModule(.{ .root_source_file = b.path("zig/src/native/inkling2_capabilities_test.zig"), .target = target, .optimize = .Debug, .link_libc = true });
     for (engines.import_table.keys(), engines.import_table.values()) |name, module| capabilities.addImport(name, module);
@@ -143,5 +153,13 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } },
     }) });
     b.step("tf-flashnext-batch", "Flash Next shared rounds against fresh legacy replies with prompt admission and cancellation").dependOn(&b.addInstallArtifact(batch, .{}).step);
+    const paged = b.addExecutable(.{ .name = "tf-flashnext-horizon", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/flashnext_horizon.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine } },
+    }) });
+    b.step("tf-flashnext-horizon", "Flash Next --horizon-kv against the same engine without it: tokens, logits, attention rows and whole states").dependOn(&b.addInstallArtifact(paged, .{}).step);
     return exe;
 }
