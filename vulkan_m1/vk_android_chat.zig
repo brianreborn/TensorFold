@@ -447,10 +447,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const tokenizer = &eng.lab_tokenizer.?;
     const ids = try tokenizer.encodeMasked(a, prompt, spans);
     defer a.free(ids);
+    const has_prefilled_think_newline = std.mem.endsWith(u8, prompt, "<think>\n");
+    const has_prefilled_think = has_prefilled_think_newline or std.mem.endsWith(u8, prompt, "<think>");
     const markers: tok.Tokenizer.ChatMarkers = .{
         .tools = lab_tools,
         .preserve_thoughts = true,
-        .prefilled_think = ids.len > 0 and tokenizer.specialTokenId("<think>") == ids[ids.len - 1],
+        .prefilled_think = has_prefilled_think,
+        .prefilled_think_newline = has_prefilled_think_newline,
     };
     if (lab_choice) {
         var buf: [16384]u8 = undefined;

@@ -30,6 +30,9 @@ test "byte-level BPE with merges, added tokens and decode" {
     const skipped = try t.decode(a, ids, true);
     defer a.free(skipped);
     try std.testing.expectEqualStrings("ab abc", skipped);
+    const framed = try t.decodeForChat(a, &.{3}, true, .{ .prefilled_think_newline = true });
+    defer a.free(framed);
+    try std.testing.expectEqualStrings("<think>\nab", framed);
     try std.testing.expectEqual(@as(?u32, 7), t.specialTokenId("<|end|>"));
     try std.testing.expectEqual(@as(usize, 1), t.flagged_specials.len);
     const marker = (try t.tokenBytes(a, 7)).?;

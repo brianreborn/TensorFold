@@ -11,6 +11,14 @@ fn resolveThinking(default: bool, option: ?std.json.Value) !bool {
     return value.bool;
 }
 
+fn frameThinkNewline(a: std.mem.Allocator, rendered: []const u8, requested: bool, thinking: bool, callo: bool) ![]u8 {
+    const append = requested and thinking and !callo and std.mem.endsWith(u8, rendered, "<think>");
+    const out = try a.alloc(u8, rendered.len + @intFromBool(append));
+    @memcpy(out[0..rendered.len], rendered);
+    if (append) out[rendered.len] = '\n';
+    return out;
+}
+
 pub const RenderedPrompt = struct {
     s: []u8,
     input_limit: usize = 0,
@@ -52,6 +60,7 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     var tools: std.json.Value = .null;
     var input_limit: usize = 0;
     var enable_thinking = thinking;
+    var think_newline = false;
     if (messages.value.array.items.len > 0) {
         const first = messages.value.array.items[0];
         if (first == .object) {
@@ -72,12 +81,14 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
             // An explicit per-request false must override the engine's default. OR made a
             // recovery request unable to turn thinking off after a runaway thought.
             enable_thinking = try resolveThinking(enable_thinking, first.object.get("enable_thinking"));
+            think_newline = try resolveThinking(false, first.object.get("lab_think_newline"));
         }
     }
     // The Qwen template renders reasoning_content itself, once, before content and tool_calls.
     try context.put(temp, "enable_thinking", .{ .bool = enable_thinking });
     const result = try template.renderMarked(temp, &compiled, messages.value, tools, .{ .object = context }, specials.value, true, null, null);
-    const own = try a.dupe(u8, result.s);
+    const own = try frameThinkNewline(a, result.s, think_newline, enable_thinking,
+        std.mem.startsWith(u8, json, "[{\"lab_choice\":true,"));
     errdefer a.free(own);
     return .{ .s = own, .input_limit = input_limit, .spans = try a.dupe(template.Span, result.spans) };
 }
@@ -86,4 +97,24 @@ test "an explicit request can disable default thinking" {
     try std.testing.expect(try resolveThinking(true, .{ .bool = false }) == false);
     try std.testing.expect(try resolveThinking(false, .{ .bool = true }) == true);
     try std.testing.expect(try resolveThinking(true, null) == true);
+}
+
+test "newline after an open think marker is opt-in and excludes Callo" {
+    const a = std.testing.allocator;
+    const rendered = "assistant\n<think>";
+    const framed = try frameThinkNewline(a, rendered, true, true, false);
+    defer a.free(framed);
+    try std.testing.expectEqualStrings("assistant\n<think>\n", framed);
+    const off = try frameThinkNewline(a, rendered, false, true, false);
+    defer a.free(off);
+    try std.testing.expectEqualStrings(rendered, off);
+    const no_thinking = try frameThinkNewline(a, rendered, true, false, false);
+    defer a.free(no_thinking);
+    try std.testing.expectEqualStrings(rendered, no_thinking);
+    const callo = try frameThinkNewline(a, rendered, true, true, true);
+    defer a.free(callo);
+    try std.testing.expectEqualStrings(rendered, callo);
+    const already_framed = try frameThinkNewline(a, "assistant\n<think>\n", true, true, false);
+    defer a.free(already_framed);
+    try std.testing.expectEqualStrings("assistant\n<think>\n", already_framed);
 }
