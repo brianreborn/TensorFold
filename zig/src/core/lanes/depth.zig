@@ -1,6 +1,7 @@
 //! Draft depth by expected tokens a millisecond (Python family_depth.py DraftDepth and FamilyRounds._head_depth).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Predictor = @import("adaptive_depth.zig").Predictor;
 const Table = @import("table.zig").Table;
 const alloc = @import("allocate.zig");
 const ctx = @import("ctx_bucket.zig");
@@ -15,6 +16,8 @@ pub const State = struct {
     rounds: u64 = 0,
     last: ?i64 = null, // the depth this rule last chose: another must beat it by depth_margin
     probe: ?i64 = null, // a probe's depth for the next round (a lone window keeps it)
+    landed: bool = false, // the last round kept a probe and it landed: this one asks without waiting
+    probes: u32 = 0, // asks in a row after a grant of none
     plain: ?u64 = null,
     wait: ?u64 = null,
     ms: ?Table = null, // plain_guard: the stream's own round times for the active context bucket
@@ -25,13 +28,18 @@ pub const State = struct {
     copy_wait: ?u64 = null,
     copy_band: ?usize = null,
     copy_rounds: u64 = 0,
+    predictors: []Predictor = &.{},
     seen: []u64 = &.{},
+    observed: []u64 = &.{}, // sampled probes: the last real outcome at each depth
     depth_rounds: u64 = 0,
+    adjusted: u64 = 0, // TF_ADAPTIVE_DEPTH's forecasts in place of the fixed-rate step (#8034's adjusted_estimates)
     reprobe: @import("shared_reprobe.zig").Track = .{},
 
     pub fn deinit(st: *State, gpa: Allocator) void {
         gpa.free(st.p);
+        gpa.free(st.predictors);
         if (st.seen.len > 0) gpa.free(st.seen);
+        gpa.free(st.observed);
         if (st.ms) |*t| t.deinit(gpa);
         st.ms_ctx.deinit(gpa);
         if (st.copy_ms) |*t| t.deinit(gpa);
@@ -58,8 +66,10 @@ pub const Who = struct {
     stream: ?*anyopaque = null,
     sampled: bool = false, // keyed draws: host work a row that a greedy round does not have
     lone: bool = false, // a lone round priced from the stream's own times (lone_costs), whatever plain_guard says
+    streams: usize = 1, // the round's streams, copies and greedy ones too
     ctx_bucket: u8 = 0,
     ctx_pos: ?u64 = null,
+    first_costs: ?*const Table = null,
 };
 
 /// Whether a copied continuation is ahead of a stream (the round loop proposes; Python `_copy_proposal`).
@@ -80,6 +90,7 @@ pub const Rule = struct {
     shared_cap: u32 = 0, // Model.shared_mtp_cap: most a shared round chains a stream; a lone one chains most_drafts (0: off)
     family_costs: *const Table,
     shared_costs: *const Table,
+    lone_verify_costs: bool = false, // a lone round reads family_costs, as shared_costs hold a group's
     mtp_step_ms: f64,
     draft_step_ms: f64 = 0, // a shared round's draft past a stream's first (budgets price it)
     plain_guard: bool,
@@ -98,9 +109,7 @@ pub const Rule = struct {
     greedy_ms_ctx: ctx.ExtraTables = .{},
     shared_rounds: u64 = 0,
     greedy_overhead: std.ArrayList(Overhead) = .empty, // overhead from rounds without a sampled stream
-
     shared_price: @import("shared_price.zig").Prices = .{},
-
     hold_order: []usize = &.{}, // reused hold ordering, at most batch_rows entries
 
     pub fn deinit(r: *Rule) void {
@@ -121,8 +130,14 @@ pub const Rule = struct {
             const p = try r.gpa.dupe(f64, r.prior[0..n]);
             errdefer r.gpa.free(p);
             const seen = try r.gpa.alloc(u64, n);
+            errdefer r.gpa.free(seen);
             @memset(seen, 0);
-            who.state.* = .{ .p = p, .seen = seen };
+            const watch = r.granted_depth and r.plain_guard and r.k.keep_probes and who.sampled;
+            const observed: []u64 = if (watch) try r.gpa.dupe(u64, seen) else &.{};
+            errdefer r.gpa.free(observed);
+            const predictors: []Predictor = if (r.k.adaptive_depth) try r.gpa.alloc(Predictor, n) else &.{};
+            for (predictors, 0..) |*predictor, i| predictor.* = .init(p[i]);
+            who.state.* = .{ .p = p, .seen = seen, .observed = observed, .predictors = predictors };
         }
         return who.state.*.?.p;
     }
@@ -140,13 +155,9 @@ pub const Rule = struct {
             expected += chain;
         }
         st.reprobe.observed(expected, accepted, @max(1, r.k.reprobe_after / 2));
-        var j: i64 = 0;
-        while (j < n) : (j += 1) {
-            if (accepted < j) break;
-            const hit: f64 = if (accepted > j) 1.0 else 0.0;
-            const at: usize = @intCast(j);
-            p[at] += r.k.depth_rate * (hit - p[at]);
-            if (at < st.seen.len) st.seen[at] = st.depth_rounds;
+        for (0..@intCast(n)) |at| {
+            if (accepted < at) break;
+            @import("bonus_sample.zig").note(st, at, accepted > at, r.k.depth_rate);
         }
     }
 
@@ -194,7 +205,9 @@ pub const Rule = struct {
             } else if (w.sampled) r.round_ms_ctx.nearestGet(r.round_ms, w.ctx_bucket, drafts) else r.greedy_ms_ctx.nearestGet(r.greedy_ms, w.ctx_bucket, drafts);
             return ctx.estimateCtx(table.*, fallback, r.family_costs, drafts, r);
         };
-        const forward = r.family_costs.get(drafts + 1) orelse return null;
+        const first = if (who) |w| w.first_costs else null;
+        const opening = if (drafts > 0 and first != null) first.?.get(drafts + 1) else null;
+        const forward = opening orelse r.family_costs.get(drafts + 1) orelse return null;
         var modeled = forward + r.draftHeadMs(drafts);
         if (r.plain_guard) {
             // untimed: its model plus the least time a row of a timed round took beyond its model
@@ -214,7 +227,7 @@ pub const Rule = struct {
     /// The most expected tokens a ms, probing one depth farther every `depth_probe_every` rounds.
     pub fn depth(r: *Rule, who: Who) !i64 {
         const most = @min(@as(i64, r.most_drafts), who.draft_room - 1);
-        if (most <= 0) return 0;
+        if (most <= 0 or r.k.lane_depth > 0) return @max(0, @min(most, r.k.lane_depth));
         if (r.confidence_floor != null and !who.sampled and !r.k.floor_rates) return most;
         const p = try r.rates(who);
         if (r.family_costs.empty()) {
@@ -308,18 +321,17 @@ pub const Rule = struct {
         const granted = who.granted orelse return most;
         _ = try r.rates(who);
         const st = &who.state.*.?;
-        if (granted == 0) return if (!r.plain_guard or r.probePlain(st)) @min(most, r.k.draft_slack) else 0;
-        st.plain = 0;
-        st.wait = r.k.depth_probe_every;
-        return @min(most, @as(i64, granted) + r.slack(who));
+        @import("kept_probes.zig").limitWait(r, who);
+        if (granted == 0 and r.plain_guard and !st.landed and !r.probePlain(st)) return 0;
+        return @import("kept_probes.zig").ask(r, who, most, r.slack(who));
     }
 
     /// Python `_head_depth`: the next round's head drafts for a stream (0 when forced, 1 or none with a copy ahead).
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
         // one token left: a verify of the pending row alone gives it
-        const d: i64 = if (who.finished or who.draft_room <= 1) 0 else if (budget) |b| b else if (r.granted_depth)
+        const d: i64 = if (who.finished or who.draft_room <= 1) 0 else if (r.k.lane_depth > 0) @min(r.k.lane_depth, who.draft_room - 1) else if (budget) |b| b else if (r.granted_depth)
             try r.grantDepth(who.*)
-        else if (r.node_probabilities and !((who.sampled or r.k.floor_rates) and r.confidence_floor != null))
+        else if (r.node_probabilities and !(r.k.floor_rates or (who.sampled and r.confidence_floor != null)))
             @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1))
         else
             try r.depth(who.*);
@@ -533,7 +545,17 @@ pub const Rule = struct {
         return r.headCost(depths, r.batched_heads and pricedBatched());
     }
 
+    /// The depths a round's head cost is read from: a timed fixed block's resolved holds, else the budgets as before.
+    pub fn heldDepths(r: *const Rule, asked: []const i64, held: []const i64) []const i64 {
+        return if (r.k.fixed_draft_block and r.k.hold_costs.len > 0) held else asked;
+    }
+
     fn headCost(r: *const Rule, depths: []const i64, batched: bool) f64 {
+        if (r.k.fixed_draft_block and r.k.hold_costs.len > 0) { // a whole block a holding stream, as timed
+            var holds: usize = 0;
+            for (depths) |d| holds += @intFromBool(d > 0);
+            return if (holds == 0) 0 else hold_price.holdMs(r.k.hold_costs, holds, r.most_drafts);
+        }
         var steps: i64 = 0;
         for (depths) |d| steps = if (batched) @max(steps, d) else steps + d;
         return r.sharedStepMs() * @as(f64, @floatFromInt(steps));
@@ -545,13 +567,14 @@ pub const Rule = struct {
     }
 
     pub fn observeOverheadAt(r: *Rule, streams: u32, bucket: u8, rows: u64, ms: f64, sampled: bool, head_ms: f64) !void {
-        const forward = r.shared_costs.get(@intCast(rows)) orelse return;
+        const prices = if (streams == 1 and r.lone_verify_costs) r.family_costs else r.shared_costs;
+        const forward = prices.get(@intCast(rows)) orelse return;
         if (r.k.learn_rows) try r.row_cost.observeAt(r.gpa, streams, bucket, rows, ms - forward - head_ms, sampled);
         // rows the table underprices are no fixed cost: called fixed, they would make the next draft look cheaper
         const row_ms = r.row_cost.extraMsAt(streams, bucket, sampled);
         // no fit yet: a wide round's excess may be its rows, and adding it to the overhead draws the next round wider
         if (r.k.learn_rows and streams > 1 and row_ms == 0 and rows > streams) return;
-        const paid = alloc.rowTerm(r.shared_costs, true, .{ .row_ms = row_ms }, rows, streams);
+        const paid = alloc.rowTerm(prices, true, .{ .row_ms = row_ms }, rows, streams);
         const extra = if (ms - forward - paid > 0.0) ms - forward - paid else 0.0;
         const fixed = if (extra - head_ms > 0.0) extra - head_ms else 0.0;
         try ctx.addOverhead(Overhead, r.gpa, &r.overhead, streams, bucket, fixed, extra - fixed);
@@ -573,8 +596,5 @@ test {
     _ = @import("shared_price_modes_test.zig");
     _ = @import("shared_hold_pass_test.zig");
     _ = @import("shared_reprobe.zig");
-}
-
-test {
     _ = @import("shared_step_test.zig");
 }

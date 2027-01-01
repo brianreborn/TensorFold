@@ -314,3 +314,109 @@ test "FITQ drafter: golden fixture drafter.fitq passes container and metadata in
     try std.testing.expectEqualStrings("mtp_drafter.", info.source_prefix.?);
     try std.testing.expect(info.target_weights_sha256 == null);
 }
+
+fn inspectGrowthDrafter(allocator: std.mem.Allocator, path: []const u8, model_type: []const u8, prefix: []const u8) !void {
+    var info = try folder.inspectDrafter(allocator, std.testing.io, path, .{});
+    defer info.deinit();
+    try std.testing.expectEqualStrings(model_type, info.target_model_type);
+    try std.testing.expectEqualStrings(prefix, info.source_prefix.?);
+    try std.testing.expectEqualStrings(path, info.path);
+}
+
+test "FITQ drafter: returned arena owns metadata after growth and cleans up allocation failures" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const model_type = try a.alloc(u8, 4096);
+    @memset(model_type, 'm');
+    const prefix = try a.alloc(u8, 512);
+    @memset(prefix, 'p');
+    const hash = shaHex(model_cfg);
+    var f = try drafterFixture(a, model_type, &hash, null);
+    try setMeta(&f, "drafter", try std.fmt.allocPrint(a, "{{\"linear\":\"plain8\",\"source\":{{\"prefix\":\"{s}\"}},\"target\":{{\"config_sha256\":\"{s}\",\"model_type\":\"{s}\"}}}}", .{ prefix, hash, model_type }));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "growth.fitq", .data = try f.image(.{}) });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "growth.fitq", a);
+    try t.checkAllAllocationFailures(t.allocator, inspectGrowthDrafter, .{ path, model_type, prefix });
+}
+
+test "FITQ 1.0 folder: an annotation cannot substitute for the recorded config" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const original =
+        \\{
+        \\  "model_type": "test_model"
+        \\}
+    ;
+    const annotated =
+        \\{"model_type":"test_model","quantization_config":{"manifest":"fitq_manifest.json","quant_method":"fitq"}}
+    ;
+    var f = try modelFixture(arena.allocator(), original, false);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model.fitq", .data = try f.image(.{}) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = annotated });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tokenizer.json", .data = tokenizer_body });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", arena.allocator());
+    var why: fitq.Why = .{};
+    try t.expectError(error.SourceFileMismatch, folder.detectModel(t.allocator, t.io, dir, .{ .why = &why }));
+}
+
+pub fn unpinnedConfig(writeSynthV2: anytype) !void {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const original =
+        \\{
+        \\  "label": "caf\u00e9",
+        \\  "model_type": "test_v2",
+        \\  "text_config": {
+        \\    "eps": 1e-06
+        \\  }
+        \\}
+    ;
+    const annotated =
+        \\{"label":"café","model_type":"test_v2","quantization_config":{"manifest":"fitq_manifest.json","quant_method":"fitq"},"text_config":{"eps":1e-06}}
+    ;
+    var why: fitq.Why = .{};
+    const changed = try std.mem.replaceOwned(u8, arena.allocator(), annotated, "1e-06", "2e-06");
+    const open: [256]u8 = @splat('[');
+    const close: [256]u8 = @splat(']');
+    const deep = try std.mem.replaceOwned(u8, arena.allocator(), annotated, "1e-06", open ++ "0" ++ close);
+    inline for (.{ "legacy", "transformers" }, .{ original, original ++ "\n" }) |sub, source| {
+        const built = try writeSynthV2(arena.allocator(), t.io, tmp, sub, .{ .source_config = source, .pin_config = false });
+        const path = sub ++ "/config.json";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = annotated });
+        var info = (try folder.detectModel(t.allocator, t.io, built.dir, .{ .why = &why })).?;
+        defer info.deinit();
+        try t.expectEqualStrings(&shaHex(source), &std.fmt.bytesToHex(info.config_sha256, .lower));
+        try t.expectEqual(0, info.source_files_verified);
+
+        for ([_][]const u8{ changed, deep }) |invalid| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = invalid });
+            try t.expectError(error.SourceFileMismatch, folder.detectModel(t.allocator, t.io, built.dir, .{ .why = &why }));
+        }
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = source });
+        try t.expectError(error.BadQuantConfig, folder.detectModel(t.allocator, t.io, built.dir, .{ .why = &why }));
+    }
+
+    const extra = try writeSynthV2(arena.allocator(), t.io, tmp, "extra", .{ .source_config = original ++ "\n\n", .pin_config = false });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/config.json", .data = annotated });
+    try t.expectError(error.SourceFileMismatch, folder.detectModel(t.allocator, t.io, extra.dir, .{ .why = &why }));
+
+    const pinned = try writeSynthV2(arena.allocator(), t.io, tmp, "pinned", .{ .source_config = original });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pinned/config.json", .data = annotated });
+    for ([_]bool{ true, false }) |check|
+        try t.expectError(error.SourceFileMismatch, folder.detectModel(t.allocator, t.io, pinned.dir, .{ .check_source_files = check, .why = &why }));
+
+    const raw = try writeSynthV2(arena.allocator(), t.io, tmp, "raw", .{ .source_config = annotated, .pin_config = false });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "raw/config.json", .data = annotated });
+    var direct = (try folder.detectModel(t.allocator, t.io, raw.dir, .{ .why = &why })).?;
+    defer direct.deinit();
+    try t.expectEqualStrings(&shaHex(annotated), &std.fmt.bytesToHex(direct.config_sha256, .lower));
+}

@@ -264,6 +264,112 @@ test "CUDA TFQ v6: MoE EP-in-TP compaction preserves shared su_off and exact CPU
     }
 }
 
+test "CUDA TFQ v6: MoE width cuts keep gate and up rows exactly, and down's rank parts sum to the whole" {
+    const gpa = std.testing.allocator;
+    const width = @import("tfq6_moe_width.zig");
+    const experts: u32 = 3;
+    const dims: u32 = 256;
+    const inter: u32 = 384;
+    var prng = std.Random.DefaultPrng.init(0x7F666003);
+    const rng = prng.random();
+    var x: [dims]f32 = undefined;
+    for (&x) |*v| v.* = rng.float(f32) * 2.0 - 1.0;
+    var h: [inter]f32 = undefined;
+    for (&h) |*v| v.* = rng.float(f32) * 2.0 - 1.0;
+    const raw = try buildTestMoeShard(gpa, experts, dims, inter, true, true, 0xC3);
+    defer gpa.free(raw);
+    const p = try tfq6.validateTfp6Shard(raw);
+    const full = try moe.buildMoeMetas(gpa, p, experts, dims, inter, 0, experts);
+    defer gpa.free(full);
+    const Span = struct { lo: u32, len: u32 };
+    const cuts = [_][]const Span{ &.{ .{ .lo = 0, .len = 128 }, .{ .lo = 128, .len = 128 }, .{ .lo = 256, .len = 128 } }, &.{ .{ .lo = 0, .len = 256 }, .{ .lo = 256, .len = 128 } } };
+    for ([_]bool{ false, true }) |a8| for (cuts) |cut| for (full, 0..) |fm, e| {
+        var gate: [inter]f64 = undefined;
+        var up: [inter]f64 = undefined;
+        var down: [dims]f64 = undefined;
+        const gu_w: usize = @intCast(try tfq6.tensorU32Words(inter, dims, fm.gate_rate_x2));
+        const up_w: usize = @intCast(try tfq6.tensorU32Words(inter, dims, fm.up_rate_x2));
+        const dn_w: usize = @intCast(try tfq6.tensorU32Words(dims, inter, fm.down_rate_x2));
+        const gu_s: usize = @intCast(tfq6.matScales(inter, dims));
+        try tfq6.matvecRef(p.weights[@intCast(fm.gate_word_off)..][0..gu_w], p.scales[fm.gate_sc_off..][0..gu_s], inter, dims, fm.gate_rate_x2, p.su_sv[fm.gate_su_off..][0..dims], p.su_sv[fm.gate_sv_off..][0..inter], &x, a8, &gate);
+        try tfq6.matvecRef(p.weights[@intCast(fm.up_word_off)..][0..up_w], p.scales[fm.up_sc_off..][0..gu_s], inter, dims, fm.up_rate_x2, p.su_sv[fm.up_su_off..][0..dims], p.su_sv[fm.up_sv_off..][0..inter], &x, a8, &up);
+        try tfq6.matvecRef(p.weights[@intCast(fm.down_word_off)..][0..dn_w], p.scales[fm.down_sc_off..][0..gu_s], dims, inter, fm.down_rate_x2, p.su_sv[fm.down_su_off..][0..inter], p.su_sv[fm.down_sv_off..][0..dims], &h, a8, &down);
+        var sum: [dims]f64 = @splat(0.0);
+        for (cut) |s| {
+            var c = try width.compact(gpa, p, width.Held{ .shard = p }, 1, experts, dims, inter, s.lo, s.len);
+            defer c.deinit(gpa);
+            const cw = std.mem.bytesAsSlice(u32, c.words);
+            const cs = std.mem.bytesAsSlice(u16, c.scales);
+            const cv = std.mem.bytesAsSlice(u16, c.su_sv);
+            const cm = c.metas[e];
+            try std.testing.expectEqual(cm.gate_su_off, cm.up_su_off);
+            const n: usize = s.len;
+            const sc: usize = @intCast(tfq6.matScales(s.len, dims));
+            var y: [inter]f64 = undefined;
+            try tfq6.matvecRef(cw[@intCast(cm.gate_word_off)..], cs[cm.gate_sc_off..][0..sc], s.len, dims, cm.gate_rate_x2, cv[cm.gate_su_off..][0..dims], cv[cm.gate_sv_off..][0..n], &x, a8, y[0..n]);
+            for (0..n) |i| try std.testing.expectEqual(gate[s.lo + i], y[i]);
+            try tfq6.matvecRef(cw[@intCast(cm.up_word_off)..], cs[cm.up_sc_off..][0..sc], s.len, dims, cm.up_rate_x2, cv[cm.up_su_off..][0..dims], cv[cm.up_sv_off..][0..n], &x, a8, y[0..n]);
+            for (0..n) |i| try std.testing.expectEqual(up[s.lo + i], y[i]);
+            var part: [dims]f64 = undefined;
+            try tfq6.matvecRef(cw[@intCast(cm.down_word_off)..], cs[cm.down_sc_off..][0..sc], dims, s.len, cm.down_rate_x2, cv[cm.down_su_off..][0..n], cv[cm.down_sv_off..][0..dims], h[s.lo..][0..n], a8, &part);
+            for (&sum, part) |*a, b| a.* += b;
+        }
+        for (down, sum) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-9 * (1.0 + @abs(want)));
+    };
+    // off the 128 grid, past the width, or empty: refused
+    for ([_]Span{ .{ .lo = 64, .len = 128 }, .{ .lo = 256, .len = 256 }, .{ .lo = 0, .len = 0 }, .{ .lo = 0, .len = 192 } }) |s|
+        try std.testing.expectError(error.InvalidTfq6Geometry, width.compact(gpa, p, width.Held{ .shard = p }, 1, experts, dims, inter, s.lo, s.len));
+}
+
+test "CUDA TFQ v6: a width cut reads each tensor once, on one thread or many, and refuses words that changed" {
+    const gpa = std.testing.allocator;
+    const width = @import("tfq6_moe_width.zig");
+    const raw = try buildTestMoeShard(gpa, 5, 256, 384, true, true, 0xC4);
+    defer gpa.free(raw);
+    const p = try tfq6.validateTfp6Shard(raw);
+    const Counted = struct {
+        shard: tfq6.Tfp6Shard,
+        seen: *[15]std.atomic.Value(u32),
+        lost: usize = 15, // a tensor whose read fails
+
+        pub fn room(_: @This(), bytes: usize) usize {
+            return bytes + 1;
+        }
+
+        pub fn words(c: @This(), buf: []align(std.heap.page_size_min) u8, m: *align(1) const tfq6.Tfp6TensorMeta) ![]const u8 {
+            for (c.shard.metas, c.seen, 0..) |*other, *n, i| if (other == m) {
+                _ = n.fetchAdd(1, .monotonic);
+                if (i == c.lost) return error.ReadFailed;
+            };
+            const from = std.mem.sliceAsBytes(c.shard.tensorWords(m));
+            @memset(buf, 0xAA); // no reader's room is another's
+            @memcpy(buf[1..][0..from.len], from);
+            return buf[1..][0..from.len];
+        }
+    };
+    var one = try width.compact(gpa, p, width.Held{ .shard = p }, 1, 5, 256, 384, 128, 256);
+    defer one.deinit(gpa);
+    for ([_]usize{ 0, 1, 3, 8, 99 }) |readers| {
+        var seen: [15]std.atomic.Value(u32) = @splat(.init(0));
+        var many = try width.compact(gpa, p, Counted{ .shard = p, .seen = &seen }, readers, 5, 256, 384, 128, 256);
+        defer many.deinit(gpa);
+        try std.testing.expectEqualSlices(u8, one.words, many.words);
+        try std.testing.expectEqualSlices(u8, one.scales, many.scales);
+        try std.testing.expectEqualSlices(u8, one.su_sv, many.su_sv);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(one.metas), std.mem.sliceAsBytes(many.metas));
+        for (&seen) |*n| try std.testing.expectEqual(@as(u32, 1), n.load(.monotonic));
+        for (0..15) |lost| try std.testing.expectError(error.ReadFailed, width.compact(gpa, p, Counted{ .shard = p, .seen = &seen, .lost = lost }, readers, 5, 256, 384, 128, 256));
+    }
+    // a changed byte in any tensor, in the rank's cut or out of it, and in those of an expert the layer does not take
+    for (p.metas) |*m| for ([_]u64{ 0, m.word_count * 4 - 1 }) |b| {
+        const at: usize = @intCast(p.header.off_weights + m.word_off * 4 + b);
+        raw[at] ^= 1;
+        defer raw[at] ^= 1;
+        for ([_]usize{ 1, 8 }) |readers| for ([_]u32{ 4, 5 }) |experts|
+            try std.testing.expectError(error.Tfq6ChecksumMismatch, width.compact(gpa, p, width.Held{ .shard = p }, readers, experts, 256, 384, 128, 256));
+    };
+}
+
 test "CUDA TFQ v6: MoE bucketing geometry, maxTiles bound, and EP-in-TP sentinel permutation" {
     const gpa = std.testing.allocator;
     try std.testing.expectEqual(@as(u32, 8), moe.pickTileBm(4, 8, 128));
@@ -414,8 +520,31 @@ test "CUDA TFQ v6: MoE metadata refuses padded projections, which the MoE kernel
 }
 
 test "CUDA TFQ v6: the dense shard store is compiled with the host checks" {
-    // nothing else references it yet, and Zig compiles only what is referenced
+    // Zig compiles only what is referenced
     std.testing.refAllDecls(@import("tfq6_store.zig").Tfp6Store);
+}
+
+test "CUDA TFQ v6: a folder's dense shards are read through links, experts' ones passed over, anything but a file refused" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const Store = @import("tfq6_store.zig").Tfp6Store;
+    const d: @import("driver.zig").Driver = .{ .lib = undefined, .api = undefined }; // no shard here reaches the device
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "moe_L01.tffp6", .data = "not a shard" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "blob", .data = "not a shard" });
+    var none = try Store.loadDir(t.allocator, t.io, &d, dir);
+    defer none.deinit();
+    try t.expectEqual(0, none.tensors.count());
+    try tmp.dir.createDirPath(t.io, "a.tffp6");
+    try t.expectError(error.InvalidTfq6Shard, Store.loadDir(t.allocator, t.io, &d, dir));
+    try tmp.dir.deleteDir(t.io, "a.tffp6");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.tffp6", .data = "" });
+    try t.expectError(error.InvalidTfq6Shard, Store.loadDir(t.allocator, t.io, &d, dir));
+    try tmp.dir.deleteFile(t.io, "a.tffp6");
+    tmp.dir.symLink(t.io, "blob", "b.tffp6", .{}) catch return error.SkipZigTest;
+    try t.expectError(error.InvalidTfq6Shard, Store.loadDir(t.allocator, t.io, &d, dir)); // read, and no shard
 }
 
 test "CUDA TFQ v6: a Col-TP slice keeps a padded last block's checkpoint rows, and no rows take no Split-K" {
@@ -427,4 +556,10 @@ test "CUDA TFQ v6: a Col-TP slice keeps a padded last block's checkpoint rows, a
     full.orig_n = 0;
     try std.testing.expectEqual(@as(u32, 128), (try full.sliceRows(384, 128)).effN());
     try std.testing.expectEqual(@as(u32, 1), base.pickSplitK(4096, 14336, 0));
+}
+
+test {
+    _ = @import("tfq6_smem_dedup_test.zig");
+    _ = @import("tfq6_moe_tile_test.zig");
+    _ = @import("tfq6_project.zig");
 }

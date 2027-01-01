@@ -28,7 +28,8 @@ fn changed(field: []const u8, value: std.json.Value, wanted: []const u8) !void {
 }
 test "Qwen4 admission: every unsupported semantic is refused by name" {
     try changed("new_rotary_method", .{ .string = "unknown" }, "new_rotary_method");
-    try changed("model_type", .{ .string = "qwen4_exp" }, "model_type");
+    try changed("model_type", .{ .string = "qwen4_unknown" }, "model_type");
+    try changed("model_type", .{ .string = "qwen4_exp" }, "moe_intermediate_size");
     try changed("intermediate_size", .{ .integer = 0 }, "intermediate_size");
     try changed("hidden_act", .{ .string = "gelu" }, "hidden_act");
     try changed("attention_bias", .{ .bool = true }, "attention_bias");
@@ -218,4 +219,8 @@ test "Qwen4 packed experts select the routed graph and refuse different router s
     const altered = try std.json.Stringify.valueAlloc(mem, std.json.Value{ .object = object }, .{});
     try std.testing.expectError(error.UnsupportedQwen4, cfg.parse(a, altered, &problem));
     try std.testing.expectEqualStrings("norm_topk_prob", problem.name());
+}
+
+test "Qwen4 admission: ple_embed_dim exceeding u32 refuses by name" {
+    try changed("ple_embed_dim", .{ .integer = 4294967296 }, "ple_embed_dim");
 }

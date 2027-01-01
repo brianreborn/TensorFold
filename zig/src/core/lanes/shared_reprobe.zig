@@ -19,11 +19,13 @@ pub const Track = struct {
     requested: u64 = 0, // re-probes asked of the head
     held: u64 = 0, // re-probes the head proposed (a verify found drafts held)
     verified: u64 = 0, // re-probes a verify kept rows of
+    landed: bool = false, // a draft of the stream's own head was kept
 
     /// A verified head draft: feedback. `enough` priced grants in a row that kept what they priced end the backoff.
     pub fn observed(t: *Track, expected: f64, accepted: i64, enough: u64) void {
         t.idle = 0;
         t.peers = 0;
+        t.landed = t.landed or accepted > 0;
         if (t.probed) {
             t.probed = false;
             return;
@@ -56,15 +58,19 @@ fn capacity(e: *Engine, s: *Stream) u32 {
 fn eligible(e: *Engine, p: win.Plan) bool {
     const s = p.stream;
     return s.drafts and !s.finished and !s.paused and s.force.items.len == 0 and s.draftRoom() > 1 and
-        p.kind != .copy and !p.context_copy and e.cfg.most_drafts > 0 and capacity(e, s) > 0;
+        p.kind != .copy and !p.context_copy and e.cfg.most_drafts > 0 and capacity(e, s) > 0 and @import("block_pay.zig").worthwhile(e, s, s.draftRoom());
 }
 
 /// After a shared round's budgets: count each eligible head stream's run, ask one re-probe, refuse a lost stream.
 pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets: []i64) !void {
     const k = e.rule.k;
-    if (plans.len < 2 or !e.cfg.shared_heads or (e.cfg.plain_streams > 0 and plans.len >= e.cfg.plain_streams)) return;
+    if (plans.len < 2 or !e.cfg.headsAt(plans.len + e.arriving.*) or (e.cfg.plain_streams > 0 and plans.len >= e.cfg.plain_streams)) return;
     // granted depths price their own zero-grant probe (depth.zig grantDepth, hold_price.zig payHolds)
     if (e.cfg.granted_depth) return;
+    // a family row policy (Engine.trim) owns every window's rows and never runs keep(): its zero-draft runs are its own
+    if (e.trim != null) return;
+    // Flash Next's untimed CUDA profile used node chances without shared re-probes.
+    if (e.cfg.shared_price_policy == .flashnext_cuda_mtp) return;
     // a paired plain price re-trials drafting once its drafted point goes stale (shared_price.zig)
     if (e.rule.sharedPriceAt(plans.len, ctx.ofPlans(plans), win.anySampled(plans)) != null) return;
     // one re-probe in flight: its rows wait for a verify; a stream that left drafting drops them

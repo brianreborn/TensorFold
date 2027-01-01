@@ -7,8 +7,11 @@ const ops = @import("ops.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
 const loop_math = @import("loop_math_cuda.zig");
+const core = @import("core");
 const engine = @import("loop_engine.zig");
 const dspark = @import("dspark.zig");
+const vision = @import("vision.zig");
+pub const ImageRows = @import("cuda_vision.zig").ImageRows;
 
 const Model = engine.Model;
 const Kernels = engine.Kernels;
@@ -79,10 +82,30 @@ fn piecesOf(parts: []const Part, grid: bool, out: *[max_slots]Part) error{BadLoo
 /// Every chain's rows in one pass; logits of rows [head0, head0 + heads). Each stream's bits are its solo forward's.
 pub const Frame = struct { parts: [max_slots]Part, groups: [max_slots]Group, streams: usize, n_groups: usize, rows: usize, spans: [max_slots]Part, n_spans: usize };
 
+/// Ensure every spliced image position in this chunk holds the image placeholder token.
+pub fn validateImagePlaceholders(tokens: []const u32, p0: usize, spans: []const vision.Span, image_token: u32) !void {
+    const hi = p0 + tokens.len;
+    for (spans) |sp| {
+        const cut = core.image_rows.cut(sp, p0, hi) orelse continue;
+        for (tokens[cut.at - p0 ..][0..cut.n]) |tok| {
+            if (tok != image_token) return error.Inkling2VisionPlacement;
+        }
+    }
+}
+
 /// Validate and stage live host metadata before stream capture starts.
 pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, record: bool) !void {
     const f = try prepare(m, s, chains, head0, heads, record);
     try launches(m, k, s, &f, head0, heads, record);
+}
+
+/// Prompt chunk forward with optional BF16 image row splicing after normed token embeddings.
+pub fn forwardWithImages(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, record: bool, images: ?ImageRows) !void {
+    const im = images orelse return forward(m, k, s, chains, head0, heads, record);
+    if (chains.len != 1 or record) return error.Inkling2VisionPlacement;
+    try validateImagePlaceholders(chains[0].tokens, chains[0].p0, im.spans, m.w.c.image_token);
+    const f = try prepare(m, s, chains, head0, heads, record);
+    try launchesWithImages(m, k, s, &f, head0, heads, record, im);
 }
 
 /// Native decode/verification entry; prompt forwards retain their direct entry point.
@@ -128,7 +151,7 @@ fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, heads
         const n = ch.tokens.len;
         if (n == 0 or ch.slot >= m.n_slots or ch.p0 + n > m.context or (record and n > window_rows)) return error.BadLoopRows;
         for (chains[0..i]) |o| if (o.slot == ch.slot) return error.BadLoopRows;
-        if (rows + n > pass_rows or (chains.len > 1 and rows + n > engine.round_rows)) return error.BadLoopRows;
+        if (rows + n > m.pass_rows or (chains.len > 1 and rows + n > engine.round_rows)) return error.BadLoopRows;
         for (ch.tokens, 0..) |token, j| {
             ids[rows + j] = @intCast(token);
             pos[rows + j] = @intCast(ch.p0 + j);
@@ -164,12 +187,24 @@ fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, heads
     try m.upload(s, m.s.seg_of, std.mem.sliceAsBytes(seg_of[0..rows]));
     try m.upload(s, m.s.segs, std.mem.sliceAsBytes(segs[0..n_pieces]));
     try m.upload(s, m.s.tiles, std.mem.sliceAsBytes(tiles[0 .. groups.len * 2 * max_tiles]));
+    if (chains.len > 1) {
+        var conv: [max_slots * 6]i32 = @splat(0); // convAll's one launch: each stream's rows and slot, its history
+        for (parts[0..chains.len], 0..) |p, i| {
+            conv[i * 4 ..][0..4].* = .{ @intCast(p.row0), @intCast(p.n), @intCast(p.slot), 0 };
+            std.mem.writeInt(u64, std.mem.asBytes(conv[max_slots * 4 + i * 2 ..][0..2]), m.slots[p.slot].hist.ptr, .little);
+        }
+        try m.upload(s, m.s.conv_segs, std.mem.sliceAsBytes(&conv));
+    }
     const split = n_pieces > chains.len; // a split pass's row dots run a call a piece; else one call
     return .{ .parts = parts, .groups = group_buf, .streams = chains.len, .n_groups = groups.len, .rows = rows, .spans = pieces, .n_spans = if (split) n_pieces else 0 };
 }
 
 /// Only device work over staged metadata; direct execution and graphs call this same function.
 pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool) !void {
+    return launchesWithImages(m, k, s, f, head0, heads, record, null);
+}
+
+fn launchesWithImages(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool, images: ?ImageRows) !void {
     const c = m.w.c.text;
     const h: usize = c.hidden;
     const rows = f.rows;
@@ -186,6 +221,9 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
     }
 
     try ops.embed(&k.glue, s, m.s.ids, rows, m.w.embed, m.w.embed_norm, m.s.partial_a, h, c.eps);
+    if (images) |im| if (im.spans.len > 0) {
+        try vision.splice(m.d, s, c.hidden, im.rows, im.spans, ps[0].p0, ps[0].p0 + ps[0].n, m.s.partial_a);
+    };
     var partial = m.s.partial_a;
     var next = m.s.partial_b;
     var n_blocks: usize = 0;
@@ -385,8 +423,20 @@ fn rowdots(k: *const Kernels, s: cuda.Stream, spans: []const Part, x: u64, w: u6
     for (spans) |p| try ops.rowdot(&k.glue, s, x + p.row0 * c * 2, w, out + p.row0 * out_row, p.n, j, c, out_bf16, sigmoid);
 }
 
-/// A conv site, one launch a stream's rows on its slot; with `record` its history too.
+/// A conv site: one launch over every stream's rows, each on its slot (and with `record`, its history).
 fn convAll(m: *Model, k: *const Kernels, s: cuda.Stream, ps: []const Part, record: bool, visit: u32, site: usize, a: ops.ConvArgs, rb: RowBytes) !void {
+    if (ps.len > 1) {
+        var all = a;
+        m.slot = 0;
+        all.state = m.convOf(visit, site);
+        all.state_stride = @intCast(m.stride() / 4);
+        all.segs = m.s.conv_segs;
+        all.hists = if (record) m.s.conv_segs + max_slots * 16 else 0;
+        all.hist = if (record) m.histOf(visit, site) - m.slots[0].hist.ptr else 0;
+        for (ps) |p| all.rows = @max(all.rows, @as(i32, @intCast(p.n)));
+        m.slot = ps[ps.len - 1].slot;
+        return ops.conv(&k.glue, s, all, ps.len);
+    }
     for (ps) |p| {
         var one = a;
         m.slot = p.slot;

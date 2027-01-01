@@ -10,7 +10,7 @@ const Rows = experts.Rows;
 const Layer = experts.Layer;
 
 /// nvfp4_expert_waves<2, 2, 4> (SwiGLU gate-up), <1, 0, 4> (fp32 down), nvfp4_expert_half<2, 2, 4>: fns 4, 5, 6.
-pub const symbols = [3][:0]const u8{
+pub const symbols = [_][:0]const u8{
     "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi2ELi2ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
     "_ZN16tf_nvfp4_experts18nvfp4_expert_wavesILi1ELi0ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
     "_ZN16tf_nvfp4_experts17nvfp4_expert_halfILi2ELi2ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
@@ -32,6 +32,31 @@ pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: P
     const classic = e.resident[if (gate) 0 else 1] * e.warps;
     const fi = pick(gate, items, nb, e.resident[first + 2] * e.warps, classic) orelse return e.run(s, epi, in, l, p, out, items, skip);
     return entry(e, fi, s, in, l, p, out, items, skip);
+}
+
+/// Small-item (pt == 16) sm_70 quarter-unit decode/verify path; falls back to `run` on sm_80+ or other epilogues.
+pub fn runRow1(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+    const gate = epi == .up;
+    if ((gate and l.relu2) or (!gate and epi != .down_f32)) return run(e, s, epi, in, l, p, out, items, skip);
+    const fi: usize = if (gate) 0 else 1;
+    if (e.row1.fns[fi].handle == null) return run(e, s, epi, in, l, p, out, items, skip);
+    const kg = (if (gate) l.dims else l.width) / 32;
+    const nb = (if (gate) l.width else l.dims) / Nvfp4Experts.cols;
+    const grid = @min(items * nb * 4, e.row1.resident[fi]);
+    if (grid < 1) return;
+    var a: launch_.Args = .{};
+    a.add(in.x);
+    a.add(@as(i32, @intCast(in.stride)));
+    a.add(@as(i32, @intCast(if (gate) in.slots else 0)));
+    a.add(if (gate) l.up else l.down);
+    a.add(if (gate) l.up_scale else l.down_scale);
+    a.add(@as(i32, @intCast(kg)));
+    a.add(@as(i32, @intCast(nb)));
+    for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
+    a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
+    a.add(if (gate) l.limit else @as(f32, 0.0));
+    a.add(skip);
+    try launch_.launch(e.row1.fns[fi], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
 }
 
 /// Entry `fi` (4 waves gate-up, 5 waves down, 6 half gate-up) on a 16-pair plan of at most `items` items.

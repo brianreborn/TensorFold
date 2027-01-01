@@ -9,6 +9,7 @@ import { skillSuggestionDiff } from '../../agent/suggestions'
 import { artifactPathAccessKind, artifactPreview, artifactsForThread, redactArtifactRecord, MAX_INLINE_ARTIFACT_CHARS } from '../../agent/artifacts'
 import { readArtifactTextBounded, readArtifactTextPrefix } from '../../agent/artifact-files'
 import { store } from '../state'
+import { markLocalComposerPayload } from '../../agent/web-fetch-vetting'
 import type { StartLoopInput } from './loop-host'
 
 interface LoopHostLike {
@@ -110,7 +111,10 @@ export function registerMiscIpc(deps: MiscIpcDeps) {
     const next = result.content != null && artifact.path
       ? { ...result.artifact, inlineText: result.content.slice(0, MAX_INLINE_ARTIFACT_CHARS), path: null, provenance: { ...result.artifact.provenance, sourceRef: result.artifact.provenance.sourceRef ?? artifact.path } }
       : result.artifact
-    store.artifacts[at] = next
+    // The file read can yield to new, deleted or purged artifacts, so the saved index may name another record.
+    const live = store.artifacts.findIndex((a) => a.id === id)
+    if (live < 0 || store.artifacts[live] !== artifact) throw new Error('The artifact changed during redaction; redact it again.')
+    store.artifacts[live] = next
     deps.persistArtifacts()
     await auditEvent('artifact.redacted', { artifactId: auditPreview(id), status: next.redaction, hits: next.redactionReport.reduce((sum, r) => sum + r.count, 0) })
     return next
@@ -152,7 +156,8 @@ export function registerMiscIpc(deps: MiscIpcDeps) {
   })
   handle('agent:cancel', async (_e, threadId: string) => deps.cancelThreadRun(threadId))
   handle('agent:cue', async (_e, payload: CueRunPayload): Promise<CueRunResult> => deps.guideThreadRun(payload))
-  handle('agent:start', async (_e, payload: StartRunPayload) => deps.startThreadRun(payload))
+  // Only this local composer entry point marks a run's text as typed by the local user.
+  handle('agent:start', async (_e, payload: StartRunPayload) => deps.startThreadRun(markLocalComposerPayload({ ...payload })))
 
   handle('loop:start', async (_e, input: StartLoopInput) => loopHost.startLoop(input))
   handle('loop:list', async () => loopHost.getLoops())

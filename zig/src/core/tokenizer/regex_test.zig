@@ -83,6 +83,24 @@ test "Ling's pre-tokenizer pattern: possessive quantifiers never give back, as t
     try std.testing.expectError(error.UnsupportedRegex, Regex.compile(a, "(?:a?)++"));
 }
 
+test "Oniguruma hex bytes form one UTF-8 character before quantifiers and ranges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const re = try Regex.compile(a, "\\xC3\\xA9+|[\\xE2\\x80\\x80-\\xE2\\x80\\x8A]|\\xF0\\x9F\\x8C\\x8D|\\x21\\x{E9}");
+    const got = try splitAll(&re, "caféé\u{2009}\u{1F30D}!é");
+    defer std.testing.allocator.free(got);
+    try expectPieces(&.{ "éé", "\u{2009}", "\u{1F30D}", "!é" }, got);
+
+    const short = try Regex.compile(a, "\\xAq");
+    const line = try splitAll(&short, "\nq");
+    defer std.testing.allocator.free(line);
+    try expectPieces(&.{"\nq"}, line);
+
+    for ([_][]const u8{ "\\xC3", "[\\xC3]", "\\x80", "\\xC3\\x41", "\\xF0\\x9F" }) |bad|
+        try std.testing.expectError(error.UnsupportedRegex, Regex.compile(a, bad));
+}
+
 test "counted repetition, ranges and refusals" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -140,6 +158,15 @@ test "security: a pattern nested, repeated or quantified past the compiler's lim
     // quantifiers on one element: eight compile, a ninth does not
     _ = try Regex.compile(a, "a{1}{1}{1}{1}{1}{1}{1}{1}");
     try std.testing.expectError(error.UnsupportedRegex, Regex.compile(a, "a{1}{1}{1}{1}{1}{1}{1}{1}{1}"));
+    // empty groups beside one instruction multiply the compiler's work and not its program: refused at the work limit
+    const empties = try a.alloc(u8, 2 * 64);
+    for (0..64) |i| @memcpy(empties[2 * i ..][0..2], "()");
+    try std.testing.expectError(error.UnsupportedRegex, Regex.compile(a, try std.mem.concat(a, u8, &.{ "(?:", empties, "a){1000}{60}" })));
+    _ = try Regex.compile(a, try std.mem.concat(a, u8, &.{ "(?:", empties, "a){100}{60}" }));
+    // a body that compiles to nothing is emitted once whatever its counts: 1000^8 repeats of it add no instruction
+    const stacked = try std.mem.concat(a, u8, &.{ "(?:", empties, "){1000}{1000}{1000}" });
+    for ([_][]const u8{ "(){1000}{1000}{1000}{1000}{1000}{1000}{1000}{1000}", "(?:a{0}){1000}{1000}{1000}{1000}{1000}{1000}{1000}", stacked }) |nothing|
+        try std.testing.expectEqual(@as(usize, 1), (try Regex.compile(a, nothing)).prog.len);
 }
 
 test "the split patterns checkpoints ship use a small part of their allowance on long runs" {
@@ -246,4 +273,79 @@ test "ERNIE 5.5's 510-digit pattern, whose work grows with the square of a run, 
         const allowed = regex.work_base + regex.work_per_byte * text.len;
         try std.testing.expect((allowed - m.left) * 4 < allowed);
     }
+}
+
+test "optimized VM preserves backtracking, deep inline-stack spill, and OOM safety" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pa = arena.allocator();
+
+    // Non-tail class repeat followed by overlapping char must still backtrack cleanly.
+    const back = try Regex.compile(pa, "[ab]+b|[ab]+");
+    const got = try splitAll(&back, "aaab aaaa");
+    defer a.free(got);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("aaab", got[0]);
+    try std.testing.expectEqualStrings("aaaa", got[1]);
+
+    // Deep backtracking (> 64 frames) spills from inline stack to heap without leaking.
+    const deep = try Regex.compile(pa, "[a]+x");
+    var run: [129]u8 = @splat('a');
+    run[128] = 'x';
+    const d_got = try splitAll(&deep, &run);
+    defer a.free(d_got);
+    try std.testing.expectEqual(@as(usize, 1), d_got.len);
+    try std.testing.expectEqualStrings(&run, d_got[0]);
+
+    // FailingAllocator leak check across findAll on Qwen pattern.
+    const qwen = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    const sample = "It'S x'\u{17F} 12 caf\u{E9}  \n\n  hi!!\r\n  hello world 123 hello world 123 hello world 123 hello world 123";
+    const re = try Regex.compile(pa, qwen);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = i });
+        const fa = failing.allocator();
+        {
+            var m = Matcher{ .a = fa };
+            defer m.deinit();
+            var spans: std.ArrayList([2]usize) = .empty;
+            defer spans.deinit(fa);
+            if (re.findAll(&m, sample, &spans)) |_| {} else |err| if (!failing.has_induced_failure) return err;
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(i >= 1);
+}
+
+test "security: backtrack frames a pattern leaves stop at the text's frame allowance, not at the heap's end" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 32 lazy optionals skipped for each `a` taken: 33 frames a byte, each found missing only once `b` is not there
+    const re = try Regex.compile(a, "(?:" ++ comptime lazy32() ++ "a)+b");
+    const text = try a.alloc(u8, 20_000);
+    @memset(text, 'a');
+    var m = Matcher{ .a = std.testing.allocator };
+    defer m.deinit();
+    try std.testing.expectError(error.RegexBudget, re.find(&m, text, 0));
+    try std.testing.expect(m.stack.capacity <= 2 * @import("regex_opt.zig").maxFrames(text.len));
+    try std.testing.expectEqual(@as(usize, 0), m.stack.items.len);
+    // a long run a real pattern takes one frame a byte for still splits as before
+    const qwen = try Regex.compile(a, "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+");
+    const spaces = try a.alloc(u8, 300_001);
+    @memset(spaces, ' ');
+    spaces[spaces.len - 1] = 'x';
+    const got = try splitAll(&qwen, spaces);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqual(@as(usize, 299_999), got[0].len);
+    try std.testing.expectEqualStrings(" x", got[1]);
+}
+
+fn lazy32() []const u8 {
+    var out: []const u8 = "";
+    for (0..32) |_| out = out ++ "a??";
+    return out;
 }

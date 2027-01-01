@@ -10,15 +10,16 @@ const forward = @import("forward.zig");
 const prompt = @import("prompt.zig");
 const pipelines = @import("pipelines.zig");
 const snapshots = @import("snapshots.zig");
+const startup = @import("target_startup.zig");
 const tree_ = @import("tree.zig");
 const steps = @import("prompt_steps.zig");
-const picks = @import("picks.zig");
+const logprob = @import("target_logprob.zig");
+const Row = lanes.logprob.Row;
 const vision = @import("vision.zig");
 const vw = @import("vision_weights.zig");
 const vt = @import("vision_tower.zig");
 const vrows = @import("vision_rows.zig");
 const prep = @import("vision_prep.zig");
-const pick = @import("pick.zig");
 const round_prof = @import("round_prof.zig");
 const pool_ = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
@@ -67,7 +68,6 @@ pub const Behind = struct {
 };
 /// What the target did, for the tests and the logs; `most_between`: the most launches between two of a prompt's pieces.
 pub const Stats = struct { prompts: u64 = 0, prompt_rows: u64 = 0, hits: u64 = 0, cached_rows: u64 = 0, windows: u64 = 0, rows: u64 = 0, rewinds: u64 = 0, launches: u64 = 0, history_rows: u64 = 0, pieces: u64 = 0, abandoned: u64 = 0, most_between: u64 = 0 };
-
 pub const Slot = @import("target_slot.zig").Slot;
 pub const Target = struct {
     a: Allocator,
@@ -89,7 +89,7 @@ pub const Target = struct {
     tree: tree_.Tree = .{},
     /// the ViT and aligner, when the environment has a tower
     tower: ?vt.Tower = null,
-    /// sampled picks' float64 logits (picks.rows rows) and the ids 0 .. vocab - 1, kept between picks
+    /// sampled picks' float64 logits (launch_.pick_rows rows) and the ids 0 .. vocab - 1, kept between picks
     pick_vals: []f64 = &.{},
     pick_ids: []u64 = &.{},
     /// the drafter's work behind a window (null: none)
@@ -97,6 +97,9 @@ pub const Target = struct {
     pool: ?pool_.Pool = null, // shared runs and buffers (null: each slot owns its rows)
     pbufs: ?pool_bufs.Bufs = null,
     max_new: []?u64 = &.{}, // each slot's next reply limit (admit), sizing its run
+    /// the row a scored prompt writes once its choice is taken (null: no row asked for)
+    prompt_row: ?*Row = null,
+    prompt_k: u8 = 0,
     pub fn init(a: Allocator, env: Env, opt: Options) !*Target {
         const c = env.c;
         if (opt.slots == 0 or opt.limit == 0 or opt.limit > env.tables.positions) return error.BadOptions;
@@ -109,11 +112,11 @@ pub const Target = struct {
         if (opt.front) |client| {
             t.front = try tail_target.FrontState.init(a, client, opt.front_timing);
         } else {
-            t.pr = try prompt.Prompt.init(env.device, c, opt.prompt, opt.limit);
+            t.pr = try prompt.Prompt.initWith(env.device, c, opt.prompt, opt.limit, env.p.tfq6 != null);
         }
         errdefer if (t.pr) |*p| p.deinit();
         errdefer if (t.front) |fs| fs.deinit();
-        t.pick_vals = try a.alloc(f64, picks.rows * @as(usize, c.vocab));
+        t.pick_vals = try a.alloc(f64, launch_.pick_rows * @as(usize, c.vocab));
         errdefer a.free(t.pick_vals);
         t.pick_ids = try a.alloc(u64, c.vocab);
         errdefer a.free(t.pick_ids);
@@ -186,24 +189,19 @@ pub const Target = struct {
         t.a.free(t.pick_ids);
         t.a.destroy(t);
     }
-
     /// The taps ring's rows: the drafter's context window.
     fn ringRows(c: *const Config) u32 {
         return c.window;
     }
-
     /// Values in a taps row: every target layer's hidden.
     fn tapWidth(c: *const Config) usize {
         return c.dspark_targets.len * c.hidden;
     }
-
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit };
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .first_mask = steps.firstMask };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
-
     pub fn target(t: *Target) iface.Target {
         return .{ .ptr = t, .vtable = if (t.front != null) &tail_vtable else &full_vtable };
     }
-
     pub fn self(ptr: *anyopaque) *Target {
         return @ptrCast(@alignCast(ptr));
     }
@@ -236,11 +234,9 @@ pub const Target = struct {
         t.a.free(s.images);
         s.images = copy;
     }
-
     fn imagesFn(ptr: *anyopaque, slot: u32, images: []const vrows.Image) anyerror!void {
         return self(ptr).setImages(slot, images);
     }
-
     fn resumedFn(ptr: *anyopaque, slot: u32) u64 {
         const t = self(ptr);
         return if (slot < t.slots.len) t.slots[slot].resumed else 0;
@@ -256,19 +252,29 @@ pub const Target = struct {
         }
         return out;
     }
-
+    fn scoredPrompt(p: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64, k: u8, r: *Row, finish_: bool) anyerror!u32 {
+        const t = self(p);
+        t.prompt_row = r;
+        t.prompt_k = k;
+        defer t.prompt_row = null;
+        return if (finish_) steps.finish(p, slot, ids, smp, draw) else prefill(p, slot, ids, smp, draw);
+    }
+    fn promptRows(p: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64, k: u8, out: *std.ArrayList(Row), first: ?*Row, first_k: u8) anyerror!u32 {
+        return @import("prompt_rows.zig").run(self(p), slot, ids, smp, draw, k, out, first, first_k);
+    }
     fn prefill(ptr: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const t = self(ptr);
         if (t.front) |fs| return tail_target.prefill(t, fs, slot, ids, smp, draw);
+        const bits = steps.takeFirst(t, slot);
         const st = try t.startPrompt(slot, ids);
         errdefer pooled.giveBackAll(t, slot);
         const s = st.s;
         const prompt_ids = s.hist.items; // image positions carry their virtual ids
-        if (st.hit) |e| if (e.ids.len == prompt_ids.len) return t.endPrompt(s, e.logits.?, smp, draw);
-        // states later prompts can resume from that share less than all of this one (kept as the prompt passes them)
+        if (st.hit) |e| if (e.ids.len == prompt_ids.len) return steps.complete(t, s, e.logits.?, bits, smp, draw);
+        steps.updateChunk(t, slot);
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
         t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
-        return t.endPrompt(s, null, smp, draw);
+        return steps.complete(t, s, null, bits, smp, draw);
     }
 
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
@@ -280,8 +286,8 @@ pub const Target = struct {
         if (s.live or s.filling) return error.SlotLive;
         if (ids_in.len == 0) return error.EmptyPrompt;
         if (ids_in.len >= t.opt.limit) return error.PastLimit;
-        const images = s.images;
-        s.images = &.{};
+        try prompt.checkReplayLen(c, t.opt.prompt, ids_in.len);
+        const images = s.takeImages();
         defer t.a.free(images);
         var vids: ?[]u32 = null;
         defer if (vids) |v| t.a.free(v);
@@ -298,30 +304,9 @@ pub const Target = struct {
         s.open = false;
         s.rows = 0;
         s.hit_on = false;
-        t.pr.?.forget(&s.tail);
+        t.pr.?.rewind(); // a cleared, restored or other prompt's slot: its input sets hold no row of this one
         t.stats.prompts += 1;
-        // a kept state that starts this prompt (not one that ends inside an image's span), else a cleared slot
-        var hit = if (t.cache.on()) t.cache.best(ids) else null;
-        if (hit) |e| for (images) |im| if (e.ids.len > im.at and e.ids.len < im.at + im.tokens) {
-            hit = null;
-        };
-        const at: u32 = if (hit) |e| @intCast(e.ids.len) else 0;
-        if (hit) |e| {
-            t.cache.restore(c, e, &s.kv, s.high, s.ring);
-            t.stats.hits += 1;
-            t.stats.cached_rows += at;
-        } else snapshots.clear(c, &s.kv, s.high);
-        // rows a failed whole prompt left are freed; the shared prompt runner reads this slot's rows, or none
-        if (s.image_rows) |*r| r.deinit();
-        s.image_rows = null;
-        if (images.len > 0) s.image_rows = try vrows.Rows.build(t.a, t.env.device, &t.tower.?, images, @intCast(ids.len), t.opt.prompt.chunk, at);
-        t.pr.?.images = if (s.image_rows) |*r| r else null;
-        s.resumed = at;
-        s.tail.end = at;
-        s.tail.done = at;
-        s.hist.clearRetainingCapacity();
-        try s.hist.appendSlice(t.a, ids);
-        s.high = @max(at, ids.len);
+        const hit = try startup.resumeSlot(t, s, ids, images);
         return .{ .s = s, .hit = hit };
     }
 
@@ -329,41 +314,15 @@ pub const Target = struct {
     pub fn keepAt(t: *Target, s: *Slot, end: u32) !void {
         t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
         t.ringTaps(s, end);
-        t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null) catch {};
+        t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.opt.prompt.isReplay()) catch {};
     }
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
-    fn ringTaps(t: *const Target, s: *Slot, end: u32) void {
+    pub fn ringTaps(t: *const Target, s: *Slot, end: u32) void {
         const c = t.env.c;
         const p = &t.pr.?;
         const tr = p.tapRows(c);
         for (0..p.taps) |i| t.ringPut(s, end - p.taps + i, tr[i * tapWidth(c) ..][0..tapWidth(c)]);
-    }
-
-    /// The prompt's rows are in (`hit`: a kept state's logits, else the prompt head's): taps, choice, the slot live.
-    pub fn endPrompt(t: *Target, s: *Slot, hit: ?[]const f32, smp: ?lanes.Sampling, draw: u64) !u32 {
-        const c = t.env.c;
-        t.pr.?.images = null;
-        if (s.image_rows) |*r| r.deinit();
-        s.image_rows = null;
-        const n: u32 = @intCast(s.hist.items.len);
-        t.stats.prompt_rows += n - s.resumed;
-        const V: usize = c.vocab;
-        var logits: []const f32 = undefined;
-        if (hit) |l| logits = l else {
-            const p = &t.pr.?;
-            const all = p.logits(c);
-            logits = all[(p.head - 1) * V ..][0..V];
-            t.ringTaps(s, n);
-        }
-        t.fillPromptTaps(s, n);
-        const choice = try pick.choose(t, logits, draw, smp);
-        s.base = n;
-        s.live = true;
-        s.whole = true;
-        // a thinking prompt is kept short of its <think> instead (keepPoints)
-        if (t.cache.on() and s.resumed < n and t.keepPoints(s.hist.items, s.resumed)[1] == 0) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits) catch {};
-        return choice;
     }
 
     /// Extra kept states (0: none): before the first user turn, and before a thinking prompt's closing <think>.
@@ -374,18 +333,16 @@ pub const Target = struct {
         if (!t.cache.on()) return out;
         // a fresh conversation shares the system text and tools, which end where the first user turn starts
         if (std.mem.indexOfScalar(u32, ids, c.user)) |u| {
-            if (u >= min_shared and u > at) out[0] = @intCast(u);
+            const floor = if (t.opt.prompt.isReplay()) @max(min_shared, prompt.keptOf(c, t.opt.prompt)) else min_shared;
+            if (u >= floor and u > at) out[0] = @intCast(u);
         }
-        // the next turn renders this turn's <think> as </think>, so it shares the prompt but that tag
-        if (n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
+        if (!t.opt.prompt.isReplay() and n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
         return out;
     }
-
     pub fn promptEnv(t: *const Target) prompt.Env {
         const e = t.env;
         return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
     }
-
     fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
         const w = tapWidth(t.env.c);
         if (w == 0) return;
@@ -416,6 +373,7 @@ pub const Target = struct {
     /// A round's windows: slots' rows share a launch (up to R rows, a slot once), each launch one forward.
     fn window(ptr: *anyopaque, segments: []const iface.Segment, choices: [][]u32) anyerror!void {
         const t = self(ptr);
+        if (t.front != null) for (segments) |g| if (g.masks.len > 0) return error.StructuresUnsupported;
         try t.drainBehind();
         // the tree windows (parents not one chain) run first, together: their branches on shadow slots
         try t.tree.window(t, segments, choices);
@@ -474,10 +432,7 @@ pub const Target = struct {
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
-            const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
-            if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
-                for (0..n) |r| out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
-            }
+            try launch_.chooseSegment(t, lg, r0, n, V, g, out[0..n]);
             s.base = g.start;
             s.rows = @intCast(n);
             s.open = true;
@@ -487,6 +442,7 @@ pub const Target = struct {
             s.whole = true;
             t.stats.windows += 1;
             t.stats.rows += n;
+            try logprob.windowRows(lg, r0, V, g, out[0..n]);
             r0 += n;
         }
         t.stats.launches += 1;
@@ -573,17 +529,24 @@ pub const Target = struct {
     /// The request ended: its state is kept (the prompt cache) when every launch of it completed.
     fn release(ptr: *anyopaque, slot: u32) void {
         const t = self(ptr);
-        if (t.front) |fs| return tail_target.release(t, fs, slot);
         if (slot >= t.slots.len) return;
         const s = &t.slots[slot];
-        if (s.filling) steps.abandon(t, s, slot);
+        t.a.free(s.takeImages());
+        if (t.front) |fs| return tail_target.release(t, fs, slot);
+        defer s.prompt_rows_mode = false;
+        if (s.filling) {
+            steps.abandon(t, s, slot);
+        } else {
+            _ = steps.takeFirst(t, slot);
+        }
         defer pooled.giveBack(t, slot);
         if (!s.live) return;
         t.tree.forget(slot);
         s.live = false;
+        const was_open = s.open;
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
-        if (s.whole and t.cache.on()) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null) catch {};
+        startup.saveReleased(t, s, was_open);
     }
 
     /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.
@@ -591,3 +554,18 @@ pub const Target = struct {
         return launch_.serial(t, slot, ids, n, smp);
     }
 };
+
+test "Metal grammar masks: only the full target offers masks" {
+    var t: Target = undefined;
+    t.front = null;
+    try std.testing.expect(t.target().masks());
+    var front: tail_target.FrontState = undefined;
+    t.front = &front;
+    const tail = t.target();
+    try std.testing.expect(!tail.masks());
+    try std.testing.expectError(error.StructuresUnsupported, tail.firstMask(0, &.{1}));
+    const seg = iface.Segment{ .slot = 0, .start = 1, .tokens = &.{0}, .parents = null, .draws = &.{2}, .sampling = null, .masks = &.{1} };
+    var out: [1]u32 = undefined;
+    var choices = [_][]u32{&out};
+    try std.testing.expectError(error.StructuresUnsupported, tail.window(&.{seg}, &choices));
+}

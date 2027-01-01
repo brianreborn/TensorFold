@@ -273,3 +273,93 @@ test "request gaps keep the base commit's ids over random and adversarial texts"
     }
     try t.expectEqual(@as(usize, 96), cases);
 }
+
+test "Replace and Prepend normalizers map request spans and mask normalized added tokens" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\{"added_tokens":[
+        \\{"id":0,"content":"<ctrl0>","special":true,"normalized":false},
+        \\{"id":1,"content":"<S>","special":true,"normalized":true},
+        \\{"id":2,"content":"\n","special":false,"normalized":true},
+        \\{"id":3,"content":"▁▁","special":false,"normalized":true}],
+        \\"normalizer":{"type":"Sequence","normalizers":[
+        \\{"type":"Prepend","prepend":"▁"},
+        \\{"type":"Replace","pattern":{"String":" "},"content":"▁"}]},
+        \\"model":{"type":"BPE","vocab":{"<ctrl0>":0,"<S>":1,"\n":2,"▁▁":3,"▁":4,"a":5,"<":6,"S":7,">":8,"▁a":9},"merges":[["▁","▁"],["▁","a"]]}}
+    ;
+    var tokenizer = try tok.parse(a, source);
+    defer tokenizer.deinit();
+    // Template `<S>` survives after a space-shifted request span; request `\n` and `  ` encode normally.
+    const prompt = "<ctrl0>a  a\na<S>";
+    const got = try tokenizer.encodeMasked(a, prompt, &.{.{ 7, 13 }});
+    try t.expectEqualSlices(u32, try tokenizer.encode(a, prompt), got);
+    // Request `<S>` inside a space-shifted span is masked into subwords `<`, `S`, `>` and never emits id 1.
+    const spoof = try tokenizer.encodeMasked(a, "<ctrl0>a <S>\na", &.{.{ 7, 14 }});
+    try t.expect(std.mem.indexOfScalar(u32, spoof, 1) == null);
+    try t.expect(std.mem.indexOfScalar(u32, spoof, 2) != null);
+}
+
+test "Normalizer.strip right refuses leading UTF-8 continuation-byte underflow" {
+    const steps = @import("steps.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = steps.Context{ .a = a, .matcher = .{ .a = a } };
+    const strip_norm: steps.Normalizer = .{ .strip = .{ .left = false, .right = true } };
+    var zero: usize = 0;
+    try t.expectEqualStrings("\x80", try strip_norm.apply(&ctx, "\x80", &zero));
+}
+
+test "Decoder.strip stop refuses leading UTF-8 continuation-byte underflow" {
+    const steps = @import("steps.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = steps.Context{ .a = a, .matcher = .{ .a = a } };
+    const strip_dec: steps.Decoder = .{ .strip = .{ .content = ' ', .start = 0, .stop = 1 } };
+    const decoded = try strip_dec.decode(a, &ctx, &.{"\x80"});
+    try t.expectEqualStrings("\x80", decoded);
+}
+
+test "mask_spans.normalize strip right refuses leading UTF-8 continuation-byte underflow" {
+    const steps = @import("steps.zig");
+    const mask_spans = @import("mask_spans.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = steps.Context{ .a = a, .matcher = .{ .a = a } };
+    const strip_norm: steps.Normalizer = .{ .strip = .{ .left = false, .right = true } };
+    var spans: []const [2]usize = &.{.{ 0, 1 }};
+    var zero: usize = 0;
+    try t.expectEqualStrings("\x80", (try mask_spans.normalize(&strip_norm, &ctx, "\x80", false, true, &zero, &spans)).?);
+}
+
+test "Decoder ByteFallback plus Strip handles raw continuation bytes and lstrip preserves multi-byte space" {
+    const steps = @import("steps.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = steps.Context{ .a = a, .matcher = .{ .a = a }, .raw_bytes = true };
+    const seq = [_]steps.Decoder{ .byte_fallback, .{ .strip = .{ .content = ' ', .start = 0, .stop = 1 } } };
+    const dec: steps.Decoder = .{ .sequence = &seq };
+    try t.expectEqualStrings("\x80", try dec.decode(a, &ctx, &.{"<0x80>"}));
+    var tokenizer = try fixture(a, false, false);
+    defer tokenizer.deinit();
+    const special_l = tokenizer.specialTokenId("<L>").?;
+    const ids = try tokenizer.encode(a, "\u{00A0}<L>");
+    try t.expectEqualSlices(u32, &.{special_l}, ids);
+}
+
+test "unicode.decodeAt guards stray continuation and truncated UTF-8 sequences" {
+    const unicode = @import("unicode.zig");
+    for ([_][]const u8{ "\x80", "\xC0", "\xC2", "\xE0\xA0", "\xF0\x90\x80", "\xFF" }) |bad| {
+        const d = unicode.decodeAt(bad, 0);
+        try t.expectEqual(@as(u21, 0xFFFD), d.cp);
+        try t.expectEqual(@as(u3, 1), d.len);
+    }
+    const empty = unicode.decodeAt("", 0);
+    try t.expectEqual(@as(u21, 0xFFFD), empty.cp);
+    try t.expectEqual(@as(u3, 0), empty.len);
+}

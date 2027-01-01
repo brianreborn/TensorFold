@@ -12,7 +12,10 @@ pub fn submit(ctx: *anyopaque, request: *const api.LearnRequest, sink: api.Learn
     if (h.learner == null) return error.Unsupported;
     if (request.audit != null and !h.learner.?.read_only_audit) return error.Unsupported;
     if (request.audit != null and h.stale.load(.acquire)) return error.Busy;
-    try @import("lane_activity.zig").restoreWork(h);
+    if (try @import("lane_activity.zig").restoreWork(h, null)) {
+        if (h.closing.load(.acquire)) return error.Closed;
+        if (request.audit != null and h.stale.load(.acquire)) return error.Busy;
+    }
     h.lessons.append(h.gpa, .{ .request = request, .sink = sink }) catch return error.Busy;
     h.wake.signal(h.io);
 }
@@ -31,7 +34,7 @@ pub fn refuse(h: *LaneHost) void {
 /// Learning runs only when nothing else waits: no stream, queued request or cancel (called under the lock).
 pub fn ready(h: *const LaneHost) bool {
     const work = h.lesson_open or h.lessons.items.len > 0;
-    return h.learner != null and work and h.queued.items.len == 0 and h.admitted.items.len == 0 and h.cancels.items.len == 0;
+    return h.learner != null and work and h.queued.items.len == 0 and h.admitted.items.len == 0 and !@import("lane_host_end.zig").hasPendingCancels(h);
 }
 
 /// One unit of learning: open the next lesson if none is open, then step it; moved weights drop every kept prompt.

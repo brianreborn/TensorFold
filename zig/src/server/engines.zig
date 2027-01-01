@@ -16,11 +16,14 @@ pub fn environment(a: Allocator, args: cli.Args) !?[]const u8 {
     var flags: settings.Flags = .{ .slide = args.slide, .device = args.device, .segments = args.segments, .hooks = @import("build_options").slide_test_hooks, .parallel_named = args.parallel_named, .model_switch = args.switching() };
     for (native.backends) |backend| {
         if (std.mem.eql(u8, backend, "cuda")) flags.cuda = true;
+        if (std.mem.eql(u8, backend, "hip")) flags.hip = true;
         if (std.mem.eql(u8, backend, "metal")) flags.metal = true;
         if (std.mem.eql(u8, backend, "xpu")) flags.xpu = true;
         if (std.mem.eql(u8, backend, "cpu")) flags.cpu = true;
     }
-    return settings.refusal(a, settings.Process{}, flags);
+    if (try @import("sys").verify_sink.startup(a, settings.Process{}, flags)) |why| return why;
+    const at: @import("sys").metal_idle_hold.Boundary = if (flags.metal) .metal_serving else .non_metal;
+    return @import("sys").metal_idle_hold.refusal(settings.rawText("TF_METAL_IDLE_RESIDENCY_HOLD"), at);
 }
 
 /// The serve flags past the common ones the backend lists (tensor parallelism, MTP, kept entries, policy).
@@ -64,8 +67,18 @@ pub fn servesFamily(model_type: []const u8) bool {
     return false;
 }
 
+/// --encrypt-link is refused by a backend that does not seal its ranks' traffic: it would send it in cleartext.
+pub fn linkRefusal(args: cli.Args) ?[]const u8 {
+    const seals = @hasDecl(native, "encrypts_link");
+    return if (args.encrypt_link and !seals) "--encrypt-link: this engine does not seal its ranks' traffic (DeepSeek-V4.1 on CUDA does)" else null;
+}
+
 /// The engine for the checkpoint in ``dir``, or null with ``problem`` set.
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, problem: *[]const u8) !?Opened {
+    if (linkRefusal(args)) |why| {
+        problem.* = why;
+        return null;
+    }
     if (try environment(a, args)) |why| {
         problem.* = why;
         return null;
@@ -77,7 +90,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
             return null;
         }
     }
-    if (args.record != null and !@hasDecl(native, "records")) {
+    if ((args.record != null or args.record_lens != null) and !@hasDecl(native, "records")) {
         problem.* = "--record writes rows from the CUDA engine only so far: serve without --record";
         return null;
     }
@@ -91,11 +104,30 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
         };
         try configure(opened.engine.ctx, .{ .timeout_ns = args.stall_ns, .exit = args.stall_exit, .family = model_type });
     }
+    const serve_autotune_env = try @import("sys").environment.read(bool, "TF_SERVE_AUTOTUNE", false);
+    const effective_autotune: api.AutoServeMode = if (args.auto_serve_tuner != .off)
+        args.auto_serve_tuner
+    else if (serve_autotune_env)
+        .canary
+    else
+        .off;
+    if (effective_autotune != .off) {
+        const configure = opened.engine.vtable.configure_auto_serve orelse {
+            problem.* = "--auto-serve-tuner / TF_SERVE_AUTOTUNE is not supported by this engine";
+            opened.close(opened.ctx);
+            return null;
+        };
+        try configure(opened.engine.ctx, effective_autotune);
+    }
     return opened;
 }
 
 /// A tensor-parallel rank above 0 runs rank 0's steps until it stops; false with ``problem`` set when it cannot.
 pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, problem: *[]const u8) !bool {
+    if (linkRefusal(args)) |why| {
+        problem.* = why;
+        return false;
+    }
     if (try environment(a, args)) |why| {
         problem.* = why;
         return false;
@@ -121,7 +153,8 @@ pub fn released(a: Allocator, io: std.Io, dir: []const u8, model_type: []const u
             if (!special) {
                 switch (spill.shape(native.refusals, native.registry, o)) {
                     .none => {},
-                    .conversations, .spilled => |s| if (api.prompt_cache.rows.spillRoot(a) catch null) |root| spill.flags(&o, root, s),
+                    .conversations, .spilled => |s| if (api.prompt_cache.rows.spillRoot(a) catch null) |root|
+                        if (spill.take(&o, root, s, spill.volume.of(root))) |line| std.log.warn("{s}", .{line}),
                 }
             }
         }
@@ -158,4 +191,9 @@ fn listGpus(a: Allocator) ?[]const Gpu {
     const out = a.alloc(Gpu, listed.len) catch return null;
     for (out, listed) |*g, l| g.* = .{ .vendor = .nvidia, .name = l.name, .sm = l.sm, .memory = if (l.integrated) 0 else l.memory, .unified = l.integrated, .source = .driver };
     return out;
+}
+
+test "engines: --encrypt-link is refused by a backend that does not seal its ranks' traffic" {
+    try std.testing.expectEqual(@as(?[]const u8, null), linkRefusal(.{}));
+    if (!@hasDecl(native, "encrypts_link")) try std.testing.expect(linkRefusal(.{ .encrypt_link = true }) != null);
 }

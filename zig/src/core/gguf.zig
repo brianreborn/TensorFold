@@ -10,10 +10,23 @@ pub const TensorKind = tensor.Kind;
 pub const Tensor = tensor.Tensor;
 pub const views = @import("gguf_views.zig");
 pub const affine = @import("gguf_repack.zig");
+pub const admit = @import("gguf_admit.zig");
+pub const dequant = @import("gguf_dequant.zig");
+pub const loader = @import("gguf_loader.zig");
+pub const tokenizer_codec = @import("gguf_tokenizer.zig");
 pub const Entry = struct { key: []const u8, value: Value };
 pub const UnsupportedTensor = meta.UnsupportedTensor;
+/// Owned copy of unsupported-tensor diagnostics that survives closing a mapped GGUF file.
+pub const FileUnsupported = struct {
+    buf: [160]u8 = undefined,
+    len: usize = 0,
+    kind: u32 = 0,
+    pub fn toBorrowed(u: *const FileUnsupported) UnsupportedTensor {
+        return .{ .name = u.buf[0..u.len], .kind = u.kind };
+    }
+};
 
-const Header = struct { tensors: usize, metadata: usize, data: usize, alignment: usize };
+const Header = struct { tensors: usize, metadata: usize, metadata_resume: usize = 0, data: usize, alignment: usize };
 fn prefix(c: *meta.Cursor) !Header {
     if (!std.mem.eql(u8, try c.take(4), "GGUF")) return error.BadGgufMagic;
     if (try c.int(u32) != 3) return error.UnsupportedGgufVersion;
@@ -55,12 +68,18 @@ fn metadataCeiling(c: *meta.Cursor) void {
     c.ceiling = c.pos + @min(c.limits.metadata_bytes, c.bytes.len - c.pos);
 }
 /// The entire serialized index and every tensor range are checked before allocating an index or array.
-fn validate(bytes: []const u8, limits: Limits, unsupported: ?*UnsupportedTensor) !Header {
+fn validate(bytes: []const u8, limits: Limits, unsupported: ?*UnsupportedTensor, cache: []Entry) !Header {
     var c = cursor(bytes, limits);
     c.unsupported = unsupported;
     var h = try prefix(&c);
     metadataCeiling(&c);
-    for (0..h.metadata) |_| try alignEntry(try entry(&c), &h);
+    const cached = cache[0..@min(cache.len, h.metadata)];
+    for (cached) |*e| {
+        e.* = try entry(&c);
+        try alignEntry(e.*, &h);
+    }
+    h.metadata_resume = c.pos;
+    for (cached.len..h.metadata) |_| try alignEntry(try entry(&c), &h);
     c.ceiling = bytes.len;
     const tensor_start = c.pos;
     for (0..h.tensors) |_| _ = try Tensor.read(&c);
@@ -86,7 +105,10 @@ pub const Document = struct {
     /// Optional unsupported-type details borrow the input and survive a refused parse without allocation.
     pub fn parseDiagnosed(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits, unsupported: ?*UnsupportedTensor) !Document {
         if (unsupported) |p| p.* = .{};
-        const h = try validate(bytes, limits, unsupported);
+        // Retain validated descriptors for common headers without heap allocation or copying payloads.
+        var cache: [64]Entry = undefined;
+        const h = try validate(bytes, limits, unsupported, &cache);
+        const cached = cache[0..@min(cache.len, h.metadata)];
         const metadata = try gpa.alloc(Entry, h.metadata);
         errdefer gpa.free(metadata);
         const tensors = try gpa.alloc(Tensor, h.tensors);
@@ -97,9 +119,9 @@ pub const Document = struct {
         errdefer names.deinit(gpa);
         var c = cursor(bytes, limits);
         c.unsupported = unsupported;
-        _ = try prefix(&c);
+        c.pos = h.metadata_resume;
         for (metadata, 0..) |*m, i| {
-            m.* = try entry(&c);
+            m.* = if (i < cached.len) cached[i] else try entry(&c);
             const pos = try keys.getOrPut(gpa, m.key);
             if (pos.found_existing) return error.DuplicateMetadataKey;
             pos.value_ptr.* = i;
@@ -150,13 +172,27 @@ pub const File = struct {
     document: Document,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, limits: Limits) !File {
+        return openDiagnosed(gpa, io, path, limits, null);
+    }
+    /// Opens a mapped GGUF v3 file, copying unsupported-tensor details before unmapping on error.
+    pub fn openDiagnosed(gpa: std.mem.Allocator, io: std.Io, path: []const u8, limits: Limits, unsupported: ?*FileUnsupported) !File {
+        if (unsupported) |u| u.* = .{};
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
         const len = std.math.cast(usize, try file.length(io)) orelse return error.GgufFileTooLarge;
         if (len < 24) return error.TruncatedInput;
         var map = try std.Io.File.MemoryMap.create(io, file, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
         errdefer map.destroy(io);
-        var doc = try Document.parse(gpa, map.memory, limits);
+        var raw: UnsupportedTensor = .{};
+        var doc = Document.parseDiagnosed(gpa, map.memory, limits, &raw) catch |err| {
+            if (unsupported) |dst| {
+                const n = @min(raw.name.len, dst.buf.len);
+                @memcpy(dst.buf[0..n], raw.name[0..n]);
+                dst.len = n;
+                dst.kind = raw.kind;
+            }
+            return err;
+        };
         errdefer doc.deinit();
         if (try file.length(io) != len) return error.GgufFileChanged;
         return .{ .file = file, .map = map, .document = doc };
@@ -171,5 +207,10 @@ pub const File = struct {
 
 test {
     _ = @import("gguf_test.zig");
+    _ = @import("gguf_admit_test.zig");
+    _ = @import("gguf_admit_window_test.zig");
+    _ = @import("gguf_dequant_test.zig");
+    _ = @import("gguf_attention.zig");
+    _ = @import("gguf_tokenizer_test.zig");
     _ = affine;
 }

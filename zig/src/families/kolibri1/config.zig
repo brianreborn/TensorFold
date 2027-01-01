@@ -1,5 +1,6 @@
 //! Kolibri-1's dimensions from config.json, and the layouts this engine refuses (FP8 128 x 128, sigmoid routing).
 const std = @import("std");
+const cf = @import("config_fields").Family(error.BadConfig);
 const eos_ids = @import("core").tokenizer.eos;
 const rope_config = @import("rope_config");
 const v11_config = @import("config_v11.zig");
@@ -99,7 +100,7 @@ pub const Config = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(text);
         var why: Why = .{};
         var c = parse(gpa, text, &why) catch |e| {
@@ -134,13 +135,7 @@ fn int(obj: std.json.ObjectMap, key: []const u8, why: *Why) !usize {
     return @intCast(v.integer);
 }
 
-fn number(v: std.json.Value) !f64 {
-    return switch (v) {
-        .float => |f| f,
-        .integer => |i| @floatFromInt(i),
-        else => error.BadConfig,
-    };
-}
+const number = cf.float;
 
 /// Publish validated ids only when the family's fixed storage can hold the complete set.
 fn setEos(c: *Config, ids: []const u32) !void {
@@ -166,28 +161,28 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, why: *Why) !Config 
         x.array.items[0] == .integer and x.array.items[0].integer == 128 and
         x.array.items[1] == .integer and x.array.items[1].integer == 128 else false) else false;
     if (!fp8 or !blocks) {
-        why.set("Kolibri-1 on CUDA reads its block-FP8 checkpoint (128 x 128 blocks, fp32 scales)", .{});
+        why.set("Bienenelfe-1 on CUDA reads its block-FP8 checkpoint (128 x 128 blocks, fp32 scales)", .{});
         return error.UnsupportedQuantization;
     }
     if (o.get("vision_config") != null) {
-        why.set("config.json declares a vision tower, and Kolibri-1 on CUDA has no image input yet", .{});
+        why.set("config.json declares a vision tower, and Bienenelfe-1 on CUDA has no image input yet", .{});
         return error.VisionTower;
     }
     if (o.get("norm_topk_prob")) |v| if (v == .bool and v.bool) {
-        why.set("Kolibri-1 routes by unnormalised sigmoid weights; norm_topk_prob is not supported", .{});
+        why.set("Bienenelfe-1 routes by unnormalised sigmoid weights; norm_topk_prob is not supported", .{});
         return error.UnsupportedRouting;
     };
     if (o.get("hidden_act")) |v| if (v != .string or !std.mem.eql(u8, v.string, "silu")) {
-        why.set("hidden_act {f}: Kolibri-1 on CUDA runs silu-gated MLPs", .{std.json.fmt(v, .{})});
+        why.set("hidden_act {f}: Bienenelfe-1 on CUDA runs silu-gated MLPs", .{std.json.fmt(v, .{})});
         return error.UnsupportedActivation;
     };
     // "dynamic": activations stay bf16 here (W8A16), where the reference rounds them to FP8 per block as it runs
     if (q.?.get("activation_scheme")) |v| if (v != .string or !std.mem.eql(u8, v.string, "dynamic")) {
-        why.set("activation_scheme {f}: Kolibri-1 on CUDA reads no activation scales (dynamic only)", .{std.json.fmt(v, .{})});
+        why.set("activation_scheme {f}: Bienenelfe-1 on CUDA reads no activation scales (dynamic only)", .{std.json.fmt(v, .{})});
         return error.UnsupportedQuantization;
     };
     if (o.get("use_sliding_window")) |v| if (v != .bool or !v.bool) {
-        why.set("use_sliding_window {f}: Kolibri-1 on CUDA keeps its sliding layers' window", .{std.json.fmt(v, .{})});
+        why.set("use_sliding_window {f}: Bienenelfe-1 on CUDA keeps its sliding layers' window", .{std.json.fmt(v, .{})});
         return error.UnsupportedLayer;
     };
     var c = Config{
@@ -214,7 +209,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, why: *Why) !Config 
     if (o.get("rope_theta")) |v| c.rope_theta = @floatCast(try number(v));
     if (rope_config.pick(rope, o, "rope_theta", .params)) |t| c.rope_theta = @floatCast(try number(t));
     if (rope_config.scaled(o, rope)) |key| {
-        why.set("config.json's {s} asks for scaled RoPE (YaRN); Kolibri-1 runs plain RoPE", .{key});
+        why.set("config.json's {s} asks for scaled RoPE (YaRN); Bienenelfe-1 runs plain RoPE", .{key});
         return error.UnsupportedRope;
     }
     const types = o.get("layer_types") orelse {

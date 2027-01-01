@@ -6,8 +6,10 @@ const json = @import("json");
 const auth = @import("auth.zig");
 const cli = @import("cli.zig");
 const log = @import("log.zig");
+const sampling_display = @import("serve_sampling.zig");
 const live = @import("live.zig");
 const listener_mod = @import("listener.zig");
+const serve_listener = @import("serve_listener.zig");
 const model_text = @import("model_text.zig");
 const server_mod = @import("server.zig");
 const idle_unload = @import("idle_unload.zig");
@@ -17,52 +19,20 @@ const recall_routes = @import("recall_routes.zig");
 const witness = @import("witness.zig");
 const Allocator = std.mem.Allocator;
 const posix = platform.posix;
-var stop_requested: std.atomic.Value(bool) = .init(false);
-/// The signal that asked for the stop (0: none yet), for the shutdown line
-var stop_signal: std.atomic.Value(i32) = .init(0);
-/// Stop signals so far: a second one cuts the drain short
-var stop_count: std.atomic.Value(u32) = .init(0);
-fn onStop(sig: posix.SIG) callconv(.c) void {
-    stop_signal.store(@intCast(@backingInt(sig)), .release);
-    _ = stop_count.fetchAdd(1, .acq_rel);
-    stop_requested.store(true, .release);
-}
-fn signalName(sig: i32) []const u8 {
-    if (sig == @backingInt(posix.SIG.TERM)) return "SIGTERM";
-    if (sig == @backingInt(posix.SIG.INT)) return "SIGINT";
-    return "a stop signal";
-}
-/// SIGTERM and SIGINT stop the server cleanly; SIGHUP rereads the key file; SIGPIPE is ignored, as Python ignores it.
-pub fn installSignals(keys: bool) void {
-    const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
-    posix.sigaction(.TERM, &stop, null);
-    posix.sigaction(.INT, &stop, null);
-    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
-    posix.sigaction(.PIPE, &ignore, null);
-    if (keys) auth.installHangup();
-}
-
-/// SIGHUP stops the process as SIGTERM does: a router without keys, whose children must not outlive its terminal.
-pub fn stopOnHangup() void {
-    const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
-    posix.sigaction(.HUP, &stop, null);
-}
-
-pub fn stopping() bool {
-    return stop_requested.load(.acquire);
-}
-
-/// The signal that asked for the stop, by name, for a shutdown line.
-pub fn stopName() []const u8 {
-    return signalName(stop_signal.load(.acquire));
-}
+const signals = @import("stop_signals.zig");
+pub const installSignals = signals.installSignals;
+pub const stopOnHangup = signals.stopOnHangup;
+pub const stopping = signals.stopping;
+pub const stopName = signals.stopName;
 
 /// What a server needs besides its flags.
 pub const Setup = struct {
+    early: ?*@import("early_health.zig").Early = null,
+    managed_startup: bool = false,
     engine: api.Engine,
     text: model_text.Text,
     served: []const u8,
-    /// The checkpoint's folder (structured output reads its tokenizer.json and config.json, /slide shows its shards).
+    /// Checkpoint folder: structured output reads tokenizer.json and config.json; /slide shows its shards.
     model_dir: []const u8 = "",
     release_tokenizer_json: ?[]const u8 = null,
     /// The checkpoint's model_type, as `engines.open` read at startup; the idle reload opens with it.
@@ -72,7 +42,7 @@ pub const Setup = struct {
     reopen: ?idle_unload.Reopen = null,
     /// Sampling defaults from generation_config.json and the flags, as a JSON object; null: greedy.
     sampling: ?json.Value = null,
-    /// --instruct-sampling's set for sampled chats with thinking off (family_sampling.resolveInstruct); null: none.
+    /// --instruct-sampling for sampled chats without thinking (family_sampling.resolveInstruct); null: none.
     instruct: ?json.Value = null,
     environ: ?*const std.process.Environ.Map = null,
     started: i96 = 0,
@@ -91,8 +61,10 @@ pub const Setup = struct {
     /// --execution-witness: the binary `main` opened and the text stamps it took before the load (null: unknown).
     witness_binary: ?@import("witness_parts.zig").Binary = null,
     witness_text: ?*const @import("witness_parts.zig").Text = null,
-    /// --listen-fd's socket as `main` took it before the load, with the parent it recorded then; null: `run` takes it.
+    /// Owned by run on entry. Early health hands off its own listener after server initialization.
     listener: ?listener_mod.Listener = null,
+    /// The auth store and address validated before the model load; null for direct callers.
+    authorized: ?*serve_listener.Authorized = null,
     /// A model switch the caller built (`--allow-switch` tests read its state); null: `run` builds one.
     switch_state: ?*@import("model_switch.zig").Switch = null,
     /// The build's family limit for a switch's candidate (`engines.servesFamily`); null: the open decides.
@@ -109,8 +81,9 @@ pub const Setup = struct {
     switch_identity: ?@import("model_switch_text.zig").Identity = null,
     /// A host test's stand-in allocator for the idle manager; null allocates one.
     idle_stub_make: ?@import("idle_unload.zig").StubMake = null,
+    allow_open_network_fixture: bool = false,
 };
-/// `halt` (optional) ends the rounds at a boundary at the drain's deadline, so `close` never meets a running round.
+/// `halt` ends rounds at the drain deadline, so `close` never meets a running round; null: no halt hook.
 pub const EngineStop = struct {
     ctx: *anyopaque,
     halt: ?*const fn (ctx: *anyopaque, reason: []const u8) void = null,
@@ -130,15 +103,25 @@ pub fn validateEnvironment() !void {
 }
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+    return runWithAccept(gpa, io, args, s, startAccept);
+}
+
+fn startAccept(srv: *server_mod.Server, listener: listener_mod.Listener, stop: *const std.atomic.Value(bool)) !std.Thread {
+    return std.Thread.spawn(.{}, server_mod.Server.serve, .{ srv, listener, stop });
+}
+
+fn runWithAccept(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup, comptime start: anytype) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    var owned_listener = if (s.early == null) s.listener else null;
+    defer if (owned_listener) |listener| listener.close();
     const a = arena.allocator();
-    // every entry point refuses and hardens first: no settings check, key file or log line can show a value before it
+    // Every entry point refuses and hardens before a settings check, key file or log line can expose a value.
     if (@import("confidential.zig").enforce(a, args, s.environ) catch return 1) |why| {
         std.debug.print("tensorfold: {s}\n", .{why});
         return 2;
     }
-    validateEnvironment() catch return 1;
+    if (s.authorized == null) validateEnvironment() catch return 1;
     log.setJson(args.log_json);
     if (args.confidential) {
         if (args.confidential_keep_seconds > 0)
@@ -146,24 +129,19 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         else
             log.line("--confidential: prompt cache and checkpoint states are off", .{});
     }
-    stop_requested.store(false, .release);
-    stop_count.store(0, .release);
-    stop_signal.store(0, .release);
-    var problem: []const u8 = "";
-    if (@import("listen_fd.zig").keyRefusal(args, env(s, "TENSORFOLD_API_KEY") orelse "")) |why| {
-        std.debug.print("tensorfold: {s}\n", .{why});
-        return 2;
-    }
-    var store = auth.Store.init(gpa, args.api_key, env(s, "TENSORFOLD_API_KEY") orelse "", args.api_key_file, args.metrics_open, &problem) catch {
-        std.debug.print("tensorfold: {s}\n", .{if (problem.len > 0) problem else "API key file cannot be opened safely"});
-        return 1;
+    const managed_startup = s.managed_startup or s.early != null;
+    signals.prepare(managed_startup);
+    var own_auth: serve_listener.Authorized = undefined;
+    const authorized = s.authorized orelse blk: {
+        const held = if (s.early) |e| e.listener else s.listener;
+        own_auth = switch (serve_listener.authorize(gpa, a, io, args, s.environ, held, s.allow_open_network_fixture)) {
+            .ready => |ready| ready,
+            .failed => |code| return code,
+        };
+        break :blk &own_auth;
     };
-    defer store.deinit();
-    if (witness.refusal(args, store.enabled())) |why| {
-        std.debug.print("tensorfold: {s}\n", .{why});
-        return 2;
-    }
-    if (!store.enabled() and !auth.loopback(args.host)) log.line("warning: non-loopback server has no API key; requests are open", .{});
+    defer if (s.authorized == null) own_auth.keys.deinit();
+    const store = &authorized.keys;
     var ids: std.ArrayList([]const u8) = .empty;
     for ([_][]const []const u8{ &.{s.served}, args.alias }) |group| for (group) |raw| {
         const id = std.mem.trim(u8, raw, " \t\r\n");
@@ -225,15 +203,18 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .keep_warm_s = args.keep_warm,
         .idle_unload_s = args.idle_unload,
         .admission = args.admission,
+        .queue_depth = args.queue_depth,
         .max_connections = args.connections.max,
         .peering = args.connections.peering,
         .default_sampling = s.sampling,
         .instruct_sampling = s.instruct,
         .use_drafts = !args.no_drafts,
         .responses_strict = args.responses_strict,
+        .usage_spec = args.usage_spec,
         .vision_urls = args.vision_urls,
         .vision_pdf = args.vision_pdf,
         .vision_image_cache_mib = args.vision_image_cache_mib,
+        .vision_limits = args.vision_limits,
         .video_store_mib = args.video_store_mib,
         .video_ttl_seconds = args.video_ttl_seconds,
         .video_max_jobs = args.video_max_jobs,
@@ -252,27 +233,35 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .journal = journal,
         .phase_metrics = if (env(s, "TENSORFOLD_PHASE_METRICS")) |v| std.mem.eql(u8, v, "1") else false,
         .cache_why = @import("sys").environment.value(bool, "TF_CACHE_WHY", env(s, "TF_CACHE_WHY"), false) catch return 1,
+        .pass_unoffered_tools = @import("sys").environment.value(bool, "TF_PASS_UNOFFERED_TOOLS", env(s, "TF_PASS_UNOFFERED_TOOLS"), false) catch return 1,
+        .session_auto_park_ms = @import("sys").environment.value(u32, "TF_SESSION_AUTO_PARK_MS", env(s, "TF_SESSION_AUTO_PARK_MS"), 0) catch return 1,
         .spark_stats = spark_stats,
         .dashboard = args.dashboard,
         .compact_at = if (args.compact_auto) .{ .auto = {} } else if (args.compact_fraction) |f| .{ .fraction = f } else null,
         .compact_keep = args.compact_keep,
         .compact_memory = args.compact_memory,
+        .precog_dir = args.precog_dir,
         .slide_graph = args.slide_graph,
         .slide_drift_gate = args.slide_drift_gate,
         .slide_forget = args.slide and args.slide_forget,
         .slide_take_out_check = take_out_check,
         .slide_forget_fail = s.forget_fail,
         .cortheon = args.cortheon,
+        .allow_myelin_install = args.allow_myelin_install,
+        .session_dir = args.session_dir,
         .cortheon_search_key = env(s, "BRAVE_SEARCH_API_KEY"),
         .saved_conversations = cli.savedConversations(args),
         .confidential = args.confidential,
         .confidential_keep_seconds = @intCast(@max(args.confidential_keep_seconds, 0)),
+        .dsv41_assets = args.dsv41_assets,
+        .dsv41_engram_dir = args.dsv41_engram_dir,
+        .experimental = args.experimental,
         .handover = args.handover,
         .identity = s.identity,
         .environ = s.environ,
         .tool_id_key = s.tool_id_key,
     };
-    const srv = server_mod.Server.init(gpa, io, s.engine, s.text, config, if (store.enabled()) &store else null) catch |err| {
+    const srv = server_mod.Server.init(gpa, io, s.engine, s.text, config, if (store.enabled()) store else null) catch |err| {
         if (err == error.InvalidVisionMarkers)
             std.debug.print("tensorfold: --vision requires added-token markers; image and video input cannot be served safely with this tokenizer\n", .{})
         else if (err == error.HandoverPlatform)
@@ -288,7 +277,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     } else null;
     defer if (srv.witness) |w| w.deinit();
     if (!@import("workspace.zig").startFromArgs(srv, gpa, io, args, s.workspace_model, s.text)) return 1;
-    if (!srv.media_jobs.startFromArgs(srv, args.media_jobs_dir)) return 1;
+    if (!srv.media_jobs.startFromArgs(srv, args.media_jobs_dir) or !@import("precog_param.zig").admitStartup(args.precog_dir, srv.info.external_splice == .supported)) return 1;
     srv.load.attach(srv.engine);
     srv.recall = s.recall;
     switch (idle_unload.startServer(srv, args, s.reopen, s.model_dir, s.model_type, s.owned_baseline, s.owned, s.idle_stub_make)) {
@@ -315,17 +304,26 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: --confidential-keep-seconds is not supported by backend '{s}': its prompt cache keeps states with no deadline, wipe or per-key salt\n", .{srv.backendName()});
         return 2;
     }
+    if (!@import("serve_capacity.zig").start(srv, args)) return 2; // --decode-gap the engine took; --queue-depth
     if (args.check_request) |path| return @import("request_check.zig").run(srv, a, io, path); // no socket
     if (args.cache_salt_per_key and !store.enabled()) log.line("--cache-salt-per-key: no API keys are set, so no request is salted by one", .{});
     if (@import("serve_limits.zig").raiseOpenFileLimit()) |r| log.line("open-file limit raised: soft {d} -> {d}", .{ r[0], r[1] });
-    const lis = (if (s.listener) |held| held else if (args.listen_fd) |fd| @import("listen_fd.zig").open(fd) else if (args.unix_socket) |path| openUnix(a, path) else openTcp(io, args)) orelse return 1;
+    if (s.early == null and owned_listener == null) owned_listener = serve_listener.open(a, args, authorized.address) orelse return 1;
+    if (owned_listener) |*listener| if (!serve_listener.activate(args.host, listener)) return 1;
+    const lis = if (s.early) |e| e.listener else owned_listener.?;
     installSignals(store.enabled());
     const port = lis.port();
     platform.optional_libraries.warnMissing(.grammar, a, io, platform);
     if (args.vision_pdf) @import("pdf.zig").logStartup(a, io);
+    if (managed_startup) @import("startup_stop.zig").serving.store(true, .release);
+    if (s.early) |e| {
+        e.handoff();
+        owned_listener = lis;
+    }
     if (s.on_listen) |f| f(port);
     const window = srv.info.context_window;
     if (srv.info.startup.len > 0) log.line("{s}", .{srv.info.startup});
+    @import("serve_capacity.zig").logLine(srv, args.queue_depth);
     if (args.learn_conversations) {
         const root = args.learn_dir orelse api.prompt_imprint.defaultRoot(a) catch "";
         if (root.len > 0) log.line("{f}", .{@import("prompt_cache_line.zig").shown(root, srv.info)});
@@ -336,8 +334,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     const profile_line = @import("profile_line.zig").format(a, args.profile, s.model_type, s.identity.backend, ProfileEnvironment{}) catch
         "profile: stable; registered overrides: unavailable (out of memory)";
     log.line("{s}", .{profile_line});
-    const sampling = shownSampling(a, s.sampling);
-    const instruct = shownInstruct(a, s.instruct);
+    const sampling = sampling_display.shownSampling(a, s.sampling);
+    const instruct = sampling_display.shownInstruct(a, s.instruct);
     const drafts = @import("draft_line.zig").shown(args.no_drafts, srv.info);
     const context = if (window > 0) std.fmt.bufPrint(&window_text, "{d}", .{window}) catch "?" else "unlimited";
     // the TCP line keeps its exact form: the benchmark server reads the port from it (benchmark_server_test.zig)
@@ -348,7 +346,11 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     } else {
         log.line("serving {s} at http://{s}:{d}/v1 (sampling: {s}{s}; drafts: {f}; context: {s}; loaded in {d:.1}s)", .{ s.served, args.host, port, sampling, instruct, drafts, context, loaded });
     }
-    log.line("{f}", .{@import("request_limits.zig").Limits.of(srv.info, srv.config.default_max_tokens)}); // /v1/models
+    if (authorized.decision == .allow) {
+        if (auth.loopback_policy.formatBannerLine(a, args.host, port, authorized.local_socket, authorized.decision.allow)) |banner| log.line("{s}", .{banner}) else |_| {}
+    }
+    // /v1/models
+    log.line("{f}", .{@import("request_limits.zig").Limits.of(srv.info, srv.config.default_max_tokens, srv.video_decoder)});
     const reserved = args.thinking_reserve > 0 and srv.info.capability(.answer_limit);
     if (args.thinking_reserve > 0 and !srv.info.capability(.answer_limit)) log.line("--thinking-reserve is not applied: this engine cannot limit the answer apart from the reasoning", .{});
     if (args.thinking and srv.info.capability(.reasoning) and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
@@ -370,11 +372,16 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     if (drawing) ticker.start();
     // the listener stays open through the drain: new requests get 503 + Retry-After, /health "draining"
     var accept_stop: std.atomic.Value(bool) = .init(false);
-    const accept = std.Thread.spawn(.{}, server_mod.Server.serve, .{ srv, lis, &accept_stop }) catch return 1;
+    const accept = start(srv, lis, &accept_stop) catch {
+        if (s.early) |e| _ = e.state.fail(.startup_failed);
+        if (drawing) ticker.finish();
+        return 1;
+    };
+    if (s.early) |e| _ = e.state.transition(.ready);
     @import("startup_receipt.zig").ready(port);
     if (srv.witness) |w| w.start(srv); // hashing starts after ready, on its own thread, never on the startup path
     // --listen-fd: the parent's exit stops the server at once, ending the connections it had already taken
-    const ended = @import("peer_stop.zig").wait(srv, lis, io, &stop_requested);
+    const ended = @import("peer_stop.zig").wait(srv, lis, io, &signals.requested);
     const orphaned = ended.orphaned;
     if (ended.pair) |why| log.line("pair hold rank ended: {s}; stopping", .{why});
     if (orphaned) log.line("--listen-fd: the process that passed the socket exited; stopping without a drain", .{});
@@ -384,6 +391,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     accept_stop.store(true, .release);
     accept.join();
     lis.close();
+    owned_listener = null;
     if (drawing) ticker.finish();
     if (srv.idle_manager) |m| idle_unload.stopTimer(m);
     // a model switch still running owns the engine: wait for it, then drain only what it left resident
@@ -402,49 +410,29 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     return 0;
 }
 
-/// The TCP listener on ``args.host`` and ``args.port``; null after printing why it cannot listen.
-pub fn openTcp(io: std.Io, args: anytype) ?listener_mod.Listener {
-    const address = resolve(io, args.host, args.port) orelse {
-        std.debug.print("tensorfold: cannot resolve --host {s}\n", .{args.host});
-        return null;
-    };
-    return listener_mod.Listener.open(address) catch |e| {
-        std.debug.print("tensorfold: cannot listen on {s}:{d} ({s})\n", .{ args.host, args.port, @errorName(e) });
-        return null;
-    };
-}
-fn openUnix(a: std.mem.Allocator, path: []const u8) ?listener_mod.Listener {
-    const owned = a.dupeSentinel(u8, path, 0) catch return null;
-    return listener_mod.Listener.openUnix(owned) catch |e| {
-        switch (e) {
-            error.PathExists => std.debug.print("tensorfold: --unix-socket {s} already exists; if no server is using it, remove it\n", .{path}),
-            error.ParentWritableByOthers => std.debug.print("tensorfold: --unix-socket {s}: other users can write to its directory; choose one only you can write to\n", .{path}),
-            else => std.debug.print("tensorfold: cannot listen on --unix-socket {s} ({s})\n", .{ path, @errorName(e) }),
-        }
-        return null;
-    };
-}
-/// Work in progress gets `drain_s` to finish (new work 503s) before the rest is halted; a second signal cuts it short.
+pub const openTcpAddress = serve_listener.openTcpAddress;
+/// Give current work `drain_s` to finish while new work gets 503; a second signal cuts the drain short.
 fn drain(srv: *server_mod.Server, io: std.Io, stop: ?EngineStop, drain_s: f64) void {
-    srv.draining.store(true, .seq_cst); // a running switch sees this before any teardown and aborts with the model resident
+    // a running switch sees this before any teardown and aborts with the model resident
+    srv.draining.store(true, .seq_cst);
     // a switch owns the engine while it runs: let it finish before this shutdown halts or closes anything
     if (!@import("model_switch_install.zig").settle(srv, io)) {
         // the switch still owns the engine and its unload boundary: halting here would race that teardown
         log.line("shutting down: a model switch is still running; its engine is left to the switch and the process exit", .{});
         return;
     }
-    const signals = stop_count.load(.acquire);
-    log.line("shutting down ({s}): draining: new requests get 503; {d} request(s) in progress may finish within {d:.1} s", .{ signalName(stop_signal.load(.acquire)), srv.generating.load(.seq_cst), drain_s });
+    const signal_count = signals.count.load(.acquire);
+    log.line("shutting down ({s}): draining: new requests get 503; {d} request(s) in progress may finish within {d:.1} s", .{ signals.name(signals.signal.load(.acquire)), srv.generating.load(.seq_cst), drain_s });
     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const deadline = t0 + @as(i96, @intFromFloat(drain_s * 1e9));
-    while (srv.generating.load(.seq_cst) > 0 and std.Io.Clock.awake.now(io).toNanoseconds() < deadline and stop_count.load(.acquire) == signals)
+    while (srv.generating.load(.seq_cst) > 0 and std.Io.Clock.awake.now(io).toNanoseconds() < deadline and signals.count.load(.acquire) == signal_count)
         std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
     const left = srv.generating.load(.seq_cst);
     if (left == 0) {
         log.line("shutting down: drained", .{});
         return;
     }
-    const cut = if (stop_count.load(.acquire) != signals) "a second stop signal" else "the drain deadline (TF_DRAIN_S)";
+    const cut = if (signals.count.load(.acquire) != signal_count) "a second stop signal" else "the drain deadline (TF_DRAIN_S)";
     log.line("shutting down: {s}: {d} request(s) still in progress end \"{s}\" at the next round boundary", .{ cut, left, routes.restarting });
     if (stop) |st| if (st.halt) |h| {
         // a halt goes only to a resident engine: the park closed the startup one, a reload's Closer owns the rest
@@ -461,40 +449,7 @@ fn seconds(raw: ?[]const u8, default: f64) ?f64 {
     const limit = @as(f64, @floatFromInt(std.math.maxInt(i64))) / std.time.ns_per_s;
     return if (std.math.isFinite(x) and x >= 0 and x < limit) x else null;
 }
-/// ``--host`` as an address: an IP literal, else a name the resolver knows (localhost first).
-fn resolve(io: std.Io, host: []const u8, port: u16) ?std.Io.net.IpAddress {
-    if (std.Io.net.IpAddress.parse(host, port)) |ip| return ip else |_| {}
-    if (std.ascii.eqlIgnoreCase(host, "localhost")) return .{ .ip4 = .loopback(port) };
-    return std.Io.net.IpAddress.resolve(io, host, port) catch null;
-}
-/// The serving line's thinking-off defaults when they differ from the sampling defaults: ``; thinking off: ...``.
-fn shownInstruct(a: Allocator, instruct: ?json.Value) []const u8 {
-    const v = instruct orelse return "";
-    return std.fmt.allocPrint(a, "; thinking off: {s}", .{shownSampling(a, v)}) catch "";
-}
-/// The serving line's sampling: greedy, or each default as ``name value``.
-fn shownSampling(a: Allocator, sampling: ?json.Value) []const u8 {
-    const v = sampling orelse return "greedy";
-    if (v != .object) return "greedy";
-    const t = v.get("temperature") orelse return "greedy";
-    const temp: f64 = switch (t) {
-        .float => |f| f,
-        .int => |i| std.fmt.parseFloat(f64, i) catch 0,
-        else => 0,
-    };
-    if (temp <= 0) return "greedy";
-    var parts: std.ArrayList([]const u8) = .empty;
-    for (v.object.keys(), v.object.values()) |k, x| {
-        var buf: [40]u8 = undefined;
-        const text = switch (x) {
-            .float => |f| json.floatRepr(&buf, f),
-            .int => |i| i,
-            else => "?",
-        };
-        parts.append(a, std.fmt.allocPrint(a, "{s} {s}", .{ k, text }) catch return "greedy") catch return "greedy";
-    }
-    return std.mem.join(a, ", ", parts.items) catch "greedy";
-}
+pub const resolveHost = serve_listener.resolveHost;
 /// The live ticker's status reader: the CURRENT engine (the idle unload and a model switch swap engines).
 fn readCurrentStatus(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
     const srv: *server_mod.Server = @ptrCast(@alignCast(ctx));
@@ -525,6 +480,36 @@ fn closeIdle(srv: *server_mod.Server, stop: ?EngineStop) bool {
     srv.load.detach(false); // the engine stops writing to the ledger before it closes
     if (stop) |st| st.close(st.ctx);
     return true;
+}
+
+test "serve reservation: fallback Unix socket is removed when starting accept fails" {
+    if (comptime platform.windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Fixture = struct {
+        var attempted = false;
+
+        fn reject(_: *server_mod.Server, listener: listener_mod.Listener, _: *const std.atomic.Value(bool)) !std.Thread {
+            try t.expect(listener.unix_path != null);
+            attempted = true;
+            return error.SystemResources;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [80]u8 = undefined;
+    const endpoint = try std.fmt.bufPrintSentinel(&path, ".zig-cache/tmp/{s}/fallback.sock", .{tmp.sub_path}, 0);
+    const health = @import("health_test.zig");
+    var engine: health.Idle = .{};
+    var text: health.Bytes = .{};
+    Fixture.attempted = false;
+    defer signals.reset();
+    try t.expectEqual(@as(u8, 1), runWithAccept(t.allocator, t.io, .{ .unix_socket = endpoint }, .{
+        .engine = engine.engine(),
+        .text = text.text(),
+        .served = "prebind-test",
+    }, Fixture.reject));
+    try t.expect(Fixture.attempted);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "fallback.sock", .{}));
 }
 test "Failure boundaries: engine close waits for handlers and connections to leave" {
     const Count = struct {

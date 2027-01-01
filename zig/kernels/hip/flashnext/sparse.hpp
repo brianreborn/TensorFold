@@ -15,10 +15,11 @@ constexpr int kSparseTile = 32;
 constexpr int kSparseRow = kSparseMostDims + 1;
 
 // Block (g, r, p): kv head g's query heads (G at most), row r, part p of its keys, 32 keys staged at a time.
-template <int kSparseGroup>
+template <int kSparseGroup, bool kTree = false>
 __device__ void sparse_parts(const float* q, const void* k, const void* v, int cache_kind, const int* ids,
                              long long id_stride, const int* count, const int* sparse, float* parts_o, float* parts_ms,
-                             int heads, int kv_heads, int dims, long long cap, float scale, int parts) {
+                             int heads, int kv_heads, int dims, long long cap, float scale, int parts,
+                             const int* tree_tab = nullptr, const int* t_base_ptr = nullptr) {
     __shared__ float qs[kSparseGroup][kSparseMostDims];
     __shared__ float kt[kSparseTile][kSparseRow];
     __shared__ float ps[kSparseGroup][kSparseTile];
@@ -46,7 +47,14 @@ __device__ void sparse_parts(const float* q, const void* k, const void* v, int c
     for (int t0 = lo; t0 < hi; t0 += kSparseTile) {
         const int tn = min(kSparseTile, hi - t0);
         __syncthreads();
-        if (t < tn) keys[t] = listed ? ids[r * id_stride + t0 + t] : t0 + t;
+        if (t < tn) {
+            long long kj = listed ? ids[r * id_stride + t0 + t] : t0 + t;
+            if constexpr (kTree) {
+                const int tb = t_base_ptr[0];
+                if (kj >= tb) kj = tb + tree_tab[r * 19 + 3 + (kj - tb)];
+            }
+            keys[t] = kj;
+        }
         __syncthreads();
         for (int i = t; i < tn * dims; i += kSparseWaves * 32) {
             const int j = i / dims, d = i % dims;
@@ -127,23 +135,35 @@ tf_fn_sparse_parts12(const float* q, const void* k, const void* v, int cache_kin
                      scale, parts);
 }
 
-// Block (h, r), a thread a dim: the parts of head h of row r combined in part order, fp32 rows-major out.
+// Keep both reductions in part order, including empty parts. Unrolling exposes independent loads, not partial sums.
+template <int kUnroll>
+__device__ __forceinline__ float sparse_merge_dim(const float* po, const float* ms, int dims, int parts, int d) {
+    float top = -INFINITY;
+#pragma unroll kUnroll
+    for (long long p = 0; p < parts; ++p) top = fmaxf(top, ms[p * 2]);
+    float total = 0.f, acc = 0.f;
+#pragma unroll kUnroll
+    for (long long p = 0; p < parts; ++p) {
+        const float mp = ms[p * 2];
+        const float w = mp == -INFINITY ? 0.f : expf(mp - top);
+        total += ms[p * 2 + 1] * w;
+        acc += po[p * dims + d] * w;
+    }
+    return total > 0.f ? acc / total : 0.f;
+}
+
+// Block (h, r), a thread a dim. The served 256-wide heads have exactly one output per thread.
 extern "C" __global__ void tf_fn_sparse_merge(const float* parts_o, const float* parts_ms, float* out, int heads,
                                               int dims, int parts) {
-    const int h = blockIdx.x, r = blockIdx.y;
-    const long long at = (static_cast<long long>(r) * heads + h) * parts;
-    float top = -INFINITY;
-    for (int p = 0; p < parts; ++p) top = fmaxf(top, parts_ms[(at + p) * 2]);
-    for (int d = threadIdx.x; d < dims; d += blockDim.x) {
-        float total = 0.f, acc = 0.f;
-        for (int p = 0; p < parts; ++p) {
-            const float mp = parts_ms[(at + p) * 2];
-            const float w = mp == -INFINITY ? 0.f : expf(mp - top);
-            total += parts_ms[(at + p) * 2 + 1] * w;
-            acc += parts_o[(at + p) * dims + d] * w;
-        }
-        out[(static_cast<long long>(r) * heads + h) * dims + d] = total > 0.f ? acc / total : 0.f;
+    const long long row = static_cast<long long>(blockIdx.y) * heads + blockIdx.x;
+    const float* po = parts_o + row * parts * dims;
+    const float* ms = parts_ms + row * parts * 2;
+    if (dims == 256 && parts == 16 && blockDim.x == 256) {
+        out[row * 256 + threadIdx.x] = sparse_merge_dim<16>(po, ms, 256, 16, threadIdx.x);
+        return;
     }
+    for (int d = threadIdx.x; d < dims; d += blockDim.x)
+        out[row * dims + d] = sparse_merge_dim<1>(po, ms, dims, parts, d);
 }
 
 }  // namespace

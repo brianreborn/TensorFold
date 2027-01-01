@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const tp = @import("tp");
 const cuda_pdl = @import("cuda_pdl.zig");
 const glue = @import("cuda_glue.zig");
 const projection = @import("cuda_proj.zig");
@@ -9,6 +10,7 @@ const latent = @import("cuda_latent.zig");
 const sparse = @import("cuda_sparse.zig");
 const prof = @import("cuda_prof.zig");
 const kv_host = @import("cuda_kv_host.zig");
+const shard = @import("cuda_shard.zig");
 
 /// A prompt chunk's rows one dense latent attention call takes (geometry.MLA_PROMPT_ATT_ROWS).
 pub const prompt_att_rows = 512;
@@ -21,6 +23,7 @@ pub const Index = struct {
     ln_b: u64,
     ape: u64,
     qb: projection.Proj,
+    qb_columns: ?shard.Span = null,
     heads: usize,
     d: usize,
     geom: sparse.Geometry,
@@ -30,7 +33,8 @@ pub const Index = struct {
 
 /// One DSA layer on a rank of `heads` heads: proj, norms, q_b, kv_b per head as wk/wv, o, indexer; shapes from config.
 pub const Layer = struct {
-    proj: projection.Proj, // [q_a | kv_a], q_b and o as the checkpoint stores them: bf16, block FP8 or the MTP's MXFP8
+    proj: projection.Proj, // [q_a | kv_a], q_b and o as the checkpoint stores them: bf16, block FP8 or MXFP8
+    proj_columns: ?shard.Span = null,
     q_norm: u64,
     kv_norm: u64,
     q_b: projection.Proj,
@@ -103,8 +107,24 @@ pub const Scratch = struct {
     at: u64, // an i32: a prompt block's first position (pos + its first row)
 };
 
+/// One projection's column exchange, on the same stream as its matmul.
+pub const Columns = struct {
+    lib: *const cuda.nccl.Library,
+    comm: cuda.nccl.Comm,
+    collective: ?tp.Collective,
+    rank: usize,
+    world: usize,
+};
+
 /// The kernels: the captured Triton set and glm_ops (the token lists and position offsets).
-pub const Kernels = struct { set: glue.Set, ops: cuda.Module, prof: ?*prof.Prof = null, split: ?sparse.Split = null };
+pub const Kernels = struct {
+    set: glue.Set,
+    ops: cuda.Module,
+    prof: ?*prof.Prof = null,
+    split: ?sparse.Split = null,
+    columns: ?Columns = null,
+    ranks: ?@import("cuda_kv_ranks.zig").Use = null, // TF_GLM_KV_RANKS: this rank's part in this layer's latent rows
+};
 
 /// forward.dsa_block (latent path) of `rows` rows at pos to an fp32 partial; `nch`: 512-key chunks, `part_rows`: block.
 pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize, out: u64) !void {
@@ -120,7 +140,7 @@ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize,
 
 /// The block up to its out_proj (s.vn holds the expanded rows).
 pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
-    try prepareProfile(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof);
+    try prepareMode(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof, false, k.columns);
     try attend(k, stream, l, c, s, 0, rows, pos, host_pos, nch, part_rows);
     const stamp = prof.span(k.prof, stream, .projections);
     defer stamp.end();
@@ -132,22 +152,93 @@ pub fn sparseRows(l: Layer, host_pos: usize, rows: usize) bool {
     return host_pos + rows - 1 >= l.dense_limit;
 }
 
-/// The block's row-by-row part for a shared window: projections, norms, q_b, indexer, absorbed query, `qi`'s query.
+/// Rows of a call at host_pos that attend densely (the dense kernel's row count): those before dense_limit.
+pub fn denseRows(l: Layer, host_pos: usize, rows: usize) usize {
+    return if (host_pos < l.dense_limit) @min(rows, l.dense_limit - host_pos) else 0;
+}
+
+/// The default-off shared-window preparation, source-compatible with the old set-only call.
 pub fn prepare(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool) !void {
     return prepareProfile(set, stream, l, s, x, x_stride, rows, qi, null);
 }
 
 pub fn prepareProfile(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool, profile: ?*prof.Prof) !void {
-    return prepareMode(set, stream, l, s, x, x_stride, rows, qi, profile, false);
+    return prepareMode(set, stream, l, s, x, x_stride, rows, qi, profile, false, null);
+}
+
+/// The same preparation with the rank's optional output-column exchange.
+pub fn prepareKernels(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool) !void {
+    return prepareMode(k.set, stream, l, s, x, x_stride, rows, qi, k.prof, false, k.columns);
+}
+
+const ActiveColumns = struct { span: shard.Span, exchange: Columns };
+
+fn activeColumns(metadata: ?shard.Span, exchange: ?Columns, width: usize) !?ActiveColumns {
+    const span = metadata orelse return null;
+    const x = exchange orelse return error.MissingDsaColumnExchange;
+    const want = shard.Share.outputColumns(width, x.rank, x.world) catch return error.BadDsaColumnShard;
+    if (span.lo != want.lo or span.hi != want.hi) return error.BadDsaColumnShard;
+    return .{ .span = span, .exchange = x };
+}
+
+fn gatherColumns(x: Columns, stream: cuda.Stream, src: u64, dst: u64, count: usize) !void {
+    if (x.collective) |coll| return coll.allGather(src, dst, count, .bf16, stream.handle) catch |e| return tp.group.underlying(coll, e);
+    try x.lib.check(x.lib.api.ncclAllGather(src, dst, count, .bf16, x.comm, stream.handle), "ncclAllGather");
+}
+
+/// The columns every rank sends: the widest share's (rank 0's), so one all-gather carries uneven ones.
+fn sentColumns(full: usize, world: usize) !usize {
+    return (try shard.Share.outputColumns(full, 0, world)).len();
+}
+
+/// `rank`'s gathered block: its byte in the stage, its byte in a full row, and the bytes of one of its rows.
+fn gatheredAt(full: usize, rows: usize, world: usize, rank: usize) !struct { from: usize, to: usize, bytes: usize } {
+    const span = try shard.Share.outputColumns(full, rank, world);
+    return .{ .from = rank * rows * try sentColumns(full, world) * 2, .to = span.lo * 2, .bytes = span.len() * 2 };
+}
+
+/// Rank-major bf16 blocks of `rows` sentColumns rows, each rank's rows at its own width, into row-major [rows][full].
+pub fn unpackColumns(set: glue.Set, stream: cuda.Stream, stage: u64, out: u64, full: usize, rows: usize, world: usize) !void {
+    const f = set.copy_rows orelse return error.FormatNotLoaded;
+    for (0..world) |rank| {
+        const g = try gatheredAt(full, rows, world, rank);
+        var a: cuda.Args = .{};
+        a.add(stage + g.from);
+        a.add(@as(c_longlong, @intCast(g.bytes)));
+        a.add(out + g.to);
+        a.add(@as(c_longlong, @intCast(full * 2)));
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(g.bytes)));
+        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast((rows * g.bytes + 255) / 256) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+}
+
+fn columnMatmul(set: glue.Set, stream: cuda.Stream, w: projection.Proj, x: u64, x_stride: usize, out: u64, stage: u64, part: u64, rows: usize, full: usize, k: usize, columns: ActiveColumns) !void {
+    const world = columns.exchange.world;
+    const sent = try sentColumns(full, world);
+    const in_place = rows == 1 and sent * world == full; // one row's equal shares land where they belong
+    const dst = if (in_place) out + columns.span.lo * 2 else out;
+    try projection.matmul(set, stream, w, x, x_stride, dst, part, rows, columns.span.len(), k, false);
+    try gatherColumns(columns.exchange, stream, dst, if (in_place) out else stage, rows * sent);
+    if (!in_place) try unpackColumns(set, stream, stage, out, full, rows, world);
 }
 
 /// Keys-only commits keep KV and index keys; compact KV uses the same tiled K reduction.
-fn prepareMode(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool, profile: ?*prof.Prof, keys_only: bool) !void {
-    var stamp = prof.span(profile, stream, .replicated_qakva);
+fn prepareMode(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool, profile: ?*prof.Prof, keys_only: bool, exchange: ?Columns) !void {
     const width = l.q_lora + l.row();
+    const ix = l.index;
+    const pc = try activeColumns(l.proj_columns, exchange, width);
+    const qc = if (!keys_only and qi and ix.own) try activeColumns(ix.qb_columns, exchange, ix.heads * ix.d) else null;
+    if (pc != null and l.proj != .bf16 and l.proj != .mxfp8) return error.BadDsaColumnShard;
+    if (qc != null and ix.qb != .bf16) return error.BadDsaColumnShard;
+    if ((rows > 1 or l.rope != 0) and (pc != null or qc != null) and set.copy_rows == null) return error.FormatNotLoaded;
+    if (rows > 1 and qc != null and (l.rope != 0 or ix.apart or ix.geom.rope != 0)) return error.BadDsaColumnShard;
+    var stamp = prof.span(profile, stream, .replicated_qakva);
     const compact = keys_only and compactKv(set, l);
     if (compact) {
         try projection.matmul(set, stream, .{ .bf16 = l.proj.bf16 + l.q_lora * l.dims * 2 }, x, x_stride, s.dp, s.mm_part, rows, l.row(), l.dims, false);
+    } else if (pc) |columns| {
+        try columnMatmul(set, stream, l.proj, x, x_stride, s.dp, s.qi, s.mm_part, rows, width, l.dims, columns);
     } else {
         try projection.matmul(set, stream, l.proj, x, x_stride, s.dp, s.mm_part, rows, width, l.dims, false);
     }
@@ -159,17 +250,20 @@ fn prepareMode(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
     stamp = prof.span(profile, stream, .projections);
     defer stamp.end();
     if (!keys_only) try projection.matmul(set, stream, l.q_b, s.qr, l.q_lora, s.q, s.mm_part, rows, l.heads * l.qHead(), l.q_lora, false);
-    const ix = l.index;
     if (ix.own) try projection.matmul(set, stream, ix.kw, x, x_stride, s.ikr, s.mm_part, rows, ix.d + ix.heads, l.dims, false);
     if (ix.own and ix.gate != 0) try glue.router(set, stream, x, x_stride, ix.gate, s.igr, s.router_part, rows, l.dims, ix.d);
     if (!keys_only) {
         try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk, l.rope, l.lw);
-        if (qi and ix.own) try projection.matmul(set, stream, ix.qb, s.qr, l.q_lora, s.qi, s.mm_part, rows, ix.heads * ix.d, l.q_lora, false);
+        if (qc) |columns| {
+            try columnMatmul(set, stream, ix.qb, s.qr, l.q_lora, s.qi, s.q, s.mm_part, rows, ix.heads * ix.d, l.q_lora, columns);
+        } else if (!keys_only and qi and ix.own) {
+            try projection.matmul(set, stream, ix.qb, s.qr, l.q_lora, s.qi, s.mm_part, rows, ix.heads * ix.d, l.q_lora, false);
+        }
     }
 }
 
 fn compactKv(set: glue.Set, l: Layer) bool {
-    if (!set.prompt or set.packs != null or l.rope != 0 or l.q_lora % 8 != 0 or l.proj != .bf16) return false;
+    if (l.proj_columns != null or !set.prompt or set.packs != null or l.rope != 0 or l.q_lora % 8 != 0 or l.proj != .bf16) return false;
     return if (set.mm) |mk| !mk.prompt_fixed_k else false;
 }
 
@@ -196,7 +290,7 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
     const t, const tk = try tables(l, c);
     const scale = l.scale();
     if (host_pos < l.dense_limit) {
-        const dense_rows = @min(rows, l.dense_limit - host_pos);
+        const dense_rows = denseRows(l, host_pos, rows);
         const stamp = prof.span(k.prof, stream, .mla);
         var dc = c;
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: the visible ones, in order, into the slots
@@ -214,6 +308,10 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
             const slots = try g.gather(k.ops, stream, ix.gate, c.lc, c.pt, t.page_rows, pos, v.tokens, v.counts, rows, ix.geom.width());
             return latent.sparseAttentionFormat(set, stream, v.qa, slots, 0, .{}, v.tokens, v.counts, ix.geom.width(), v.partials, v.ol, rows, l.heads, l.row(), scale);
         };
+        if (k.ranks) |*u| {
+            try u.gather(stream, c.lc, v.tokens, v.counts, rows, ix.geom.width(), ix.own);
+            return latent.sparseAttentionFormat(set, stream, v.qa, c.lc, 0, .{}, u.room.mapped, v.counts, ix.geom.width(), v.partials, v.ol, rows, l.heads, l.row(), scale);
+        }
         try latent.sparseAttentionFormat(set, stream, v.qa, c.lc, c.ls, t, v.tokens, v.counts, ix.geom.width(), v.partials, v.ol, rows, l.heads, l.row(), scale);
     }
 }
@@ -224,7 +322,7 @@ pub fn blockLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scr
     const t, const tk = try tables(l, c);
     const ix = l.index;
     const kw_rows = ix.d + ix.heads;
-    try prepareProfile(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof); // every row keeps its query, its latent, its keys
+    try prepareMode(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof, false, k.columns); // every row keeps its query, its latent, its keys
     var stamp = prof.span(k.prof, stream, .cache_write);
     try writeLatent(k.set, stream, l, c, s, t, pos, rows); // all rows, at pos, before any of them attends
     stamp.end();
@@ -308,7 +406,7 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
     const kw_rows = ix.d + ix.heads;
     const t, const tk = try tables(l, c);
     var stamp = prof.span(k.prof, stream, .cache_write);
-    try writeLatent(set, stream, l, c, s, t, pos, rows);
+    if (k.ranks) |*u| try u.write(set, stream, l, c, s, pos, rows) else try writeLatent(set, stream, l, c, s, t, pos, rows);
     stamp.end();
     if (!ix.own) return; // a shared layer keeps no index keys
     stamp = prof.span(k.prof, stream, .index_update);
@@ -317,7 +415,7 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
 }
 
 /// The latent rows into the cache at pos; a roped row's key columns roped first (k_pe from dp, at pos + r).
-fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
+pub fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
     if (l.rope != 0) {
         const kpe: latent.RopeRows = .{ .x = s.dp + (l.q_lora + l.lw) * 2, .x_row = l.q_lora + l.row(), .x_head = 0, .out = s.lat + l.lw * 2, .o_row = l.row(), .o_head = 0 };
         try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
@@ -326,7 +424,7 @@ fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
 }
 
 /// A roped row's queries: each head's rope dims of q (past qk) roped at pos + r into qa past the latent.
-fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
+pub fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
     if (l.rope == 0) return;
     const q: latent.RopeRows = .{ .x = s.q + l.qk * 2, .x_row = l.heads * l.qHead(), .x_head = l.qHead(), .out = s.qa + l.lw * 2, .o_row = l.heads * l.row(), .o_head = l.row() };
     try latent.rope(set, stream, q, rows, l.heads, pos, l.rope_inv);
@@ -334,15 +432,82 @@ fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: u
 
 /// Latent/index cache writes only: query projections and attention are unread on this path.
 pub fn commit(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, stride: usize, rows: usize, pos: u64, host_pos: usize) !void {
-    try prepareMode(k.set, stream, l, s, x, stride, rows, sparseRows(l, host_pos, rows), k.prof, true);
+    try prepareMode(k.set, stream, l, s, x, stride, rows, sparseRows(l, host_pos, rows), k.prof, true, k.columns);
     try writeKeys(k, stream, l, c, s, rows, pos);
+}
+
+/// This rank's DSA output-column transport, absent on an unsupported local exchange.
+pub fn columnsFor(exchange: anytype, rank: usize, world: usize) ?Columns {
+    return switch (exchange) {
+        .local => null,
+        .nccl => |x| .{ .lib = x.lib, .comm = x.comm, .collective = x.collective, .rank = rank, .world = world },
+    };
 }
 
 /// One segment's cache writes from row `r0` after `prepare` ran across a shared batch.
 pub fn writeKeysAt(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64) !void {
     var v = s;
-    v.lat += r0 * l.lw * 2;
+    v.dp += r0 * (l.q_lora + l.row()) * 2; // a roped row's key columns are read here
+    v.lat += r0 * l.row() * 2;
     v.ikr += r0 * (l.index.d + l.index.heads) * 2;
     v.igr += r0 * l.index.d * 4;
     try writeKeys(k, stream, l, c, v, rows, pos);
+}
+
+test "GLM DSA column transport: gathered blocks unpack to whole rows, uneven shares padded to the widest" {
+    for ([_][3]usize{ .{ 2048, 2, 3 }, .{ 2624, 3, 1 }, .{ 2624, 3, 5 }, .{ 4096, 2, 2 } }) |shape| {
+        const full, const world, const rows = shape;
+        const most = (try shard.Share.outputColumns(full, 0, world)).len();
+        const a = std.testing.allocator;
+        const stage = try a.alloc(u8, world * rows * most * 2);
+        defer a.free(stage);
+        @memset(stage, 0xff);
+        const out = try a.alloc(u8, rows * full * 2);
+        defer a.free(out);
+        @memset(out, 0xee);
+        for (0..world) |rank| {
+            const span = try shard.Share.outputColumns(full, rank, world);
+            for (0..rows * span.len()) |i| { // a rank sends its rows at its own width
+                const v: u16 = @intCast((i / span.len() * full + span.lo + i % span.len()) % 0xfe00);
+                std.mem.writeInt(u16, stage[(rank * rows * most + i) * 2 ..][0..2], v, .little);
+            }
+        }
+        for (0..world) |rank| {
+            const g = try gatheredAt(full, rows, world, rank);
+            for (0..rows) |r| @memcpy(out[g.to + r * full * 2 ..][0..g.bytes], stage[g.from + r * g.bytes ..][0..g.bytes]);
+        }
+        for (0..rows * full) |i| try std.testing.expectEqual(@as(u16, @intCast(i % 0xfe00)), std.mem.readInt(u16, out[i * 2 ..][0..2], .little));
+    }
+}
+
+test "GLM DSA column transport: missing exchange and malformed span or world refuse before any launch" {
+    const l: Layer = .{
+        .proj = .{ .bf16 = 0 },
+        .proj_columns = .{ .lo = 0, .hi = 1024 },
+        .q_norm = 0,
+        .kv_norm = 0,
+        .q_b = .{ .bf16 = 0 },
+        .wk = 0,
+        .wv = 0,
+        .o = .{ .bf16 = 0 },
+        .index = .{ .kw = .{ .bf16 = 0 }, .gate = 0, .ln_w = 0, .ln_b = 0, .ape = 0, .qb = .{ .bf16 = 0 }, .qb_columns = .{ .lo = 0, .hi = 2048 }, .heads = 64, .d = 64, .geom = .{} },
+        .heads = 32,
+        .qk = 512,
+        .dv = 512,
+        .lw = 512,
+        .q_lora = 1536,
+        .dims = 4096,
+        .eps = 1e-6,
+        .dense_limit = 0,
+    };
+    const set: glue.Set = .{ .glue = undefined };
+    const stream: cuda.Stream = undefined;
+    const s: Scratch = undefined;
+    try std.testing.expectError(error.MissingDsaColumnExchange, prepare(set, stream, l, s, 0, 4096, 1, true));
+    var k: Kernels = .{ .set = set, .ops = undefined, .columns = .{ .lib = undefined, .comm = null, .collective = null, .rank = 0, .world = 2 } };
+    var bad = l;
+    bad.proj_columns = .{ .lo = 64, .hi = 1088 };
+    try std.testing.expectError(error.BadDsaColumnShard, prepareKernels(k, stream, bad, s, 0, 4096, 1, true));
+    k.columns.?.world = 3;
+    try std.testing.expectError(error.BadDsaColumnShard, prepareKernels(k, stream, l, s, 0, 4096, 1, true));
 }

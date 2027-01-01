@@ -403,7 +403,40 @@ test "qwen27 memory: a growing taps ring holds the same rows at the same places 
     try std.testing.expectEqual(@as(u32, 64), tap_ring.grownRows(48, 49, 16, 64));
 }
 
-test "qwen27 memory: startup reserve includes mixed-stack and byte-sum prompt stage buffers" {
+test "qwen27 memory: absorbBytes past the window keeps the trailing window rows bit-exact" {
+    const window: u32 = 16;
+    const stride: usize = 4;
+    const whole_buf = try Growing.make(window, stride);
+    defer Growing.free(whole_buf);
+    var g = Growing{ .buf = try Growing.make(8, stride), .held = 8, .window = window, .stride = stride };
+    defer Growing.free(g.buf);
+    var whole_end: u64 = 5;
+    var grow_end: u64 = 5;
+    const whole = Ring{ .buf = whole_buf, .end = &whole_end, .window = window, .stride = stride };
+    const growing = Ring{ .buf = g.buf, .end = &grow_end, .window = window, .stride = stride, .grow = .{ .ctx = &g, .run = Growing.run } };
+    const src = try Growing.make(80, stride);
+    defer Growing.free(src);
+    var seed_val: u32 = 100;
+    for ([_]u32{ 53, 16, 17, 1 }) |n| {
+        const start = whole_end;
+        for (0..n) |i| std.mem.writeInt(u32, src.contents()[i * stride ..][0..4], seed_val + @as(u32, @intCast(i)), .little);
+        try whole.absorb(src, 0, n);
+        try growing.absorb(src, 0, n);
+        try std.testing.expectEqual(start + n, whole_end);
+        try std.testing.expectEqual(whole_end, grow_end);
+        const keep = @min(n, window);
+        for (0..keep) |k| {
+            const idx = n - keep + k;
+            const at = ((start + idx) % window) * stride;
+            const want = src.contents()[idx * stride ..][0..stride];
+            try std.testing.expectEqualSlices(u8, want, whole_buf.contents()[at..][0..stride]);
+            try std.testing.expectEqualSlices(u8, want, g.buf.contents()[at..][0..stride]);
+        }
+        seed_val += n;
+    }
+}
+
+test "qwen27 memory: startup reserve includes the mixed-stack stage and a prompt chunk's byte sums" {
     const c27 = config();
     var c9 = c27;
     c9.hidden = 4096;
@@ -413,22 +446,76 @@ test "qwen27 memory: startup reserve includes mixed-stack and byte-sum prompt st
     c9.kv_heads = 4;
     c9.k_heads = 16;
     c9.v_heads = 32;
-    const s27 = memory.quantStageBytes(c27, 512);
-    const s9 = memory.quantStageBytes(c9, 512);
-    try std.testing.expect(s27 >= 512 * 17408 * 2 + 512 * (17408 / 64) * 4);
-    try std.testing.expect(s9 >= 512 * 12288 * 2 + 512 * (12288 / 64) * 4);
+    const s27 = memory.quantStageBytes(c27, 512, true, 6144);
+    const s9 = memory.quantStageBytes(c9, 512, true, 6144);
+    try std.testing.expect(s27 >= 128 * 6144 * 2 + 512 * (17408 / 64) * 4);
+    try std.testing.expect(s9 >= 128 * 6144 * 2 + 512 * (12288 / 64) * 4);
     try std.testing.expect(s27 > s9);
 }
 
-test "qwen27 memory: default keeps main admission bytes and each opt-in adds only its own scratch" {
+test "qwen27 memory: default keeps main admission bytes and byte codes add only their own scratch" {
     var f = fixture();
     const base = try memory.runnerBytes(f.config, f.context, f.slots, f.current_rows, f.shared, f.ring, f.planes);
     try std.testing.expectEqual(base, try f.cost(f.current_rows, f.slots));
-    f.stack_rows = true;
-    const stage = memory.quantStageBytesFor(f.config, f.current_rows, true, false);
-    try std.testing.expectEqual(base + stage, try f.cost(f.current_rows, f.slots));
     f.five_bytes = true;
-    try std.testing.expectEqual(base + memory.quantStageBytes(f.config, f.current_rows), try f.cost(f.current_rows, f.slots));
-    f.stack_rows = false;
-    try std.testing.expectEqual(base + memory.quantStageBytesFor(f.config, f.current_rows, false, true), try f.cost(f.current_rows, f.slots));
+    try std.testing.expectEqual(base + memory.quantStageBytes(f.config, f.current_rows, true, 0), try f.cost(f.current_rows, f.slots));
+}
+
+const start_charge = @import("families/qwen27/start_charge.zig");
+
+test "qwen27 memory: startup reads both scratch switches strictly, byte codes only on tensor units" {
+    const values = [_]?[]const u8{ null, "0", "1" };
+    for ([_]bool{ false, true }) |units| for (values) |stack| for (values) |five| {
+        const s = try start_charge.Scratch.of(units, stack, five, 0);
+        const bytes = units and five != null and five.?[0] == '1';
+        try std.testing.expectEqualDeep(start_charge.Scratch{ .five_bytes = bytes }, s); // prompt batching moves no bytes
+    };
+    try std.testing.expectError(error.InvalidEnvironment, start_charge.Scratch.of(false, "yes", null, 0));
+    try std.testing.expectError(error.InvalidEnvironment, start_charge.Scratch.of(true, null, "yes", 0));
+    try std.testing.expect(!(try start_charge.Scratch.of(false, null, "yes", 0)).five_bytes);
+}
+
+test "qwen27 memory: the fit quote charges each scratch switch at live startup's exact bytes" {
+    const c = config();
+    const rows_value = "512";
+    const base: start_charge.Start = .{ .c = c, .window = 128, .shared = true, .generation = 17, .current = 512, .held = 40 << 30, .left = 1 << 40, .working_set = 96 << 30, .scratch = .{} };
+    const plain = try start_charge.charge(base, 32768, 2, true, 5, rows_value);
+    for ([_]start_charge.Scratch{ .{ .five_bytes = true }, .{ .staged = 6144 }, .{ .staged = 6144, .five_bytes = true } }) |scratch| {
+        var s = base;
+        s.scratch = scratch;
+        const quote = try start_charge.charge(s, 32768, 2, true, 5, rows_value);
+        const stage = memory.quantStageBytes(c, 512, scratch.five_bytes, scratch.staged);
+        try std.testing.expect(stage > 0);
+        try std.testing.expectEqual(plain.total + stage, quote.total);
+        // serve's own sequence beside a loaded model: the same Fit, rows, streams and cost
+        var live = start_charge.fit(c, 32768, s.window, 2, s.shared, 0, 5, s.current, quote.total - s.held, scratch);
+        const rows_live = try start_charge.rows(live, s.generation, s.window, rows_value);
+        try std.testing.expectEqual(quote.rows, rows_live);
+        try std.testing.expectEqual(@as(u32, 2), try live.streams(rows_live, true));
+        live.left -= 1;
+        try std.testing.expectError(error.TooManyStreams, live.streams(rows_live, true));
+        s.left = quote.total - s.held;
+        try std.testing.expectEqual(@as(u32, 2), (try start_charge.charge(s, 32768, 2, true, 5, rows_value)).slots);
+        s.left -= 1;
+        try std.testing.expectEqual(@as(u32, 0), (try start_charge.charge(s, 32768, 2, true, 5, rows_value)).slots);
+        s.scratch = .{};
+        try std.testing.expectEqual(@as(u32, 2), (try start_charge.charge(s, 32768, 2, true, 5, rows_value)).slots);
+    }
+}
+
+test "qwen27 memory: a mixed stack's staged rows are charged to the byte, whatever the prompt frame" {
+    const stacked = try start_charge.Scratch.of(true, null, null, 6144); // oQ2's and oQ4e's widest lane member, in_proj_z
+    const c = config();
+    const stage = 128 * 6144 * 2;
+    for ([_]u32{ 128, 512, 2048 }) |r| {
+        var plain = start_charge.fit(c, 131072, 128, 2, true, 0, 5, 512, 0, .{});
+        var mixed = start_charge.fit(c, 131072, 128, 2, true, 0, 5, 512, 0, stacked);
+        try std.testing.expectEqual(try plain.cost(r, 2) + stage, try mixed.cost(r, 2));
+        mixed.left = try mixed.cost(r, 2);
+        try std.testing.expectEqual(@as(u32, 2), try mixed.streams(r, true));
+        mixed.left -= 1;
+        try std.testing.expectError(error.TooManyStreams, mixed.streams(r, true));
+        plain.left = mixed.left;
+        try std.testing.expectEqual(@as(u32, 2), try plain.streams(r, true)); // the charge alone refuses it
+    }
 }

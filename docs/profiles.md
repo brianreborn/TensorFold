@@ -47,7 +47,26 @@ Coverage includes:
   `TF_GLM_PAIR_EXPERTS` (off unless `1`) and `TF_GLM_PDL`,
   `TF_GLM_PROMPT_STEPS`, `TF_GLM_SHARED` (on unless `0`).
 - Nemotron and Nemotron Omni on CUDA: `TF_KV_PAGES`, with their existing default-on parser.
-- Gemma 4, Kolibri-1, Spark2.5, Dory and GLM on the core CUDA page adapter: `TF_KV_SHARE`, where the adapter is served.
+- Gemma 4, Bienenelfe-1, Spark2.5, Dory and GLM on the core CUDA page adapter: `TF_KV_SHARE`, where the adapter is served.
+  On CUDA, Spark2.5 (`spark2_5`) and Kolibri-1 (`kolibri1`) share prompt pages by default, provided there is
+  no usable automatic SSD store and the cache can hold a page and a state. For an enabled cache the startup line
+  gives the prefix page and state limits or the reason for using copies.
+  Both limits come from the copy budget left after stream admission, including any `--prompt-cache-gib`
+  setting. The page store keeps sliding windows in that same budget and holds at most 64 states by default.
+  A smaller `--checkpoint-slots` caps the count. Kolibri-1 prices each state's worst-case exact tail (sliding
+  rings and the last partial page, at most five pages), so its turns resume at the saved row, and the startup
+  line says `share by default with exact tails`. Sharing remains opt-in for Kolibri 1.1 (`kolibri1_1`), whose
+  variable-size index blocks have no tail bound.
+
+  Spark2.5 keeps automatic SSD spill where available so conversations can resume after a restart. The startup
+  line reports `automatic SSD spill (#3619)` when the server chooses that path. Shared pages
+  live only until the engine closes. With `--prompt-cache-gib 0` or plain `--confidential`, no prompts are
+  retained even when disk is unavailable. Bounded confidential retention keeps its existing rules. Explicit disk
+  use, per-key cache salts and disabled paging keep the copy path where supported.
+  CUDA still refuses standalone `--learn`. A positive `TF_KV_SHARE=n`
+  requests the existing page store with up to `n` states and retains its mode restrictions. Set `TF_KV_SHARE=0`
+  for copies. As before, setting this variable also bypasses automatic spill.
+
   Dory's `TF_KV_SHARE` also puts its full-attention caches in pool pages, as `TENSORFOLD_DORY_KV_PAGES=1` does;
   with `TENSORFOLD_DORY_KV_PAGES=0` it refuses to load, by both names. With the switch unset, the startup line
   shows `TENSORFOLD_DORY_KV_PAGES=1 (arithmetic, TF_KV_SHARE)` and kept states carry the same identity as `=1`.
@@ -56,15 +75,23 @@ Coverage includes:
   `TF_FLASHNEXT_KV_PAGES`, at `--tp` above 1, or with `TF_FLASHNEXT_KEEP_INPASS=1` (its states keep at a pass's marks),
   it refuses to load by name; `--prompt-cache-gib 0` leaves it off, and the startup line names no prompt cache.
 - Every CUDA family whose host prompt cache the CUDA host builds (Nemotron, Nemotron Omni, GLM, MiniMax M3, Qwen3.5
-  dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ripple,
-  Inkling 2 Mini):
+  dense/MoE, Flash Next, Bienenelfe-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ling,
+  Ripple, Inkling 2 Mini):
   `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, exact `1` only.
-- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`.
+- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`, `TF_FLASHNEXT_STATE_PAGES` (exact `1`, with
+  `TF_FLASHNEXT_KV_PAGES`).
 - Flash Next on CUDA: `TF_FLASHNEXT_PENALTIES`, presence and frequency penalties served by default, where exact `0`
   refuses a nonzero penalty as before; zero penalties launch nothing.
 - Flash Next on CUDA with `--loop-adapter` at two passes or more: `TF_FLASHNEXT_LOOP_GRAPHS`, verify, shared-window
   and rollback CUDA graphs, and `TF_FLASHNEXT_LOOP_LATE`, a pending-row log per extra DeltaNet slot; both on by
   default, where exact `0` runs the windows eagerly or replays a partial keep.
+- Bienenelfe-1 and 1.1 on CUDA: `TENSORFOLD_KOLIBRI_GRAPHS`, decode steps and multi-row rounds as CUDA graphs
+  by default, where exact `0` runs them eagerly.
+- Dory on CUDA: `TENSORFOLD_DORY_GRAPHS`, decode forwards as CUDA graphs by default, where exact `0` runs them eagerly.
+- Gemma 4 and Gemma 4 Unified on CUDA: `TENSORFOLD_GEMMA4_GRAPHS`, decode forwards as CUDA graphs by default, where
+  exact `0` runs them eagerly.
+- Spark2.5 on CUDA: `TENSORFOLD_SPARK_GRAPHS`, decode forwards as CUDA graphs by default, where exact `0` runs them
+  eagerly.
 - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
   every stream's caches are contiguous and made at open.
 - Gemma 4 on CUDA: `TENSORFOLD_GEMMA4_KV_PAGES`, global caches in pool pages by default, where `0` keeps them linear.
@@ -73,12 +100,36 @@ Coverage includes:
   each stream fixed pages made at open.
 - LFM3-1.7B on CUDA: `TENSORFOLD_LFM3_KV_PAGES`, full-attention caches in pool pages by default, where `0` gives
   each stream fixed pages made at open.
+- Flash Next on XPU (`qwen4_exp`): `XPU_MTP`, MTP drafting on by default, where exact `0` disables it.
+- Nemotron-H on XPU: `TENSORFOLD_XPU_MTP`, where only exact `0` keeps the `mtp-4bit` draft head out.
 - Nemotron-H on Metal: `TF_NEMOTRON_METAL_KV_PAGES`, where exactly `1` puts keys
   and values in the core pool's pages.
 - Qwen3.5-2B on the CPU engine (`zig build native-cpu`): `TF_QWEN35_CPU_WINDOWS`, where exactly `1` admits verify
   windows of up to 16 rows once the engine's exactness check against one-row steps passes at load.
 - Qwen on Metal: `TF_QWEN27_METAL_KV_PAGES` (the 27B) and `TF_QWEN35_METAL_KV_PAGES`, where exactly `1` puts keys and
   values in the core pool's pages; `arithmetic` until a main-against-branch token-hash run says otherwise.
+- GLM-5.3-Flash on Metal: `GLM_ROUTE` and `GLM_POOL`, on by default where `0` splits the fused route or gives each
+  stream its own pool; `GLM_COPY`, an off-by-default copy-draft count; `GLM_DRY`, a load probe; and `GLM_LAYERS`, an
+  experimental first-N-layers subset.
+- GLM-5.3-Flash on Metal: `GLM_MTP` and `GLM_PROMPT`, on by default where `0` drops the draft head or the chunked
+  prompt; `GLM_RESIDENCY`, a strict 0/1 buffer-residency policy; `GLM_SPARSE_NAX`, where `0` takes the prompt's row
+  kernel (`arithmetic`); and the debug switches `GLM_RANKS`, `GLM_EP_TRACE`, `GLM_WINDOWS`, `GLM_NO_WARMUP` and
+  `GLM_ROUND_PROF` (a verify-window summary at stream end).
+- Gemma 4 on Metal: `GEMMA_DRAFT_TRACE`, a per-hold draft trace on stderr.
+- Flash Next on Metal: `FLASHNEXT_NO_LONE` and `FLASHNEXT_NO_RESIDENCY`, presence probes that keep the lone lane
+  and the residency hold off.
+- Qwen4 `TF_QWEN4_FAST_PROJ` reports both `0` and `1` for CUDA `qwen4_moe` and `qwen4_moe_text`.
+  With no override, UTQ checkpoints select every fast projection. Eligible GB10 block-FP8 Qwen4-35B-A3B runs select
+  fast aligned BF16 projections with K ≥ 512 for one row and for target verification windows totaling 2–16 rows.
+  The loader reports availability separately for one row, 2–8 verification rows and 9–16 verification rows. Other Qwen4 CUDA and Metal scopes report only `1`.
+- Qwen4 on Metal and CUDA: `TF_QWEN4_FUSED_ARGMAX` and `TF_QWEN4_LAZY_MAPS`, exact-1
+  identical switches scoped to `qwen4`/`qwen4_text` on both backends and `qwen4_moe`/`qwen4_moe_text` on Metal only.
+- Qwen3.5 on CUDA (`qwen3_5` and `qwen3_5_moe`): `TF_MTP_TREES` and `TF_NO_TREES`, where exactly `1` turns tree
+  drafting on or keeps chains only, and `TF_MTP_BATCH`, batched draft forwards by default where exact `0` keeps one
+  stream at a time. `TF_MTP_BATCH` also applies to `sensenova_loop` on CUDA; tree switches do not. Drafted tokens
+  still verify, so the emitted text is unchanged.
+- SenseNova-Loop on Metal: `TF_MTP_PLAIN_GUARD`, a plain-round fallback alongside MTP on by default, where exact
+  `0` drops it.
 - DeepSeek V4.1 on CUDA: the settings below, with no stable fallback.
 
 `identical` records the existing switch's token-preserving design and linked evidence; it is not a claim that the
@@ -104,6 +155,27 @@ shared paged store (`TF_KV_SHARE`) and the Metal, HIP and XPU caches don't, and 
 A reader that resolves its switch by name uses `core.profile.lookup`: a registered name comes from this registry, and
 every other name keeps the libc lookup and default it had. GLM's rank settings read that way, and their fingerprint
 still carries each resolved value, so ranks that disagree still stop before weights load.
+
+## Qwen4 DFlash2 prices on CUDA
+
+No profile supplies `TF_QWEN4_DFLASH_PRICES_MS`. To opt in on GB10 with Qwen4-35B-A3B-FP8,
+use a block-8 DFlash2 `--drafter`, `--parallel 1` and lone heads. For example,
+
+```sh
+unset TF_QWEN4_DFLASH_SHARED_2
+export TF_QWEN4_DFLASH_PRICES_MS=35.0107201,38.7893131,43.8333317,48.4093216,54.4279267,58.1307397,61.5319985,65.1658432,9.79382056
+```
+
+The first eight values are forward times in milliseconds for verifier widths 1 through 8.
+The ninth covers a full draft block including selection. The initial cost for depth zero is the
+width-1 forward alone. Each positive depth adds the block cost once to the forward at width
+`depth + 1`, even when few output tokens remain. The lane still adapts depth and considers copies.
+The target verifies every proposal.
+
+Use measurements for the same device, checkpoint, drafter and projection settings. A valid table
+leaves multi-slot runs unpriced. Shared heads and incompatible block sizes cause a named startup
+refusal. To restore the default, `unset TF_QWEN4_DFLASH_PRICES_MS`. An empty value is invalid.
+See [environment validation](environment.md) for accepted forms.
 
 ## Additional arithmetic and learning settings
 
@@ -188,7 +260,9 @@ that each setting changed a reply. Each stable fallback is null. The release bac
 | `experimental` | `TF_DSV41_EXPERT_TOPP`, `TF_DSV41_OWN_PREFILL`, `TF_DSV41_PREFILL_PIECES`, `TF_DSV41_SLOTS`, `TF_DSV41_MHC_DEFER`, `TF_DSV41_DRAFTS`, `TF_DSV41_SAMPLING`, `TF_DSV41_IMAGES`, `TF_DSV41_BIAS_VL`, `TF_DSV41_ENGRAM_DIR`, `TF_DSV41_SCHEMA_PROMPT`, `TF_DSV41_TOOL_GRAMMAR`, `TF_DSV41_COPY_DRAFTER` |
 
 The DeepSeek-V4.1 Metal server also reads `TF_DSV41_PREFILL_PIECES`: there `1` runs a prompt in steps between the
-other streams' rounds ([environment](environment.md)); `stable` leaves it absent, so prompts run whole.
+other streams' rounds ([environment](environment.md)); `stable` leaves it absent, so prompts run in steps when more
+than one slot is served and whole with one. A prompt that asks for its rows (`prompt_logprobs`) runs whole either
+way.
 
 The pool settings have separate rows because each can be set independently. `NEEDS_POOL` forces pool geometry
 in the AOT asset planner; it does not select the served engine's pool. Its class is therefore `debug`.
@@ -276,10 +350,12 @@ The host tests for this foundation establish lookup/CLI/reporting behavior, not 
 
 ## Four-rank RoCE relay ceiling
 
-`TF_TP_ROCE_RELAY_MAX_KB` sets the largest all-gather shard per rank sent over an enabled four-rank relay.
-It defaults to 64 KiB and accepts integers from 4 to 1024 KiB. Larger gathers use NCCL, including variable-length
-gathers whose stride exceeds the ceiling. `TF_TP_MAILBOX_MAX_KB` still sizes the slots; the effective relay ceiling
-is the smaller of the two limits. Changing the relay ceiling does not resize those slots or change gathered bytes.
+`TF_TP_ROCE_RELAY_MAX_KB` bounds each relay op on an enabled four-rank relay (largest shard per rank per op).
+It defaults to 64 KiB and accepts integers from 4 to 1024 KiB. Single-op gathers larger than the ceiling use NCCL;
+variable-length gathers with strides up to `TF_TP_ROCE_CHUNKED_KB` still run over the relay in slot-sized ops when
+`TF_TP_MAILBOX_MAX_KB` fits `TF_TP_ROCE_RELAY_MAX_KB` (and use NCCL otherwise). `TF_TP_MAILBOX_MAX_KB` still sizes
+the slots; the effective per-op relay ceiling is the smaller of the two limits. Changing the relay ceiling does not
+resize those slots or change gathered bytes.
 
 This setting is read directly by the TP parser, outside the profile registry. Invalid values refuse by name, and
 relay ranks must agree on the value. GLM uses its actual world (`--tp`, or `TF_GLM_WORLD`) and rank for relay validation, so a four-rank

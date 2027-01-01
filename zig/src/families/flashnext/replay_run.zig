@@ -44,6 +44,7 @@ pub const Run = struct {
     serial: bool = false,
     enc: mtl.ComputeEncoder = undefined,
     fsr: ?*@import("fsr_runtime.zig").Runtime = null,
+    horizon: ?*@import("horizon.zig").Home = null, // --horizon-kv: conversations' files and copy threads
     rotary_pipe: ?mtl.Pipeline = null,
     rotary_enabled: bool = false,
     rotary_buffer: ?mtl.Buffer = null,
@@ -218,6 +219,7 @@ pub const Run = struct {
         const b = try r.allocate(n);
         errdefer b.deinit();
         @memset(b.contents()[0..n], 0);
+        if (comptime @import("builtin").os.tag == .linux) b.didModifyAll();
         try r.keep(b);
         return b;
     }
@@ -273,6 +275,7 @@ pub const Run = struct {
         const b = try r.allocate(@max(e.len, 64));
         errdefer b.deinit();
         try readAll(e.fd, b.contents()[0..e.len], e.at);
+        if (comptime @import("builtin").os.tag == .linux) b.didModifyAll();
         r.loaded += e.len;
         try r.keep(b);
         return .{ .b = b };
@@ -297,6 +300,7 @@ pub const Run = struct {
             try readAll(e.fd, b.contents()[at .. at + e.len], e.at);
             at += e.len;
         }
+        if (comptime @import("builtin").os.tag == .linux) b.didModifyAll();
         r.loaded += total;
         try r.keep(b);
         return .{ .b = b };

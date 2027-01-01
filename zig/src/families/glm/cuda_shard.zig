@@ -21,12 +21,19 @@ pub const Span = struct {
 pub const Share = struct {
     rank: usize,
     world: usize,
+    dsa_columns: bool = false, // TF_GLM_DSA_COLUMNS: backbone DSA output shards, not a K split
     kda: Span, // KDA heads
     mla: Span, // DSA heads
     dense: Span, // the dense MLP's intermediate rows
     moe: Span, // each routed expert's intermediate rows (layer 0's; moeAt has every layer's)
     shared: Span, // the shared expert's intermediate rows
     vocab: Span, // the head's rows
+
+    /// Full-K output columns `rank` owns under the DSA opt-in: whole tiles of 64, the wider shares first.
+    pub fn outputColumns(width: usize, rank: usize, world: usize) !Span {
+        if (world < 2 or rank >= world) return error.BadDsaColumnShard;
+        return span(.{ .kind = .column, .unit = unit }, width, rank, world) catch error.BadDsaColumnShard;
+    }
 
     /// Rank `rank` of `world`; refused where a rank would be left empty (the Python family's split_units refuses it).
     pub fn of(c: *const Config, rank: usize, world: usize) !Share {
@@ -49,6 +56,11 @@ pub const Share = struct {
     pub fn moeAt(s: Share, c: *const Config, i: usize) !Span {
         if (!c.dsa) return s.moe; // GLM-5.3-Flash: one cut for every layer
         return span(decls(c).moe, c.moe_inter, (s.rank + i) % s.world, s.world);
+    }
+
+    /// Expert `e` of layer `i`'s rows where each has its own cut (FITQ): the larger parts go round by expert.
+    pub fn moeExpert(s: Share, c: *const Config, i: usize, e: usize) !Span {
+        return span(decls(c).moe, c.moe_inter, (s.rank + i + e) % s.world, s.world);
     }
 
     /// The most routed expert rows a layer gives this rank (its buffers' width).
@@ -86,11 +98,26 @@ pub const Share = struct {
     }
 };
 
+/// The shapes DSA output columns split: GLM-5.3-Flash's over two ranks, full GLM's over three.
+fn splitsColumns(c: *const Config, world: usize) bool {
+    if (c.kv_lora != 512 or c.mla_heads != 64 or c.i_heads != 32 or c.i_dim != 128) return false;
+    if (c.dsa) return world == 3 and c.hidden == 6144 and c.q_lora == 2048 and c.rope == 64;
+    return world == 2 and c.hidden == 4096 and c.q_lora == 1536 and c.rope == 0 and c.nope == 256;
+}
+
+/// Build an ordinary shard, refusing the DSA output-column opt-in outside its exact models and topologies.
+pub fn withDsaColumns(c: *const Config, first: usize, total: usize, world: usize, enabled: bool, tiled: bool, tfq3: bool) !Share {
+    if (enabled and (!tiled or tfq3 or total != world or !splitsColumns(c, world))) return error.UnsupportedDsaColumns;
+    var result = try Share.of(c, first, total);
+    result.dsa_columns = enabled;
+    return result;
+}
+
 /// GLM's shares, declared: heads one by one, widths in 64s (EXL3 experts in 128s), the vocabulary in head_unit.
 pub const Decls = struct { kda: shard.Decl, mla: shard.Decl, dense: shard.Decl, moe: shard.Decl, shared: shard.Decl, vocab: shard.Decl };
 
 pub fn decls(c: *const Config) Decls {
-    const u: usize = if (c.tfq_align) 128 else unit;
+    const u: usize = if (c.tfq_align or c.fitq) 128 else unit;
     return .{
         .kda = .{ .kind = .column, .unit = 1 },
         .mla = .{ .kind = .column, .unit = 1 },
@@ -137,6 +164,55 @@ test "TP=2 halves every axis; TP=3 takes the Python family's uneven shares (22/2
     try std.testing.expectEqual(@as(usize, 640), t2.moe.len());
     try std.testing.expectEqual(Span{ .lo = 103296, .hi = 154880 }, t2.vocab);
     try std.testing.expectError(error.BadRank, Share.of(&c, 2, 2));
+}
+
+test "GLM DSA columns: whole outputs split over two ranks, with no partial or extra-rank plan" {
+    try std.testing.expectEqual(Span{ .lo = 0, .hi = 1024 }, try Share.outputColumns(2048, 0, 2));
+    try std.testing.expectEqual(Span{ .lo = 1024, .hi = 2048 }, try Share.outputColumns(2048, 1, 2));
+    try std.testing.expectEqual(Span{ .lo = 2048, .hi = 4096 }, try Share.outputColumns(4096, 1, 2));
+    try std.testing.expectError(error.BadDsaColumnShard, Share.outputColumns(2048, 0, 1));
+    try std.testing.expectError(error.BadDsaColumnShard, Share.outputColumns(2048, 2, 2));
+    try std.testing.expectError(error.BadDsaColumnShard, Share.outputColumns(2047, 0, 2));
+}
+
+test "GLM DSA columns: 2,624 outputs over three ranks are 14, 14 and 13 tiles of 64" {
+    for ([_]Span{ .{ .lo = 0, .hi = 896 }, .{ .lo = 896, .hi = 1792 }, .{ .lo = 1792, .hi = 2624 } }, 0..) |want, rank| {
+        try std.testing.expectEqual(want, try Share.outputColumns(2624, rank, 3));
+    }
+    try std.testing.expectError(error.BadDsaColumnShard, Share.outputColumns(64, 1, 2)); // one tile: rank 1 would hold none
+}
+
+test "GLM DSA columns: full GLM's shape opts in on three tiled ranks only" {
+    const full: Config = .{ .dsa = true, .hidden = 6144, .q_lora = 2048, .kv_lora = 512, .rope = 64 };
+    for (0..3) |rank| try std.testing.expect((try withDsaColumns(&full, rank, 3, 3, true, true, false)).dsa_columns);
+    try std.testing.expectError(error.UnsupportedDsaColumns, withDsaColumns(&full, 0, 2, 2, true, true, false));
+    try std.testing.expectError(error.UnsupportedDsaColumns, withDsaColumns(&full, 0, 3, 3, true, false, false));
+    try std.testing.expectError(error.UnsupportedDsaColumns, withDsaColumns(&full, 0, 3, 3, true, true, true));
+    try std.testing.expectError(error.UnsupportedDsaColumns, withDsaColumns(&.{}, 0, 3, 3, true, true, false)); // Flash stays TP=2
+    var narrow = full;
+    narrow.q_lora = 1536;
+    try std.testing.expectError(error.UnsupportedDsaColumns, withDsaColumns(&narrow, 0, 3, 3, true, true, false));
+}
+
+test "GLM DSA columns: global Flash configs admit both tiled TP2 ranks" {
+    const synthetic = Config{};
+    for (0..2) |rank| {
+        const s = try withDsaColumns(&synthetic, rank, 2, 2, true, true, false);
+        try std.testing.expect(s.dsa_columns);
+        try std.testing.expectEqual(@as(usize, 32), s.mla.len());
+    }
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "zig/src/core/fixtures/glm53_flash_nvfp4/config.json", std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(text);
+    const fixture = try @import("config.zig").parse(std.testing.allocator, text);
+    try std.testing.expectEqual(@as(usize, 64), fixture.mla_heads);
+    for (0..2) |rank| {
+        const s = try withDsaColumns(&fixture, rank, 2, 2, true, true, false);
+        try std.testing.expect(s.dsa_columns);
+        try std.testing.expectEqual(@as(usize, 32), s.mla.len());
+    }
+    var wrong_heads = fixture;
+    wrong_heads.mla_heads = 32;
+    try std.testing.expectError(error.UnsupportedDsaColumns, withDsaColumns(&wrong_heads, 0, 2, 2, true, true, false));
 }
 
 test "an EXL3 checkpoint cuts the vocabulary at 128s: TP=4 takes 303, 303, 302 and 302 blocks" {

@@ -26,6 +26,19 @@ pub fn maySwitch(scopes: Scopes) bool {
     return scopes.listed and (scopes.admin or scopes.switching);
 }
 
+/// Session snapshots and their reference runs need an explicitly listed `[admin]`, never an unscoped key (as switch).
+pub fn mayAdminSessions(scopes: Scopes) bool {
+    return scopes.listed and scopes.admin;
+}
+
+/// `POST /v1/sessions/{freeze,thaw,fork,resume,control}`: every session route but verify.
+pub fn sessionAdminRoute(route: []const u8) bool {
+    for ([_][]const u8{ "freeze", "thaw", "fork", "resume", "control" }) |op| {
+        if (route.len == "/v1/sessions/".len + op.len and std.mem.startsWith(u8, route, "/v1/sessions/") and std.mem.endsWith(u8, route, op)) return true;
+    }
+    return false;
+}
+
 /// Automatic learning takes an admin key's turns (no keys: every turn), any key's only with TF_SLIDE_AUTO_ALL.
 pub fn learnsFrom(scopes: Scopes) bool {
     return scopes.admin or (@import("sys").environment.read(bool, "TF_SLIDE_AUTO_ALL", false) catch false);
@@ -74,25 +87,54 @@ fn validLabel(label: []const u8) bool {
 }
 
 const listing = [_][]const u8{ "/models", "/v1/models", "/v1/voices", "/v1/audio/controls", "/v1/audio/decoders", "/api/tags", "/api/ps", "/api/version" };
-const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
-const inferring = [_][]const u8{
-    "/chat/completions",    "/v1/chat/completions",    "/completions",               "/v1/completions",
-    "/messages",            "/v1/messages",            "/messages/count_tokens",     "/v1/messages/count_tokens",
-    "/responses",           "/v1/responses",           "/tokenize",                  "/v1/tokenize",
-    "/detokenize",          "/v1/detokenize",          "/v1/audio/speech",           "/v1/audio/edit",
-    "/v1/audio/edit/align", "/v1/embeddings",          "/v1/images/generations",     "/decisions",
-    "/v1/decisions",        "/systemone",              "/v1/systemone",              "/rerank",
-    "/v1/rerank",           "/ocr",                    "/v1/ocr",                    "/v2/rerank",
-    "/score",               "/v1/score",               "/api/chat",                  "/api/generate",
-    "/api/embed",           "/api/embeddings",         "/api/show",                  "/apply-template",
-    "/v1/apply-template",   "/responses/input_tokens", "/v1/responses/input_tokens",
+const reading = [_][]const u8{
+    "/v1/boot/progress",
+    "/v1/status",
+    "/memory",
+    "/v1/memory",
+    "/metrics",
+    "/v1/metrics",
+    "/v1/load",
+    "/stats",
+    "/dashboard",
+    "/myelin",
+    "/v1/myelin/status",
+    "/v1/myelin/events",
+    "/v1/myelin/source",
+    "/v1/myelin/receipts",
+    "/v1/myelin/graph",
+    "/v1/myelin/export-pckg",
+    "/v1/myelin/hive/status",
+    "/v1/myelin/hive/landscape",
+    "/v1/benchmark/manifest",
+    "/api/show",
+    "/v1/execution/witness",
+    "/.well-known/oecp",
+    "/v1/oecp/capabilities",
+    "/v1/oecp/stats",
+    "/v1/sioq/switch/cost",
+    "/v1/sioq/switch/stats",
 };
+const inferring = [_][]const u8{
+    "/chat/completions",    "/v1/chat/completions", "/completions",            "/v1/completions",
+    "/messages",            "/v1/messages",         "/messages/count_tokens",  "/v1/messages/count_tokens",
+    "/responses",           "/v1/responses",        "/tokenize",               "/v1/tokenize",
+    "/detokenize",          "/v1/detokenize",       "/v1/audio/speech",        "/v1/audio/edit",
+    "/v1/audio/edit/align", "/v1/embeddings",       "/v1/images/generations",  "/decisions",
+    "/v1/decisions",        "/systemone",           "/v1/systemone",           "/rerank",
+    "/v1/rerank",           "/ocr",                 "/v1/ocr",                 "/v2/rerank",
+    "/score",               "/v1/score",            "/api/chat",               "/api/generate",
+    "/api/embed",           "/api/embeddings",      "/api/show",               "/v1/sessions/verify",
+    "/apply-template",      "/v1/apply-template",   "/responses/input_tokens", "/v1/responses/input_tokens",
+    "/v1/cache/touch",
+} ++ [_][]const u8{ "/chat/completions/render", "/v1/chat/completions/render" };
 
 /// A gated request a key may make: the route as the dispatcher reads it, matched exactly, never by suffix.
 pub fn allows(scopes: Scopes, method: []const u8, raw_path: []const u8) bool {
     const route = routePath(raw_path);
-    // an explicit switch grant reaches only the switch route; an unscoped key's admin bit does not switch
-    if (std.mem.eql(u8, route, "/v1/switch")) return std.mem.eql(u8, method, "POST") and maySwitch(scopes);
+    // an explicit switch grant reaches only switch control routes; an unscoped key's admin bit does not switch
+    if (std.mem.eql(u8, route, "/v1/switch") or std.mem.eql(u8, route, "/v1/switch/prefetch") or std.mem.eql(u8, route, "/v1/sioq/switch/config")) return std.mem.eql(u8, method, "POST") and maySwitch(scopes);
+    if (sessionAdminRoute(route)) return std.mem.eql(u8, method, "POST") and mayAdminSessions(scopes);
     if (scopes.admin) return true;
     if (std.mem.startsWith(u8, route, "/v1/images/jobs/")) {
         if (std.mem.eql(u8, method, "GET")) return scopes.inference or scopes.read;
@@ -109,7 +151,7 @@ pub fn allows(scopes: Scopes, method: []const u8, raw_path: []const u8) bool {
     return scopes.inference and std.mem.eql(u8, method, "PUT") and putRoute(route);
 }
 
-/// The id in GET /v1/models/{id} or /models/{id}, still escaped; a path ending in /models stays the listing's alias.
+/// The escaped id in GET /v1/models/{id} or /models/{id}; a path ending in /models is a listing alias.
 pub fn modelId(route: []const u8) ?[]const u8 {
     if (std.mem.endsWith(u8, route, "/models")) return null;
     for ([_][]const u8{ "/v1/models/", "/models/" }) |head| {
@@ -135,7 +177,7 @@ fn oneOf(route: []const u8, names: []const []const u8) bool {
 
 pub const Denial = enum { route, response_history, response_storage, execution_witness, confidential_history, confidential_storage };
 
-/// The stored Responses are the server's, so a restricted key's request, and any under --confidential, is stateless.
+/// Stored Responses belong to the server; restricted keys and --confidential make requests stateless.
 pub fn responseDenial(scopes: Scopes, confidential: bool, body: json.Value) ?Denial {
     if ((scopes.admin and !confidential) or body != .object) return null;
     if (body.get("previous_response_id")) |parent| if (parent != .null) return if (confidential) .confidential_history else .response_history;

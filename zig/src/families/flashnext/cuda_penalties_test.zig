@@ -135,6 +135,35 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try t.expectEqualSlices(u96, w, got);
         }
 
+        test "flashnext cuda penalties: a paged draft's rows are edited where its verify wrote them, never copied" {
+            const gpa = t.allocator;
+            var a = fake(&.{ 4, 6, 6 }, 1, .{ .presence = 0.5 });
+            var c = fake(&.{ 4, 3, 2 }, 2, .{ .frequency = 2 });
+            const wins = [_]be.Window{
+                .{ .stream = &a, .pending = 6, .held = 0, .tokens = &.{ 7, 7 }, .parents = null, .positions = &.{ 3, 4, 5 } },
+                .{ .stream = &c, .pending = 2, .held = 0, .tokens = &.{5}, .parents = null, .positions = &.{ 3, 4 } },
+            };
+            const base: u64 = 0x10_0000;
+            const Fake = struct { logit_paged: bool, window_scores: u64, logits: struct { ptr: u64 } };
+            const paged: Fake = .{ .logit_paged = true, .window_scores = base, .logits = .{ .ptr = 0 } };
+            const own: Fake = .{ .logit_paged = false, .window_scores = 0, .logits = .{ .ptr = 0x3000 } };
+            try t.expectEqual(base, pens.ownScores(paged)); // never its empty buffer at 0
+            try t.expectEqual(@as(u64, 0x3000), pens.ownScores(own));
+            var r: pens.Rows = .{};
+            defer r.deinit(gpa);
+            var copies: [4]pens.Copy = undefined;
+            // shared: window 0 on pieces reads the shared rows themselves, window 1 has its own buffer
+            const n = try pens.stageRound(&r, gpa, &wins, &.{ 0, 1 }, &.{ pens.ownScores(paged), pens.ownScores(own) }, base, V, &copies);
+            try t.expectEqual(@as(usize, 1), r.segments.items.len);
+            try t.expectEqual(@as(usize, 1), n);
+            try t.expectEqual(pens.Copy{ .dst = 0x3000, .src = base + 3 * V * 2, .bytes = 2 * V * 2 }, copies[0]);
+            // lone: the paged window's segment edits the lanes' buffer its verify scored into
+            r.entries.clear();
+            r.segments.clearRetainingCapacity();
+            try t.expectEqual(@as(usize, 0), try pens.stageRound(&r, gpa, wins[0..1], &.{0}, &.{pens.ownScores(paged)}, null, V, &copies));
+            try t.expectEqual(base, r.segments.items[0].logits);
+        }
+
         /// Row `r` of a drafted window lowered as the device lowers it (entries applied to a copy of `logits`).
         fn draftedRow(gpa: std.mem.Allocator, w: be.Window, r: u32, logits: []const u16) ![V]u16 {
             var e: Entries = .{};
@@ -225,6 +254,132 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try t.expect(!pens.offered(false));
             _ = env.setenv("TF_FLASHNEXT_PENALTIES", "1", 1);
             try t.expect(pens.offered(false));
+        }
+
+        test "flashnext cuda penalties: growing the device staging buffer drains before freeing" {
+            const cuda = @import("cuda");
+            const abi = cuda.abi;
+            const Fake = struct {
+                const Ev = enum { sync, ctx_sync, free, alloc, copy };
+                var sync_fails = false;
+                var ctx_fails = false;
+                var events: [16]Ev = undefined;
+                var len: usize = 0;
+                fn push(ev: Ev) void {
+                    if (len < events.len) {
+                        events[len] = ev;
+                        len += 1;
+                    }
+                }
+                fn streamSync(_: abi.Stream) callconv(.c) abi.Result {
+                    push(.sync);
+                    return if (sync_fails) abi.error_not_ready else 0;
+                }
+                fn ctxSync() callconv(.c) abi.Result {
+                    push(.ctx_sync);
+                    return if (ctx_fails) abi.error_not_ready else 0;
+                }
+                fn freeMem(_: u64) callconv(.c) abi.Result {
+                    push(.free);
+                    return 0;
+                }
+                var alloc_ptr: u64 = 0x3000_0000;
+                fn allocMem(out: *u64, _: usize) callconv(.c) abi.Result {
+                    push(.alloc);
+                    out.* = alloc_ptr;
+                    alloc_ptr += 0x1000_0000;
+                    return 0;
+                }
+                fn copyHtoD(_: u64, _: ?*const anyopaque, _: usize, _: abi.Stream) callconv(.c) abi.Result {
+                    push(.copy);
+                    return 0;
+                }
+                var host_buf: [4096]u8 align(16) = undefined;
+                var host_live = false;
+                fn hostAlloc(out: *?*anyopaque, n: usize, _: c_uint) callconv(.c) abi.Result {
+                    if (n > host_buf.len or host_live) return 2;
+                    out.* = &host_buf;
+                    host_live = true;
+                    return 0;
+                }
+                fn hostFree(ptr: ?*anyopaque) callconv(.c) abi.Result {
+                    if (!host_live or ptr != @as(*anyopaque, &host_buf)) return 1;
+                    host_live = false;
+                    return 0;
+                }
+                fn evCreate(out: *abi.Event, _: c_uint) callconv(.c) abi.Result {
+                    out.* = @ptrFromInt(0x77);
+                    return 0;
+                }
+                fn evDestroy(_: abi.Event) callconv(.c) abi.Result {
+                    return 0;
+                }
+                fn evRecord(_: abi.Event, _: abi.Stream) callconv(.c) abi.Result {
+                    return 0;
+                }
+                fn evQuery(_: abi.Event) callconv(.c) abi.Result {
+                    return 0;
+                }
+                fn launch(_: abi.Function, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+                    return 0;
+                }
+            };
+            const prev = cuda.copy_source.current();
+            cuda.copy_source.setCurrent(@ptrFromInt(0x6111));
+            defer cuda.copy_source.setCurrent(prev);
+            var d: cuda.Driver = undefined;
+            d.api.cuStreamSynchronize = Fake.streamSync;
+            d.api.cuCtxSynchronize = Fake.ctxSync;
+            d.api.cuMemFree_v2 = Fake.freeMem;
+            d.api.cuMemAlloc_v2 = Fake.allocMem;
+            d.api.cuMemHostAlloc = Fake.hostAlloc;
+            d.api.cuMemFreeHost = Fake.hostFree;
+            d.api.cuEventCreate = Fake.evCreate;
+            d.api.cuEventDestroy_v2 = Fake.evDestroy;
+            d.api.cuEventRecord = Fake.evRecord;
+            d.api.cuEventQuery = Fake.evQuery;
+            d.api.cuMemcpyHtoDAsync_v2 = Fake.copyHtoD;
+            d.api.cuLaunchKernel = Fake.launch;
+            defer {
+                Fake.sync_fails = false;
+                Fake.ctx_fails = false;
+                cuda.copy_source.synchronizeContext(&d) catch {};
+                cuda.copy_source.dropSpares(&d, @ptrFromInt(0x6111));
+                std.debug.assert(!Fake.host_live);
+            }
+            var host: ?*anyopaque = null;
+            try t.expectEqual(@as(abi.Result, 0), d.api.cuMemHostAlloc(&host, Fake.host_buf.len, 0));
+            try t.expectEqual(@as(usize, 0), @intFromPtr(host.?) % 16);
+            try t.expectEqual(@as(abi.Result, 0), d.api.cuMemFreeHost(host));
+            try t.expect(!Fake.host_live);
+            const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x22) };
+            Fake.alloc_ptr = 0x3000_0000;
+            var draws: cuda.sample.Draws = undefined;
+            draws.penalize_fn = .{ .d = &d, .handle = @ptrFromInt(0x1) };
+            var r: pens.Rows = .{
+                .draws = draws,
+                .dev = try cuda.DeviceBuffer.alloc(&d, 8),
+            };
+            defer r.deinit(t.allocator);
+
+            // Both syncs fail: old buffer stays live and cuMemFree is never called.
+            Fake.sync_fails = true;
+            Fake.ctx_fails = true;
+            Fake.len = 0;
+            try r.bytes.appendNTimes(t.allocator, 0, 24);
+            try r.segments.append(t.allocator, .{ .logits = 0x9000, .at = 0, .n = 2 });
+            try t.expectError(error.NotReady, r.apply(&d, stream, V));
+            try t.expectEqualSlices(Fake.Ev, &.{ .sync, .ctx_sync }, Fake.events[0..Fake.len]);
+            try t.expect(r.dev != null and r.dev.?.ptr == 0x3000_0000);
+
+            // Stream sync succeeds: drain runs strictly before cuMemFree and new allocation.
+            Fake.sync_fails = false;
+            Fake.len = 0;
+            try r.bytes.appendNTimes(t.allocator, 0, 24);
+            try r.segments.append(t.allocator, .{ .logits = 0x9000, .at = 0, .n = 2 });
+            try r.apply(&d, stream, V);
+            try t.expectEqualSlices(Fake.Ev, &.{ .sync, .free, .alloc, .copy }, Fake.events[0..Fake.len]);
+            try t.expect(r.dev != null and r.dev.?.ptr == 0x4000_0000);
         }
     };
 }

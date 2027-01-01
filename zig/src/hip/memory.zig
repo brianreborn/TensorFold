@@ -19,6 +19,16 @@ pub fn usage(reset_peak: bool) Usage {
     return .{ .device = device_bytes, .host = host_bytes, .peak = peak_bytes };
 }
 
+/// Device bytes held or freed outside DeviceBuffer (virtual memory's physical pages), in the same counts.
+pub fn account(held: usize, freed: usize) void {
+    count(true, held, freed);
+}
+
+/// Host bytes held or freed outside HostBuffer (registered host mappings), in the same counts.
+pub fn accountHost(held: usize, freed: usize) void {
+    count(false, held, freed);
+}
+
 fn count(device: bool, held: usize, freed: usize) void {
     lock();
     defer counts_lock.unlock();
@@ -55,10 +65,26 @@ pub const DeviceBuffer = struct {
         return b;
     }
 
+    /// Allocates and fills from host bytes through a reusable pinned staging buffer.
+    pub fn fromHostStaged(r: *const runtime.Runtime, bytes: []const u8, stage: HostBuffer) runtime.Error!DeviceBuffer {
+        var b = try alloc(r, bytes.len);
+        errdefer b.free();
+        try b.uploadStaged(0, bytes, stage);
+        return b;
+    }
+
     pub fn free(self: *DeviceBuffer) void {
         if (self.ptr != null) _ = self.r.api.hipFree(self.ptr);
         count(true, 0, self.len);
         self.* = undefined;
+    }
+
+    /// Keep the buffer and accounting intact when the driver cannot confirm its release.
+    pub fn freeChecked(self: *DeviceBuffer) runtime.Error!void {
+        if (self.ptr != null) try runtime.check(self.r.api.hipFree(self.ptr));
+        count(true, 0, self.len);
+        self.ptr = null;
+        self.len = 0;
     }
 
     /// The device address of the first byte, as kernel arguments take it.
@@ -86,6 +112,19 @@ pub const DeviceBuffer = struct {
         while (at < bytes.len) {
             const n = @min(window, bytes.len - at);
             try runtime.check(self.r.api.hipMemcpyHtoD(@ptrFromInt(@intFromPtr(dst) + at), bytes.ptr + at, n));
+            at += n;
+        }
+    }
+
+    /// Uploads `bytes` at `offset` through a reusable pinned `stage` buffer, avoiding per-call host pinning.
+    pub fn uploadStaged(self: DeviceBuffer, offset: usize, bytes: []const u8, stage: HostBuffer) runtime.Error!void {
+        if (self.r != stage.r or stage.bytes.len == 0) return error.Invalid;
+        const dst = try self.span(offset, bytes.len);
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = @min(stage.bytes.len, bytes.len - at);
+            @memcpy(stage.bytes[0..n], bytes[at..][0..n]);
+            try runtime.check(self.r.api.hipMemcpyHtoD(@ptrFromInt(@intFromPtr(dst) + at), stage.bytes.ptr, n));
             at += n;
         }
     }
@@ -160,9 +199,15 @@ pub const HostBuffer = struct {
         return allocFlags(r, len, 0);
     }
 
-    /// Pinned bytes mapped into the device's address space: kernels read and write them with no copy.
+    /// Pinned bytes mapped for GPU reads/writes, validated by a bounded roundtrip before return.
     pub fn allocMapped(r: *const runtime.Runtime, len: usize) runtime.Error!HostBuffer {
-        return allocFlags(r, len, abi.host_malloc_portable | abi.host_malloc_mapped);
+        var host = try allocFlags(r, len, abi.host_malloc_portable | abi.host_malloc_mapped);
+        errdefer host.free();
+        @import("mapped_host.zig").probe(host) catch |err| {
+            std.debug.print("[tensorfold] {s} ({s})\n", .{ @import("mapped_host.zig").refusal, @errorName(err) });
+            return error.MappedHostProbeFailed;
+        };
+        return host;
     }
 
     fn allocFlags(r: *const runtime.Runtime, len: usize, flags: c_uint) runtime.Error!HostBuffer {
@@ -349,4 +394,111 @@ test "usage counts held bytes and the device peak" {
     count(true, 0, 40);
     count(false, 0, 7);
     try std.testing.expectEqual(before.device, usage(true).peak);
+}
+
+test "large discrete buffers preserve allocation copy length and offsets above32 bits" {
+    const Mock = struct {
+        var allocation: usize = 0;
+        var copied: usize = 0;
+        var destination: usize = 0;
+        fn alloc(out: *abi.DevicePtr, n: usize) callconv(.c) abi.Result {
+            allocation = n;
+            out.* = @ptrFromInt(4096);
+            return 0;
+        }
+        fn sync(_: abi.Stream) callconv(.c) abi.Result {
+            return 0;
+        }
+        fn free(_: abi.DevicePtr) callconv(.c) abi.Result {
+            return 0;
+        }
+        fn copy(dst: abi.DevicePtr, _: abi.DevicePtr, n: usize) callconv(.c) abi.Result {
+            destination = @intFromPtr(dst);
+            copied = n;
+            return 0;
+        }
+    };
+    var r: runtime.Runtime = undefined;
+    r.api.hipMalloc = Mock.alloc;
+    r.api.hipFree = Mock.free;
+    r.api.hipMemcpyDtoD = Mock.copy;
+    r.api.hipStreamSynchronize = Mock.sync;
+    const g: usize = 1 << 30;
+    var buffer = try DeviceBuffer.alloc(&r, 192 * g);
+    defer buffer.free();
+    try std.testing.expectEqual(192 * g, Mock.allocation);
+    try buffer.copyFrom(5 * g, 8192, 6 * g + 17);
+    try std.testing.expectEqual(4096 + 5 * g, Mock.destination);
+    try std.testing.expectEqual(6 * g + 17, Mock.copied);
+    try std.testing.expectEqual(@as(u64, 4096 + 191 * g), try buffer.address(191 * g));
+}
+
+test "staged uploads copy through the pinned stage in windows and reject foreign or invalid spans" {
+    const Mock = struct {
+        var calls: u32 = 0;
+        var expected_src: [*]const u8 = undefined;
+        var dst_base: usize = 0;
+        var received: [16]u8 = @splat(0);
+        fn copy(dst: abi.DevicePtr, src: [*]const u8, n: usize) callconv(.c) abi.Result {
+            if (src != expected_src) return 1;
+            const off = @intFromPtr(dst) - dst_base;
+            @memcpy(received[off..][0..n], src[0..n]);
+            calls += 1;
+            return 0;
+        }
+    };
+    var r: runtime.Runtime = undefined;
+    r.api.hipMemcpyHtoD = Mock.copy;
+    var stage_mem: [4]u8 = @splat(0);
+    const stage: HostBuffer = .{ .r = &r, .bytes = &stage_mem };
+    const b: DeviceBuffer = .{ .r = &r, .ptr = @ptrFromInt(4096), .len = 16 };
+    Mock.calls = 0;
+    Mock.expected_src = stage_mem[0..].ptr;
+    Mock.dst_base = 4096;
+    Mock.received = @splat(0);
+    const payload = [_]u8{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    try b.uploadStaged(3, &payload, stage);
+    try std.testing.expectEqual(@as(u32, 3), Mock.calls);
+    try std.testing.expectEqualSlices(u8, &payload, Mock.received[3..13]);
+    Mock.calls = 0;
+    try b.uploadStaged(16, &.{}, stage);
+    try std.testing.expectEqual(@as(u32, 0), Mock.calls);
+    const foreign: HostBuffer = .{ .r = @ptrFromInt(64), .bytes = &stage_mem };
+    const empty_stage: HostBuffer = .{ .r = &r, .bytes = &.{} };
+    try std.testing.expectError(error.Invalid, b.uploadStaged(0, &payload, foreign));
+    try std.testing.expectError(error.Invalid, b.uploadStaged(0, &payload, empty_stage));
+    try std.testing.expectError(error.Invalid, b.uploadStaged(8, &payload, stage));
+    try std.testing.expectEqual(@as(u32, 0), Mock.calls);
+}
+
+test "fromHostStaged frees the device buffer when a staged upload fails" {
+    const Mock = struct {
+        var allocs: u32 = 0;
+        var frees: u32 = 0;
+        fn alloc(out: *abi.DevicePtr, _: usize) callconv(.c) abi.Result {
+            allocs += 1;
+            out.* = @ptrFromInt(8192);
+            return 0;
+        }
+        fn free(_: abi.DevicePtr) callconv(.c) abi.Result {
+            frees += 1;
+            return 0;
+        }
+        fn copy(_: abi.DevicePtr, _: [*]const u8, _: usize) callconv(.c) abi.Result {
+            return 1;
+        }
+    };
+    var r: runtime.Runtime = undefined;
+    r.api.hipMalloc = Mock.alloc;
+    r.api.hipFree = Mock.free;
+    r.api.hipMemcpyHtoD = Mock.copy;
+    var stage_mem: [4]u8 = @splat(0);
+    const stage: HostBuffer = .{ .r = &r, .bytes = &stage_mem };
+    Mock.allocs = 0;
+    Mock.frees = 0;
+    const before = usage(false).device;
+    try std.testing.expectError(error.HipFailed, DeviceBuffer.fromHostStaged(&r, &.{ 1, 2, 3 }, stage));
+    try std.testing.expectEqual(@as(u32, 1), Mock.allocs);
+    try std.testing.expectEqual(@as(u32, 1), Mock.frees);
+    try std.testing.expectEqual(before, usage(false).device);
 }

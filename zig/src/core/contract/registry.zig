@@ -17,6 +17,7 @@ pub const CudaRecord = struct {
 const target = @import("registry_target.zig");
 pub const TargetDecision = target.TargetDecision;
 pub const targetDecision = target.targetDecision;
+pub const clefSymbol = @import("clef_cuda_records.zig").symbol;
 pub const none: [limits.sms.len]U = @splat(.{ .regs = 0, .static = 0 });
 const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
 const gemv_symbol = "_ZN12tf_lane_gemv11gemv_kernelILi64ELi64ELi8EEEvPK13__nv_bfloat16PKfNS_4PartEiii";
@@ -40,6 +41,11 @@ pub const cuda = @import("flashnext_cuda_records.zig").cuda ++ [_]CudaRecord{
     .{ .launch = .{ .name = "route_rows tf_route_topk_warp_ep", .symbol = "tf_route_topk_warp_ep", .image = "route_rows", .threads = 128 }, .usage = .{ .{ .regs = 72, .static = 1024, .bound = 128 }, .{ .regs = 72, .static = 1024, .bound = 128 }, .{ .regs = 72, .static = 1024, .bound = 128 }, .{ .regs = 48, .static = 1024, .bound = 128 }, .{ .regs = 48, .static = 1024, .bound = 128 } } },
     .{ .launch = .{ .name = "route_rows tf_route_fused_decode", .symbol = "tf_route_fused_decode", .image = "route_rows", .threads = 256, .dynamic = 101360, .opt_in = true }, .usage = .{ .{ .regs = 64, .static = 16, .bound = 256 }, .{ .regs = 64, .static = 16, .bound = 256 }, .{ .regs = 64, .static = 16, .bound = 256 }, .{ .regs = 46, .static = 16, .bound = 256 }, .{ .regs = 48, .static = 16, .bound = 256 } } },
     .{ .launch = .{ .name = "route_rows tf_route_fused_decode_v2", .symbol = "tf_route_fused_decode_v2", .image = "route_rows", .threads = 256, .dynamic = 101360, .opt_in = true }, .usage = .{ .{ .regs = 70, .static = 16, .bound = 256 }, .{ .regs = 64, .static = 16, .bound = 256 }, .{ .regs = 64, .static = 16, .bound = 256 }, .{ .regs = 64, .static = 16, .bound = 256 }, .{ .regs = 64, .static = 16, .bound = 256 } } },
+    .{ .launch = .{ .name = "route_rows tf_route_logits_w1", .symbol = "tf_route_logits_w1", .image = "route_rows", .threads = 32, .dynamic = 38016 }, .usage = .{ .{ .regs = 45, .static = 0, .bound = 32 }, .{ .regs = 50, .static = 0, .bound = 32 }, .{ .regs = 46, .static = 0, .bound = 32 }, .{ .regs = 40, .static = 0, .bound = 32 }, .{ .regs = 40, .static = 0, .bound = 32 } } },
+    .{ .launch = .{ .name = "route_rows tf_route_logits_eb2_k256", .symbol = "tf_route_logits_eb2_k256", .image = "route_rows", .threads = 32, .dynamic = 25344 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 32 }, .{ .regs = 74, .static = 0, .bound = 32 }, .{ .regs = 66, .static = 0, .bound = 32 }, .{ .regs = 60, .static = 0, .bound = 32 }, .{ .regs = 60, .static = 0, .bound = 32 } } },
+    .{ .launch = .{ .name = "route_rows tf_route_logits_eb4_k128", .symbol = "tf_route_logits_eb4_k128", .image = "route_rows", .threads = 32, .dynamic = 19584 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 }, .{ .regs = 74, .static = 0, .bound = 32 }, .{ .regs = 62, .static = 0, .bound = 32 }, .{ .regs = 62, .static = 0, .bound = 32 } } },
+    .{ .launch = .{ .name = "route_rows tf_route_topk_plan_r8", .symbol = "tf_route_topk_plan_r8", .image = "route_rows", .threads = 256 }, .usage = .{ .{ .regs = 38, .static = 1344, .bound = 256 }, .{ .regs = 38, .static = 1344, .bound = 256 }, .{ .regs = 38, .static = 1344, .bound = 256 }, .{ .regs = 40, .static = 1344, .bound = 256 }, .{ .regs = 40, .static = 1344, .bound = 256 } } },
+    .{ .launch = .{ .name = "route_rows tf_route_logits_topk_bm128", .symbol = "tf_route_logits_topk_bm128", .image = "route_rows", .threads = 512, .dynamic = 66560, .opt_in = true }, .usage = .{ .{ .regs = 126, .static = 0, .bound = 512 }, .{ .regs = 125, .static = 0, .bound = 512 }, .{ .regs = 125, .static = 0, .bound = 512 }, .{ .regs = 126, .static = 0, .bound = 512 }, .{ .regs = 126, .static = 0, .bound = 512 } } },
     .{ .launch = .{ .name = "norms tf_rms_rows_bf16", .symbol = "tf_rms_rows_bf16", .image = "norms", .threads = 256 }, .usage = .{ .{ .regs = 79, .static = 32, .bound = 256 }, .{ .regs = 79, .static = 32, .bound = 256 }, .{ .regs = 79, .static = 32, .bound = 256 }, .{ .regs = 80, .static = 32, .bound = 256 }, .{ .regs = 80, .static = 32, .bound = 256 } } },
     .{ .launch = .{ .name = "norms tf_rms_rows", .symbol = "tf_rms_rows", .image = "norms", .threads = 1024 }, .usage = .{ .{ .regs = 32, .static = 132, .bound = 1024 }, .{ .regs = 46, .static = 132, .bound = 1024 }, .{ .regs = 46, .static = 132, .bound = 1024 }, .{ .regs = 45, .static = 132, .bound = 1024 }, .{ .regs = 45, .static = 132, .bound = 1024 } } },
     .{ .launch = .{ .name = "router tf_nemo_router", .symbol = "tf_nemo_router", .image = "nemotron_route", .threads = 256, .dynamic = 28800 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 } } },
@@ -258,6 +264,8 @@ pub fn usageFor(r: CudaRecord, release: ?limits.Nvcc) [limits.sms.len]U {
 }
 /// Restored Qwen launches, and Ripple's unmeasured ones, retain a pending entry wherever a compiler receipt is absent.
 pub const cuda_pending = joins.cuda_pending ++ @import("qwen_prompt_stages2_records.zig").cuda;
+/// Optional SM121 archive, separate from the default fatbins. test-dspark16-contract reads its cubin.
+pub const dspark16 = @import("dspark16_records.zig");
 /// Gate 5's planted CUDA controls: a launch past its __launch_bounds__, one needing more registers than a block has.
 pub const cuda_controls = [_]CudaRecord{
     .{ .launch = .{ .name = "control: past its bounds", .symbol = "tf_ctl_bounded", .image = "contract_controls", .threads = 512 }, .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 } } },
@@ -287,14 +295,16 @@ pub fn checkCuda(a: std.mem.Allocator, list: []const CudaRecord, quiet: bool) !u
 }
 /// Metal pipelines as the engine launches them; tg_memory is the most any chip reflects, m1 and m2 the compiled limits.
 pub const metal = joins.metal_before ++ [_]M{
+    .{ .name = "nemochonk wide read_norm nc_wide_read_norm_fast", .threads = 256, .tg_memory = 64, .reserved = 256 },
+    .{ .name = "nemochonk wide write_read nc_wide_write_read_fast", .threads = 256, .tg_memory = 64, .reserved = 256 },
     .{ .name = "qwen3 heads q3_head_norm", .threads = 128, .tg_memory = 16, .offline = false },
     .{ .name = "contract masked values tf_masked_control", .threads = 32, .tg_memory = 0, .reserved = 32 },
     .{ .name = "softmax tf_softmax_bf16", .threads = 1024, .tg_memory = 256, .m1 = 1024, .m2 = 1024 },
     .{ .name = "rms tf_rms_norm_bf16", .threads = 1024, .tg_memory = 144, .m1 = 1024, .m2 = 1024 },
-    .{ .name = "top-k tf_bf16_topk", .threads = 256, .tg_memory = 4096, .m1 = 768, .m2 = 768 },
-    .{ .name = "top-k tf_bf16_topk_max", .threads = 256, .tg_memory = 4112, .m1 = 1024, .m2 = 1024 },
-    .{ .name = "top-k tf_bf16_topk_span", .threads = 256, .tg_memory = 4096, .m1 = 704, .m2 = 704 },
-    .{ .name = "top-k tf_bf16_topk_merge", .threads = 256, .tg_memory = 4096, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "top-k tf_bf16_topk", .threads = 256, .tg_memory = 80, .m1 = 768, .m2 = 768 },
+    .{ .name = "top-k tf_bf16_topk_max", .threads = 256, .tg_memory = 80, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "top-k tf_bf16_topk_span", .threads = 256, .tg_memory = 80, .m1 = 704, .m2 = 704 },
+    .{ .name = "top-k tf_bf16_topk_merge", .threads = 256, .tg_memory = 80, .m1 = 1024, .m2 = 1024 },
     .{ .name = "row projection q4 g64 tf_row_projection_q4_f32", .threads = 64, .tg_memory = 0, .m1 = 512, .m2 = 512 },
     .{ .name = "row projection q6 g32 tf_row_projection_q6_f32", .threads = 64, .tg_memory = 0, .m1 = 512, .m2 = 512 },
     .{ .name = "row projection q8 g64 tf_row_projection_q8_f32", .threads = 64, .tg_memory = 0, .m1 = 512, .m2 = 512 },
@@ -379,6 +389,7 @@ pub const metal = joins.metal_before ++ [_]M{
     .{ .name = "h3 product swiglu ragged h3_gemm_32x32_swiglu_ragged", .threads = 128, .tg_memory = 0, .reserved = 128 },
     .{ .name = "metal vision heads g4v_heads", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal vision heads s5v_heads", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "metal vision heads glmv_heads", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "qwen vision qwv_gemm_bf16_nt_00", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "qwen vision qwv_gemm_bf16_nt_01", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "qwen vision qwv_gemm_bf16_nt_10", .threads = 256, .tg_memory = 0, .reserved = 256 },
@@ -458,6 +469,7 @@ pub const metal = joins.metal_before ++ [_]M{
     .{ .name = "drama3 codec c_snake", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "drama3 codec c_dwconv7", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "drama3 codec c_copy", .threads = 256, .tg_memory = 0, .reserved = 256 },
+    .{ .name = "nemochonk gdp dec_fast nc_gdp_dec_fast", .threads = 512, .tg_memory = 6784, .reserved = 512 },
 };
 /// Gate 5's planted Metal controls: a launch past M1/M2's compiled limit (#708's class), 36 KiB of threadgroup memory.
 pub const metal_controls = [_]M{
@@ -480,6 +492,8 @@ test "the registered launches fit every Apple family and every SM, and each plan
     try std.testing.expectEqual(@as(usize, 0), try checkMetal(a, &metal, false));
     for (metal_controls) |l| try std.testing.expect(try checkMetal(a, &.{l}, true) > 0);
     try std.testing.expectEqual(@as(usize, 0), try checkCuda(a, &cuda, false));
+    try std.testing.expectEqual(@as(usize, 0), try checkCuda(a, &dspark16.cuda, false));
+    try std.testing.expectEqual(@as(usize, 1), try checkCuda(a, &.{dspark16.control}, true));
     for (cuda_controls) |r| try std.testing.expect(try checkCuda(a, &.{r}, true) > 0);
 }
 const paging = @import("paging_pending.zig");
@@ -511,8 +525,11 @@ test {
     _ = @import("window_rows_records.zig");
     _ = @import("flashnext_pages_pending.zig");
     _ = @import("flashnext_attn_lanes_pending.zig");
+    _ = @import("qwen4_paged_attn_pending.zig");
     _ = @import("flashnext_loop_records.zig");
     _ = @import("glm_index_nan_pending.zig");
+    _ = @import("nvfp4_fact128_pending.zig");
+    _ = @import("tfq3_grouped_pending.zig");
 }
 test "unmeasured CUDA records cannot pass a compiled resource check" {
     for (cuda_pending) |r| {

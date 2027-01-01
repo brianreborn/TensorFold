@@ -3,7 +3,9 @@ const std = @import("std");
 const mtl = @import("metal");
 const api = @import("engine_api");
 const lanes = @import("lanes");
-const cache_room = api.cache_room;
+const lane_host = api.lane_host_setup;
+const load_budget = @import("../core/load_budget.zig");
+const vision_bridge = api.vision_bridge;
 const Model = @import("../families/inkling2/metal_exl3/model.zig").Model;
 const cfg = @import("../families/inkling2/config.zig");
 const st = @import("../families/inkling2/metal_exl3/state.zig");
@@ -12,6 +14,8 @@ const vision = @import("../families/inkling2/metal_exl3/vision.zig");
 const dspark = @import("../families/inkling2/metal_exl3/dspark.zig");
 const dflash2 = @import("../families/inkling2/metal_exl3/dflash2.zig");
 const sidecar = @import("../families/inkling2/drafter_sidecar.zig");
+const drafter_meta = @import("../families/inkling2/drafter_metadata.zig");
+const semiar = @import("../families/inkling2/semiar_config.zig");
 
 /// A loaded drafter of either kind behind one interface: the opener's accounting and the backend's snap hooks.
 const Draft = union(enum) {
@@ -120,8 +124,7 @@ pub const Host = struct {
 
     fn prepare(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, cap: u32) !api.PreparedImage {
         const h: *Host = @ptrCast(@alignCast(ctx));
-        const p = try vision.prepare(h.io, a, bytes, cap);
-        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+        return vision_bridge.preparedImage(try vision.prepare(h.io, a, bytes, cap));
     }
 };
 
@@ -161,14 +164,7 @@ pub fn contextProblem(window: i64, fits: usize) ?[]const u8 {
 const profile = @import("inkling2_exl3_profile.zig");
 pub const shouldHandle = profile.shouldHandle;
 
-fn hostRamBytes() u64 {
-    var ram: u64 = 0;
-    if (comptime @import("builtin").os.tag.isDarwin()) {
-        var len: usize = @sizeOf(u64);
-        if (std.c.sysctlbyname("hw.memsize", &ram, &len, null, 0) != 0) ram = 0;
-    }
-    return ram;
-}
+const hostRamBytes = lane_host.hostRamBytes;
 
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
     if (refusal(o)) |why| {
@@ -183,6 +179,16 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     defer pool.pop();
     const resolved_draft = try sidecar.resolve(a, io, o.dir, o.drafter, o.drafter_name, o.drafts);
     var drafter_dir = resolved_draft.dir;
+    if (drafter_dir) |dir| {
+        if (drafter_meta.classify(gpa, io, dir) == .semiar) {
+            if (!resolved_draft.automatic) {
+                problem.* = try drafter_meta.semiARProblem(a);
+                return null;
+            }
+            std.log.warn("inkling2_loop: bundled {s} sidecar {s} is not served on this engine; serving plain", .{ semiar.architecture, dir });
+            drafter_dir = null;
+        }
+    }
     const ram = hostRamBytes();
     const tensor_units = if (mtl.Device.init()) |dev| blk: {
         defer dev.deinit();
@@ -315,19 +321,10 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = active_lanes, .context_window = @intCast(window), .prefill_step = @intCast(model.prompt_rows), .decode_share = o.decode_share, .structures = true, .logprobs = true, .draft_sources = .{ .drafter = named } });
     if (o.vision) |v| h.host.info_.vision = .{ .ctx = h, .prepare = Host.prepare, .image_token = model.config.image_token, .markers = &h.markers, .part_type = "image", .image_tokens = v.image_tokens, .max_images = v.max_images, .explain = vision.problem };
     h.cache = null;
-    h.cache_cap = if (o.prompt_cache_gib) |g| @intFromFloat(g * (1 << 30)) else budget;
-    if (h.cache_cap > 0) {
-        const M = backend.Metal;
-        const rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = @intCast(model.prompt_rows), .min_prompt = 0 };
-        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = M.snapBytes, .save = M.snapSave, .restore = M.snapRestore, .drop = M.snapDrop } }, rules, @min(h.cache_cap, budget - reserved));
-        h.host.cache = &h.cache.?;
-        h.host.info_.prompt_cache = true;
-        h.metal.room = .{ .ctx = h, .fit = cache_room.fit(Host) };
-    }
+    h.cache_cap = lane_host.cacheCap(o.prompt_cache_gib, budget);
+    lane_host.attachPromptCache(Host, h, gpa, budget - reserved, .{ .lookahead = 0, .planned = true, .grid = @intCast(model.prompt_rows), .min_prompt = 0 });
     errdefer if (h.cache) |*store| store.deinit();
-    h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
-    try h.host.start();
-    return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+    return try lane_host.start(h, Host.close);
 }
 
 /// Caps unfixed default lanes to 2 on <= 18 GiB Macs so bundled DFlash2 fits comfortably alongside KV state.
@@ -361,19 +358,9 @@ pub fn cacheBudget(ram: u64, working_set: u64, text: ?[]const u8, resident: u64)
     const gib: u64 = 1 << 30;
     const value = std.mem.trim(u8, text orelse "", " \t");
     const auto_small = value.len == 0 and ram > 0 and ram <= 18 * gib;
-    var limit: u64 = @intFromFloat(@as(f64, @floatFromInt(ram)) * 0.75);
-    if (auto_small and working_set > 0) {
-        limit = @min(limit, working_set);
-    }
-    if (value.len > 0) {
-        const gb = std.fmt.parseFloat(f64, value) catch return error.BadLoadLimit;
-        if (!std.math.isFinite(gb) or gb <= 0) return error.BadLoadLimit;
-        const cap = @min(ram, working_set);
-        const bytes = gb * 1e9;
-        limit = if (bytes >= @as(f64, @floatFromInt(cap))) cap else @intFromFloat(bytes);
-    }
-    const margin: u64 = if (auto_small) 512 << 20 else 2 << 30;
-    return if (limit > resident + margin) limit - resident - margin else 0;
+    var limit = try load_budget.limitCapped(ram, working_set, text);
+    if (auto_small and working_set > 0) limit = @min(limit, working_set);
+    return load_budget.cachesFrom(limit, resident, if (auto_small) 512 << 20 else load_budget.margin);
 }
 
 pub fn longest(bytes: u64, most: u32, streams: u64, draft_fixed: u64, draft_token: u64, draft_shared_token: u64) usize {

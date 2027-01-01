@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("engine_api");
+const myelin_opts = @import("myelin_build_options");
 const glp_startup = @import("glp_startup.zig");
 const Allocator = std.mem.Allocator;
 /// The serve flag table and its sub-tables (glp_startup.zig) concatenate, so there is one shape only.
@@ -25,6 +26,8 @@ const cuda_build = builtin.os.tag == .linux;
 
 /// Python serve flags plus this binary's native-only flags; supported flags are marked native.
 pub const flags = [_]Flag{
+    .{ .name = "--early-health", .kind = .store_true, .native = true },
+    .{ .name = "--oom-score-adj", .native = true },
     .{ .name = "--host", .native = true },
     .{ .name = "--allowed-host", .kind = .append, .native = true },
     .{ .name = "--allowed-origin", .kind = .append, .native = true },
@@ -39,16 +42,19 @@ pub const flags = [_]Flag{
     .{ .name = "--listen-fd", .native = true },
     .{ .name = "--name", .native = true },
     .{ .name = "--chat-template", .path = true, .native = true },
+    .{ .name = "--image-pubkey", .native = true },
     .{ .name = "--voices", .path = true, .native = true },
     .{ .name = "--default-voice", .native = true },
-} ++ @import("zonos_steer.zig").flags ++ @import("drama_cfg.zig").flags ++ @import("admission_cli.zig").flags ++ @import("connection_cli.zig").flags ++ @import("voice_cli.zig").flags ++ @import("speech_cli.zig").flags ++ glp_startup.flags ++ [_]Flag{
+} ++ @import("zonos_steer.zig").flags ++ @import("drama_cfg.zig").flags ++ @import("admission_cli.zig").flags ++ @import("auto_fit_cli.zig").flags ++ @import("connection_cli.zig").flags ++ @import("voice_cli.zig").flags ++ @import("speech_cli.zig").flags ++ @import("hc_cascade_cli.zig").flags ++ @import("vision_limits_cli.zig").flags ++ glp_startup.flags ++ [_]Flag{
     .{ .name = "--alias", .kind = .append, .native = true },
     .{ .name = "--name-priority", .kind = .append, .native = true },
     .{ .name = "--api-key", .kind = .append, .native = true },
     .{ .name = "--api-key-file", .path = true, .native = true },
+    .{ .name = "--require-api-key", .kind = .store_true, .native = true },
     .{ .name = "--metrics-open", .kind = .store_true, .native = true },
     .{ .name = "--dashboard", .kind = .store_true, .native = true },
     .{ .name = "--log-json", .kind = .store_true, .native = true },
+    .{ .name = "--trace-boot", .kind = .store_true, .native = true },
     .{ .name = "--vision", .kind = .store_true, .native = true },
     .{ .name = "--vision-urls", .kind = .store_true, .native = true },
     .{ .name = "--vision-pdf", .kind = .store_true, .native = true },
@@ -75,6 +81,7 @@ pub const flags = [_]Flag{
     .{ .name = "--cache-salt-per-key", .kind = .store_true, .native = true },
     .{ .name = "--top-p", .native = true },
     .{ .name = "--top-k", .native = true },
+    .{ .name = "--moe-top-k", .native = true },
     .{ .name = "--min-p", .native = true },
     .{ .name = "--instruct-sampling", .native = true },
     .{ .name = "--thinking", .kind = .store_true, .native = true },
@@ -86,7 +93,9 @@ pub const flags = [_]Flag{
     .{ .name = "--loop-guard-stop", .kind = .store_true, .native = true },
     .{ .name = "--tool-think-close", .kind = .store_true, .native = true },
     .{ .name = "--responses-strict", .kind = .store_true, .native = true },
+    .{ .name = "--usage-spec", .kind = .store_true, .native = true },
     .{ .name = "--no-drafts", .kind = .store_true, .native = true },
+    .{ .name = "--no-pull", .kind = .store_true, .native = true },
     .{ .name = "--keep-warm", .native = true },
     .{ .name = "--silence-floor-dbfs", .native = true },
     .{ .name = "--silence-seconds", .native = true },
@@ -109,6 +118,8 @@ pub const flags = [_]Flag{
     .{ .name = "--compact-keep", .native = true },
     .{ .name = "--compact-memory", .path = true, .native = true },
     .{ .name = "--media-jobs-dir", .path = true, .native = true },
+    .{ .name = "--session-dir", .path = true, .native = true }, // session route files; the routes are off without it
+    .{ .name = "--precog-dir", .path = true, .native = true },
     .{ .name = "--workspace", .path = true, .native = true },
     .{ .name = "--workspace-state", .path = true, .native = true },
     .{ .name = "--slide", .kind = .store_true, .native = true },
@@ -117,8 +128,9 @@ pub const flags = [_]Flag{
     .{ .name = "--slide-forget", .kind = .store_true, .native = true },
     .{ .name = "--drafter", .native = true },
     .{ .name = "--drafter-bits", .choices = &.{ "0", "4" }, .native = true },
-    .{ .name = "--rope-yarn", .native = cuda_build },
+    .{ .name = "--rope-yarn", .native = cuda_build or builtin.os.tag == .macos },
     .{ .name = "--record", .path = true, .native = true },
+    .{ .name = "--record-lens", .path = true, .native = true },
     .{ .name = "--kv-cache", .choices = &.{ "bf16", "fp8" }, .native = true },
     .{ .name = "--prompt-precision", .choices = &.{ "bf16", "int8" }, .native = true },
     .{ .name = "--mtp-drafts", .native = served("--mtp-drafts") },
@@ -133,11 +145,15 @@ pub const flags = [_]Flag{
     .{ .name = "--max-snapshots", .native = true, .native_values = &.{"0"} },
     .{ .name = "--parallel", .native = true },
     .{ .name = "--decode-share", .native = true },
+    .{ .name = "--decode-gap", .native = true },
+    .{ .name = "--queue-depth", .native = true },
     .{ .name = "--prefill-pass" },
     .{ .name = "--pass-cache-gib" },
     .{ .name = "--mlx-cache-gib" },
     .{ .name = "--ssd-experts", .native = builtin.os.tag == .macos },
     .{ .name = "--ple-on-ssd", .kind = .store_true, .native = builtin.os.tag == .macos },
+    .{ .name = "--horizon-kv", .path = true, .native = builtin.os.tag == .macos },
+    .{ .name = "--horizon-window", .native = builtin.os.tag == .macos },
     .{ .name = "--fsr-route-trace", .path = true, .native = builtin.os.tag == .macos or builtin.os.tag == .linux },
     .{ .name = "--no-update-check", .kind = .store_true, .native = true },
     .{ .name = "--backend", .choices = &.{ "auto", "mlx", "cuda", "rocm", "vulkan", "cpu" }, .native = true, .native_values = backend_values },
@@ -156,11 +172,15 @@ pub const flags = [_]Flag{
     // the CUDA CLI's own: the GPU ordinal, and whole prompt chunks a call runs as staggered segments
     .{ .name = "--device", .native = cuda_build },
     .{ .name = "--segments", .native = cuda_build },
-    .{ .name = "--loops", .native = cuda_build or builtin.os.tag == .macos }, // a looped model's recurrent passes (1 to 4)
-    .{ .name = "--loop-adapter", .path = true, .native = cuda_build }, // Flash Next: a Looped overlay (ckpt .safetensors)
+    // a looped model's recurrent passes (1 to 4)
+    .{ .name = "--loops", .native = cuda_build or builtin.os.tag == .macos },
+    // a Looped overlay (ckpt .safetensors): Flash Next's, or Qwen3.8-27B's with --loops
+    .{ .name = "--loop-adapter", .path = true, .native = cuda_build },
     .{ .name = "--loop-passes", .native = cuda_build }, // its passes over the core (default 2; 1: the stock model)
-    .{ .name = "--loop-cd-ref", .native = cuda_build }, // its LoopCD reference: prev (m_{T-2}, default) or first (m_0)
-    .{ .name = "--loop-cd-omega", .native = cuda_build }, // its LoopCD-Hidden weight after the last pass (default: the sidecar's)
+    // its LoopCD reference: prev (m_{T-2}, default) or first (m_0)
+    .{ .name = "--loop-cd-ref", .native = cuda_build },
+    // its LoopCD-Hidden weight after the last pass (default: the sidecar's)
+    .{ .name = "--loop-cd-omega", .native = cuda_build },
     // the native server's own: shared prompt states (a harness) kept on disk for later sessions and servers
     .{ .name = "--learn", .kind = .store_true, .native = true },
     .{ .name = "--learn-dir", .path = true, .native = true },
@@ -178,21 +198,23 @@ pub const flags = [_]Flag{
     .{ .name = "--recall-read-only", .kind = .store_true, .native = true },
     // the native server's own: Cortheon's reasoning program and server-run web research for every chat request
     .{ .name = "--cortheon", .kind = .store_true, .native = true },
-    .{ .name = "--execution-witness", .kind = .store_true, .native = true }, // GET /v1/execution/witness (witness.zig)
+    // GET /v1/execution/witness (witness.zig)
+    .{ .name = "--execution-witness", .kind = .store_true, .native = true },
     // keeps and exposes no request content (confidential.zig)
     .{ .name = "--confidential", .kind = .store_true, .native = true },
     // per-request memory-only prompt keeps, bounded by seconds and wiped on every drop (#6460)
     .{ .name = "--confidential-keep-seconds", .native = true },
-    .{ .name = "--myelin", .kind = .store_true, .native = builtin.os.tag == .macos },
-    .{ .name = "--myelin-cache-dir", .path = true, .native = builtin.os.tag == .macos },
-    .{ .name = "--myelin-no-cache", .kind = .store_true, .native = builtin.os.tag == .macos },
-    .{ .name = "--myelin-day0", .kind = .store_true, .native = builtin.os.tag == .macos },
-} ++ @import("cli_gpu_flags.zig").flags ++ @import("cli_remote.zig").flags(Flag, served("--mcdma-produce"));
+    .{ .name = "--myelin", .kind = .store_true, .native = myelin_opts.enabled and (builtin.os.tag == .macos or cuda_build) },
+    .{ .name = "--myelin-cache-dir", .path = true, .native = myelin_opts.enabled and (builtin.os.tag == .macos or cuda_build) },
+    .{ .name = "--myelin-no-cache", .kind = .store_true, .native = myelin_opts.enabled and (builtin.os.tag == .macos or cuda_build) },
+    .{ .name = "--myelin-day0", .kind = .store_true, .native = myelin_opts.enabled and (builtin.os.tag == .macos or cuda_build) },
+    .{ .name = "--allow-myelin-install", .kind = .store_true, .native = myelin_opts.enabled and (builtin.os.tag == .macos or cuda_build) },
+} ++ @import("cli_gpu_flags.zig").flags ++ @import("cli_dsv41.zig").flags ++ @import("cli_remote.zig").flags(Flag, served("--mcdma-produce"));
 
 /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
-    (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
-    (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE" } else [_][]const u8{});
+pub const env = [_][]const u8{ "TF_OOM_SCORE_ADJ", "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_ADMISSION_SPF", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_TREE", "TENSORFOLD_PREFIX_TREE_PAGES", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_KV_COMPRESS_LOSSLESS", "TF_PROMPT_MESSAGE_STARTS_HEAD", "TF_CACHE_WHY", "TF_PASS_UNOFFERED_TOOLS", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_DS_NON_BOS_GUARD", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_INDEXED_SUFFIX", "TF_ADAPTIVE_DEPTH", "TF_ENTROPY_DRAFT_GOV", "TF_SERVE_AUTOTUNE", "TF_EDIT_COPY_DRAFT", "TF_SHARED_VERIFY_MEASURED_RATE", "TF_PACKED_PREFILL", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_VULKAN_FINITE_LOGITS_SG", "TF_VULKAN_GDN_SPLIT_SG", "TF_VULKAN_NORM_SUBGROUP", "TF_VULKAN_PLE_SHUFFLE", "TF_QWEN4_DFLASH_SHARED_2", "TF_QWEN4_DFLASH_VOCAB", "TF_QWEN4_PREFILL_INVARIANT", "TF_QWEN4_SSD_SPARSE_STATE", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX", "TF_Q4_ROWPAR_QKN", "TF_VULKAN_ARGREDUCE_SG", "TF_GLM_MIXED_NAX", "TF_VERIFY_SINK_AUDIT", "TF_LOOP_GUARD_STRICT", "TF_ACTIVE_KV_SSD_SPILL", "TENSORFOLD_ROWS_SYNC", "TF_BOOT_TRACE", "TF_SESSION_AUTO_PARK_MS", "TF_SIOQ_SWITCH" } ++
+    (if (cuda_build) [_][]const u8{ "TF_FLASHNEXT_MESSAGE_STARTS", "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE", "TF_X_DECODE_FEEDBACK", "TF_NEMOCHONK_ADAPTIVE_TOPK" } else [_][]const u8{}) ++
+    (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE", "TF_QWEN4_METAL_PROJECTION" } else [_][]const u8{});
 pub const Args = @import("cli_args.zig").Args;
 
 /// A usage error's message (argparse's ``error:`` line); the caller exits 2.
@@ -209,6 +231,21 @@ pub fn fail(u: *Usage, a: Allocator, comptime fmt: []const u8, args: anytype) er
 
 /// ``serve`` arguments as the switch passes them: the model and full flag names.
 pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, OutOfMemory }!Args {
+    const settings = @import("sys").environment;
+    const startup_oom = @import("cli_env.zig").fromProcess(@import("log.zig").io()) catch {
+        const raw = settings.rawText("TF_OOM_SCORE_ADJ").?;
+        return fail(u, a, "{s}", .{try settings.describe(a, "TF_OOM_SCORE_ADJ", raw)});
+    };
+    return parseWithOom(a, argv, u, startup_oom);
+}
+
+/// Parse and apply startup policy against an explicit environment value and file target.
+pub fn parseWithOom(
+    a: Allocator,
+    argv: []const []const u8,
+    u: *Usage,
+    startup_oom: @import("cli_env.zig").Startup,
+) error{ Usage, OutOfMemory }!Args {
     var out: Args = .{};
     var repeated: Repeated = .{};
     var disk_named = false;
@@ -265,6 +302,7 @@ pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, Ou
     if (out.vision_image_share != .request and !out.vision) return fail(u, a, "--vision-image-share needs --vision", .{});
     if (out.handover and out.remote_prefill.url != null) return fail(u, a, "--handover with --prefill-from is not supported yet", .{});
     if (out.vision_image_cache_mib > 0 and !out.vision) return fail(u, a, "--vision-image-cache-mib needs --vision", .{});
+    try @import("vision_limits_cli.zig").requireVision(u, a, out);
     if (out.handover and !out.learn_conversations) return fail(u, a, "--handover needs --prompt-cache-disk DIR (or --learn-conversations)", .{});
     try @import("cli_late.zig").check(a, out, &repeated, u);
     if (out.stall_exit and out.stall_ns == 0) return fail(u, a, "--stall-exit needs --stall-seconds greater than 0", .{});
@@ -282,15 +320,24 @@ pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, Ou
     if ((out.workspace == null) != (out.workspace_state == null)) return fail(u, a, "--workspace and --workspace-state must be given together", .{});
     try spillWith(u, a, out);
     if (try glp_startup.read(a, &out.glp)) |why| return fail(u, a, "{s}", .{why});
+    _ = @import("cli_env.zig").apply(startup_oom, out.oom_score_adj) catch |err|
+        return fail(u, a, "OOM score adjustment: {s}", .{@errorName(err)});
     return out;
 }
 
 /// One flag's own checks and its effect on `out`; a config file's entry is checked with it before the merge.
 pub fn one(a: Allocator, out: *Args, repeated: *Repeated, flag: Flag, value: ?[]const u8, u: *Usage) error{ Usage, OutOfMemory }!void {
+    if (value) |v| {
+        if (std.mem.eql(u8, flag.name, "--backend") and std.mem.eql(u8, v, "xdna2")) {
+            return fail(u, a, "--backend xdna2 requires an XDNA2 serving backend. TensorFold's ROCm backend uses AMD GPUs. Run `tensorfold device` to check this build's routes.", .{});
+        }
+    }
     // --profile names its own refusals (apply); other flags keep the table's generic invalid-choice line
     if (value) |v| if (flag.choices.len > 0 and !std.mem.eql(u8, flag.name, "--profile")) for (flag.choices) |c| {
         if (std.mem.eql(u8, c, v)) break;
     } else return fail(u, a, "argument {s}: invalid choice: '{s}'", .{ flag.name, v });
+    if (!myelin_opts.enabled and isMyelinFlag(flag.name))
+        return fail(u, a, "{s} requires the optional tf-myelin extension; rebuild with `zig build -Dmyelin=true` or install with `install.sh --with-myelin`", .{flag.name});
     if (!flag.native) return fail(u, a, "{s} is not served by the native engine yet; the Python engine 0.6.6 serves it: python -m pip install git+https://github.com/ashhart/TensorFold.git@v0.6.6", .{flag.name});
     if (value) |v| if (std.mem.eql(u8, flag.name, "--backend") and std.mem.eql(u8, v, "cpu") and !served("--backend=cpu")) return fail(u, a, "--backend cpu is served by the CPU engine's own build: zig build native-cpu puts its tensorfold-native in zig-out/native-cpu/bin", .{});
     if (flag.native_values) |allowed| if (value) |v| for (allowed) |x| {
@@ -308,7 +355,7 @@ pub fn savedConversations(args: Args) bool {
     return (args.learn and args.learn_conversations) or spills(args);
 }
 
-fn spills(args: Args) bool {
+pub fn spills(args: Args) bool {
     return (args.spill_gib orelse 0) > 0;
 }
 pub fn int(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usage, OutOfMemory }!i64 {
@@ -325,8 +372,12 @@ pub fn gib(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usag
     return g;
 }
 
+fn bounded(u: *Usage, a: Allocator, name: []const u8, v: []const u8, lo: i64, hi: i64, comptime unit: []const u8) error{ Usage, OutOfMemory }!u32 {
+    const n = try int(u, a, name, v);
+    if (n < lo or n > hi) return fail(u, a, "argument {s}: expected {d} to {d} {s}: '{s}'", .{ name, lo, hi, unit, v });
+    return @intCast(n);
+}
 pub const Repeated = struct { alias: std.ArrayList([]const u8) = .empty, priorities: std.ArrayList([]const u8) = .empty, keys: std.ArrayList([]const u8) = .empty, hosts: std.ArrayList([]const u8) = .empty, origins: std.ArrayList([]const u8) = .empty, cors: std.ArrayList([]const u8) = .empty, switches: std.ArrayList([]const u8) = .empty };
-
 fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usage, repeated: *Repeated) error{ Usage, OutOfMemory }!void {
     const v = value orelse "";
     const is = struct {
@@ -334,28 +385,21 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
             return std.mem.eql(u8, x, y);
         }
     }.f;
-    if (is(name, "--video-store-mib")) {
-        const n = try int(u, a, name, v);
-        if (n < 1 or n > (1 << 20)) return fail(u, a, "argument --video-store-mib: expected 1 to 1048576 MiB: '{s}'", .{v});
-        out.video_store_mib = @intCast(n);
+    if (is(name, "--oom-score-adj")) {
+        out.oom_score_adj = @import("sys").oom_score.parse(v) catch
+            return fail(u, a, "argument --oom-score-adj: expected a decimal integer from -1000 to 1000: '{s}'", .{v});
         return;
     }
-    if (is(name, "--video-ttl-seconds")) {
-        const n = try int(u, a, name, v);
-        if (n < 1 or n > 365 * 24 * 60 * 60) return fail(u, a, "argument --video-ttl-seconds: expected 1 to 31536000 seconds: '{s}'", .{v});
-        out.video_ttl_seconds = @intCast(n);
+    if (is(name, "--decode-gap")) {
+        const ms = try int(u, a, name, v);
+        if (ms < 0 or ms > 60_000) return fail(u, a, "argument --decode-gap: expected 0 (off) to 60000 milliseconds: '{s}'", .{v});
+        out.decode_gap_ms = @intCast(ms);
         return;
     }
-    if (is(name, "--video-max-jobs")) {
+    if (is(name, "--queue-depth")) {
         const n = try int(u, a, name, v);
-        if (n < 1 or n > 4096) return fail(u, a, "argument --video-max-jobs: expected 1 to 4096 jobs: '{s}'", .{v});
-        out.video_max_jobs = @intCast(n);
-        return;
-    }
-    if (is(name, "--video-queue-depth")) {
-        const n = try int(u, a, name, v);
-        if (n < 1 or n > 256) return fail(u, a, "argument --video-queue-depth: expected 1 to 256 jobs: '{s}'", .{v});
-        out.video_queue_depth = @intCast(n);
+        if (n < 0 or n > 65536) return fail(u, a, "argument --queue-depth: expected 0 to 65536 waiting requests: '{s}'", .{v});
+        out.queue_depth = @intCast(n);
         return;
     }
     if (is(name, "--silence-floor-dbfs") or is(name, "--silence-seconds")) {
@@ -382,6 +426,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         return if (is(name, "--cors-origin")) repeated.cors.append(a, v) else repeated.origins.append(a, v);
     }
     if (try cudaFlag(a, out, name, v, u) or try gpuFlag(a, out, name, v, u)) return;
+    if (try @import("cli_dsv41.zig").flag(a, out, name, v, u)) return;
     if (try @import("cli_recall.zig").flag(a, out, name, v, u)) return;
     if (@import("voice_cli.zig").apply(&out.voice, name)) return;
     if (@import("speech_cli.zig").apply(&out.speech, name)) return;
@@ -389,7 +434,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
     if (out.cfg.set(name, v) catch return fail(u, a, "--cfg-gamma must be 0 (off) or 1 (unguided) through 5", .{})) return;
     if (@import("cli_fsr.zig").apply(out, name, v) catch |err| return fail(u, a, "argument {s}: {s}", .{ name, @errorName(err) })) return;
     if (@import("voice_cli.zig").value(out, name, v) catch return fail(u, a, "invalid --default-voice: {s}", .{v})) return;
-    if (@import("zonos_steer.zig").flag(out, name, v)) return;
+    if (@import("zonos_steer.zig").flag(out, name, v) or @import("auto_fit_cli.zig").apply(out, name) or try @import("hc_cascade_cli.zig").apply(a, out, name, v, u)) return;
     if (is(name, "--chat-template")) {
         out.chat_template = v;
         return;
@@ -406,17 +451,21 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         out.max_frames = @intCast(n);
         return;
     }
-    if (try @import("admission_cli.zig").apply(a, &out.admission, name, v, u)) return;
+    if (try @import("admission_cli.zig").apply(a, &out.admission, name, v, u)) {
+        if (is(name, "--max-inflight")) out.max_inflight_set = true;
+        return;
+    }
     if (try @import("connection_cli.zig").apply(a, &out.connections, name, v, u)) return;
+    if (try @import("vision_limits_cli.zig").apply(a, &out.vision_limits, name, v, u)) return;
     if (is(name, "--workspace") or is(name, "--workspace-state")) {
         if (is(name, "--workspace")) out.workspace = v else out.workspace_state = v;
         return;
     }
-    if (is(name, "--silence-onset-s")) out.silence.onset_seconds = try float(u, a, name, v) else if (is(name, "--silence-onset-voiced-s")) out.silence.onset_voiced_seconds = try float(u, a, name, v) else if (is(name, "--host")) out.host = v else if (is(name, "--port")) {
+    if (is(name, "--early-health")) out.early_health = true else if (is(name, "--silence-onset-s")) out.silence.onset_seconds = try float(u, a, name, v) else if (is(name, "--silence-onset-voiced-s")) out.silence.onset_voiced_seconds = try float(u, a, name, v) else if (is(name, "--host")) out.host = v else if (is(name, "--port")) {
         const p = try int(u, a, name, v);
         if (p < 0 or p > 65535) return fail(u, a, "argument --port: invalid port: '{s}'", .{v});
         out.port = @intCast(p);
-    } else if (is(name, "--check-request")) out.check_request = v else if (is(name, "--unix-socket")) out.unix_socket = v else if (is(name, "--listen-fd")) out.listen_fd = try int(u, a, name, v) else if (is(name, "--name")) out.name = v else if (is(name, "--alias")) try repeated.alias.append(a, v) else if (is(name, "--name-priority")) try repeated.priorities.append(a, v) else if (is(name, "--api-key")) try repeated.keys.append(a, v) else if (is(name, "--api-key-file")) out.api_key_file = v else if (is(name, "--metrics-open")) out.metrics_open = true else if (is(name, "--dashboard")) out.dashboard = true else if (is(name, "--stall-exit")) out.stall_exit = true else if (is(name, "--stall-seconds")) out.stall_ns = stallTimeoutNs(v) catch return fail(u, a, "argument --stall-seconds: expected whole seconds from 0 (off) without overflow: '{s}'", .{v}) else if (is(name, "--log-json")) out.log_json = true else if (is(name, "--context")) out.context = try int(u, a, name, v) else if (is(name, "--speed-up")) out.speed_up = v else if (is(name, "--prompt-cache-gib")) out.prompt_cache_gib = try gib(u, a, name, v) else if (is(name, "--prompt-cache-over-cap")) out.prompt_cache_over_cap = true else if (is(name, "--learn")) out.learn = true else if (is(name, "--learn-dir")) {
+    } else if (is(name, "--check-request")) out.check_request = v else if (is(name, "--unix-socket")) out.unix_socket = v else if (is(name, "--listen-fd")) out.listen_fd = try int(u, a, name, v) else if (is(name, "--name")) out.name = v else if (is(name, "--alias")) try repeated.alias.append(a, v) else if (is(name, "--name-priority")) try repeated.priorities.append(a, v) else if (is(name, "--api-key")) try repeated.keys.append(a, v) else if (is(name, "--api-key-file")) out.api_key_file = v else if (is(name, "--require-api-key")) out.require_api_key = true else if (is(name, "--metrics-open")) out.metrics_open = true else if (is(name, "--dashboard")) out.dashboard = true else if (is(name, "--stall-exit")) out.stall_exit = true else if (is(name, "--stall-seconds")) out.stall_ns = stallTimeoutNs(v) catch return fail(u, a, "argument --stall-seconds: expected whole seconds from 0 (off) without overflow: '{s}'", .{v}) else if (is(name, "--log-json")) out.log_json = true else if (is(name, "--trace-boot")) out.trace_boot = true else if (is(name, "--context")) out.context = try int(u, a, name, v) else if (is(name, "--speed-up")) out.speed_up = v else if (is(name, "--prompt-cache-gib")) out.prompt_cache_gib = try gib(u, a, name, v) else if (is(name, "--prompt-cache-over-cap")) out.prompt_cache_over_cap = true else if (is(name, "--learn")) out.learn = true else if (is(name, "--learn-dir")) {
         out.learn = true;
         out.learn_dir = v;
     } else if (is(name, "--prompt-cache-disk")) {
@@ -443,12 +492,13 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
     } else if (is(name, "--decode-share")) {
         out.decode_share = try float(u, a, name, v);
         if (!(out.decode_share.? >= 0 and out.decode_share.? < 1)) return fail(u, a, "argument --decode-share: expected a share from 0 to under 1: '{s}'", .{v});
-    } else if (is(name, "--variant")) out.variant = v else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--clamp-max-tokens")) out.clamp_max_tokens = true else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--responses-strict")) out.responses_strict = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--confidential")) out.confidential = true else if (is(name, "--confidential-keep-seconds")) out.confidential_keep_seconds = try int(u, a, name, v) else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--allow-switch")) {
+    } else if (is(name, "--variant")) out.variant = v else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--clamp-max-tokens")) out.clamp_max_tokens = true else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--moe-top-k")) out.moe_top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--responses-strict")) out.responses_strict = true else if (is(name, "--usage-spec")) out.usage_spec = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--confidential")) out.confidential = true else if (is(name, "--confidential-keep-seconds")) out.confidential_keep_seconds = try int(u, a, name, v) else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--record-lens")) out.record_lens = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--no-pull")) out.no_pull = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--allow-switch")) {
         const target = std.mem.trim(u8, v, " \t");
         if (target.len == 0) return fail(u, a, "argument --allow-switch: expected a model name or checkpoint folder, not a blank value", .{});
         try repeated.switches.append(a, target);
     } else if (is(name, "--compact-at")) {
-        out.compact_auto = std.mem.eql(u8, v, "auto"); // each occurrence replaces both fields, so the last one wins
+        // each occurrence replaces both fields, so the last one wins
+        out.compact_auto = std.mem.eql(u8, v, "auto");
         out.compact_fraction = null;
         if (!out.compact_auto) {
             const f = try float(u, a, name, v);
@@ -459,21 +509,10 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         const n = try int(u, a, name, v);
         if (n < 0) return fail(u, a, "argument --compact-keep: expected a token count from 0: '{s}'", .{v});
         out.compact_keep = @intCast(n);
-    } else if (is(name, "--compact-memory")) out.compact_memory = v else if (is(name, "--media-jobs-dir")) out.media_jobs_dir = v else if (is(name, "--slide-forget")) out.slide_forget = true else if (is(name, "--slide")) out.slide = true else if (is(name, "--slide-drift-gate")) out.slide_drift_gate = true else if (is(name, "--slide-graph")) out.slide_graph = v else if (is(name, "--parallel")) out.parallel, out.parallel_named = .{ v, true } else if (is(name, "--backend")) out.backend = v else if (is(name, "--cortheon")) out.cortheon = true else if (is(name, "--myelin")) out.myelin = true else if (is(name, "--myelin-cache-dir")) {
-        out.myelin_cache_dir = v;
-    } else if (is(name, "--myelin-no-cache")) {
-        out.myelin_no_cache = true;
-    } else if (is(name, "--myelin-day0")) {
-        out.myelin_day0 = true;
-    } else if (is(name, "--vision")) out.vision = true else if (is(name, "--vision-urls")) out.vision_urls = true else if (is(name, "--vision-pdf")) out.vision_pdf = true else if (is(name, "--vision-image-share")) out.vision_image_share = if (std.mem.eql(u8, v, "fixed")) .fixed else .request else if (is(name, "--vision-max-images")) {
-        const n = try int(u, a, name, v);
-        if (n < 1 or n > 64) return fail(u, a, "argument --vision-max-images: expected 1 to 64 images: '{s}'", .{v});
-        out.vision_max_images = @intCast(n);
-    } else if (is(name, "--vision-max-videos")) {
-        const n = try int(u, a, name, v);
-        if (n < 1 or n > 16) return fail(u, a, "argument --vision-max-videos: expected 1 to 16 videos: '{s}'", .{v});
-        out.vision_max_videos = @intCast(n);
-    } else if (is(name, "--vision-image-cache-mib")) {
+    } else if (is(name, "--compact-memory")) out.compact_memory = v else if (is(name, "--media-jobs-dir")) out.media_jobs_dir = v else if (is(name, "--session-dir")) out.session_dir = v else if (is(name, "--precog-dir")) {
+        if (std.mem.trim(u8, v, " \t").len == 0) return fail(u, a, "argument --precog-dir: expected a directory path, not a blank value", .{});
+        out.precog_dir = v;
+    } else if (is(name, "--slide-forget")) out.slide_forget = true else if (is(name, "--slide")) out.slide = true else if (is(name, "--slide-drift-gate")) out.slide_drift_gate = true else if (is(name, "--slide-graph")) out.slide_graph = v else if (is(name, "--parallel")) out.parallel, out.parallel_named = .{ if (parallel(v) != null) v else return fail(u, a, "argument --parallel: expected auto, unlimited, 0 or a whole number of streams from 1: '{s}'", .{v}), true } else if (is(name, "--backend")) out.backend = v else if (is(name, "--cortheon")) out.cortheon = true else if (is(name, "--myelin")) out.myelin = true else if (is(name, "--myelin-cache-dir")) out.myelin_cache_dir = v else if (is(name, "--myelin-no-cache")) out.myelin_no_cache = true else if (is(name, "--myelin-day0")) out.myelin_day0 = true else if (is(name, "--allow-myelin-install")) out.allow_myelin_install = true else if (is(name, "--vision")) out.vision = true else if (is(name, "--vision-urls")) out.vision_urls = true else if (is(name, "--vision-pdf")) out.vision_pdf = true else if (is(name, "--vision-image-share")) out.vision_image_share = if (std.mem.eql(u8, v, "fixed")) .fixed else .request else if (is(name, "--video-store-mib")) out.video_store_mib = try bounded(u, a, name, v, 1, 1 << 20, "MiB") else if (is(name, "--video-ttl-seconds")) out.video_ttl_seconds = try bounded(u, a, name, v, 1, 365 * 24 * 60 * 60, "seconds") else if (is(name, "--video-max-jobs")) out.video_max_jobs = try bounded(u, a, name, v, 1, 4096, "jobs") else if (is(name, "--video-queue-depth")) out.video_queue_depth = try bounded(u, a, name, v, 1, 256, "jobs") else if (is(name, "--vision-max-images")) out.vision_max_images = try bounded(u, a, name, v, 1, 64, "images") else if (is(name, "--vision-max-videos")) out.vision_max_videos = try bounded(u, a, name, v, 1, 16, "videos") else if (is(name, "--vision-image-cache-mib")) {
         const n = try int(u, a, name, v);
         if (n < 0 or n > (1 << 20)) return fail(u, a, "argument --vision-image-cache-mib: expected 0 (off) to 1048576 MiB: '{s}'", .{v});
         out.vision_image_cache_mib = @intCast(n);
@@ -493,84 +532,15 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         out.redraw.budget_s = try float(u, a, name, v);
     } else if (is(name, "--short-reply-ratio")) out.redraw.short_ratio = try float(u, a, name, v) else if (is(name, "--short-reply-chars-per-s")) out.redraw.short_chars_per_s = try float(u, a, name, v) else if (is(name, "--silence-redraw-controls")) {
         out.redraw.controls = @import("drama_allow.zig").parse(v) catch return fail(u, a, "argument --silence-redraw-controls: expected comma-separated UTF-8 names without square brackets, or an empty list: '{s}'", .{v});
-    } else if (is(name, "--register-redraw-st")) out.redraw.register.st = try float(u, a, name, v) else if (is(name, "--register-redraw-high")) out.redraw.register.high = try float(u, a, name, v) else if (is(name, "--register-high-hz")) out.redraw.register.high_hz = try float(u, a, name, v) else if (is(name, "--glp")) out.glp = glp_startup.withPath(out.glp, v) else if (is(name, "--glp-alpha")) out.glp = glp_startup.withAlpha(out.glp, glp_startup.strength(v) orelse return fail(u, a, "argument --glp-alpha: expected a finite strength above 0: '{s}'", .{v}));
+    } else if (is(name, "--register-redraw-st")) out.redraw.register.st = try float(u, a, name, v) else if (is(name, "--register-redraw-high")) out.redraw.register.high = try float(u, a, name, v) else if (is(name, "--register-high-hz")) out.redraw.register.high_hz = try float(u, a, name, v) else if (is(name, "--glp")) out.glp = glp_startup.withPath(out.glp, v) else if (is(name, "--glp-alpha")) out.glp = glp_startup.withAlpha(out.glp, glp_startup.strength(v) orelse return fail(u, a, "argument --glp-alpha: expected a finite strength above 0: '{s}'", .{v})) else if (is(name, "--image-pubkey")) out.image_pubkey = v;
 }
-
 pub const parallel = @import("cli_parallel.zig").parallel;
 pub const parallelFixed = @import("cli_parallel.zig").parallelFixed;
-
 /// What a server asks of its engine, from its flags.
-pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args) !api.Open {
-    const reclaim = try @import("sys").environment.read(bool, "TENSORFOLD_LEARN_RECLAIM_OTHERS", false);
-    return @import("drama_cfg.zig").withGuidance(args.cfg, .{
-        .dir = dir,
-        .model_type = model_type,
-        .context = args.context,
-        .max_frames = args.max_frames,
-        .decoders = args.zonos.decoders,
-        .silence = args.silence,
-        .lanes = @import("cli_parallel.zig").parallel(args.parallel) orelse 8,
-        .lanes_fixed = @import("cli_parallel.zig").parallelFixed(args.parallel),
-        .drafts = !args.no_drafts,
-        .drafter = args.drafter,
-        .drafter_name = args.drafter_name orelse args.drafter,
-        .drafter_bits = args.drafter_bits,
-        .glp = try glp_startup.engine(a, dir, model_type, args.backend, args.glp),
-        .rope_yarn = args.rope_yarn,
-        .record = args.record,
-        .variant = args.variant,
-        .kv8 = std.mem.eql(u8, args.kv_cache, "fp8"),
-        .prompt_int8 = std.mem.eql(u8, args.prompt_precision, "int8"),
-        .speed_up = args.speed_up,
-        .prompt_cache_gib = if (args.confidential) (if (args.confidential_keep_seconds > 0) null else 0) else args.prompt_cache_gib,
-        .confidential_keep_seconds = @intCast(@max(args.confidential_keep_seconds, 0)),
-        .prompt_cache_over_cap = args.prompt_cache_over_cap,
-        .ssd_experts_gib = args.ssd_experts_gib,
-        .ple_on_ssd = args.ple_on_ssd,
-        .fsr_trace = args.fsr_trace,
-        .remote_prefill = args.remote_prefill,
-        .learn = if (args.learn) args.learn_dir orelse try api.prompt_imprint.defaultRoot(a) else if (spills(args)) try api.prompt_cache.rows.spillRoot(a) else null,
-        .learn_gib = if (spills(args)) @min(args.spill_gib.?, if (args.learn) args.learn_gib else std.math.inf(f64)) else args.learn_gib,
-        .learn_min_free_gib = args.learn_min_free_gib,
-        .learn_conversations = savedConversations(args),
-        .learn_daily_gib = args.learn_daily_gib,
-        .learn_reclaim_others = args.learn_reclaim_others or reclaim,
-        .learn_max_age_s = if (args.spill_max_age_days == 0) 0 else @max(1, @as(u64, @intFromFloat(@round(args.spill_max_age_days * 86400)))),
-        .spill = if (!spills(args)) .off else if (args.learn) .finish else .evicted,
-        .slide = args.slide,
-        .slide_forget = args.slide and args.slide_forget,
-        .recall = args.recall,
-        .device = args.device,
-        .segments = args.segments,
-        .loops = args.loops,
-        .loop_adapter = args.loop_adapter,
-        .loop_passes = args.loop_passes,
-        .loop_cd_omega = args.loop_cd_omega,
-        .loop_cd_ref_first = args.loop_cd_ref_first,
-        .precision = args.precision,
-        .embedding_residency = args.embedding_residency,
-        .mtp_drafts = args.mtp_drafts,
-        .mtp_confidence = args.mtp_confidence,
-        .decode_share = args.decode_share,
-        .keep = if (args.confidential) null else args.checkpoint_slots,
-        .tp = args.tp,
-        .execution_witness = args.execution_witness,
-        .rank = args.rank,
-        .given = .{ .tp = args.tp_given, .rank = args.rank_given },
-        .master = args.master,
-        .master_port = args.master_port,
-        .policy = args.policy,
-        .vision = if (args.vision) .{ .image_tokens = args.vision_image_tokens, .image_tokens_set = args.vision_image_tokens_set, .max_images = args.vision_max_images, .max_videos = args.vision_max_videos, .video_tokens = args.vision_video_tokens, .image_share = args.vision_image_share } else null,
-        .myelin = args.myelin,
-        .myelin_cache_dir = args.myelin_cache_dir,
-        .myelin_no_cache = args.myelin_no_cache,
-        .myelin_day0 = args.myelin_day0,
-    });
-}
+pub const request = @import("cli_request.zig").request;
 /// --vision-video-tokens' floor: the fewest visual tokens a request's videos may share.
 pub const video_floor: u32 = 64;
-
-/// The video tokens a serve takes: the flag when given or a video library loads, else the floor (no rows for videos).
+/// Video tokens for a serve: the flag when given or a video library loads; otherwise the floor (no video rows).
 pub fn videoTokens(args: Args, library: bool) u32 {
     return if (args.vision_video_tokens_set or library) args.vision_video_tokens else video_floor;
 }
@@ -593,6 +563,14 @@ pub const Test = if (builtin.is_test) struct {
     pub const ranks = cli.ranks;
     pub const spillWith = cli.spillWith;
 } else struct {};
+
+fn isMyelinFlag(name: []const u8) bool {
+    return std.mem.eql(u8, name, "--myelin") or
+        std.mem.eql(u8, name, "--myelin-cache-dir") or
+        std.mem.eql(u8, name, "--myelin-no-cache") or
+        std.mem.eql(u8, name, "--myelin-day0") or
+        std.mem.eql(u8, name, "--allow-myelin-install");
+}
 
 fn stallTimeoutNs(v: []const u8) !u64 {
     const seconds = std.fmt.parseInt(u64, v, 10) catch return error.BadStallTimeout;

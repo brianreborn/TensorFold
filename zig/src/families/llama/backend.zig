@@ -7,6 +7,7 @@ const fwd = @import("forward.zig");
 const Model = @import("model.zig").Model;
 const snapshot = @import("snapshot.zig");
 const budget = @import("budget.zig");
+const prefill = @import("prefill.zig").Callbacks(Metal);
 const row = lanes.logprob.bf16Row;
 const gpu_full = lanes.gpu_full;
 const be = lanes.backend;
@@ -14,14 +15,8 @@ const be = lanes.backend;
 /// The longest context a stream may take, the streams at once, and the bytes every stream's caches may hold.
 pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64 };
 
-/// Token slots a stream's handles point at: drawn tokens and host-fed ones (no command in flight reads a fresh one).
-const ring = 4096;
-
-/// A committed step: the token slots below `end` are written when `cb` completes.
-const Flight = struct { end: u64, cb: mtl.CommandBuffer };
-
 /// The prompt cache's room beside the streams: its kept states fit in `bytes`, never evicting `restoring`.
-pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
+pub const Room = mtl.lane_backend.Room;
 
 /// The drafter's slots in the same ledger: a stream's slot growth (with its copy), made, and kept slots shed to fit.
 pub const Slots = struct {
@@ -38,14 +33,12 @@ pub const Metal = struct {
     scratch: st.Scratch, // decode rounds
     prompt: st.Scratch, // prompt chunks
     caches: std.AutoHashMapUnmanaged(*lanes.Stream, *st.Cache) = .empty,
+    fills: std.AutoHashMapUnmanaged(*lanes.Stream, void) = .empty,
     follow: ?mtl.ResidencySet.Follow = null,
     ledger: budget.Ledger, // every cache's bytes against the one budget: the streams' and the drafter's slots
     room: ?Room = null, // the prompt cache, which takes what the ledger leaves
     slots: ?Slots = null, // --drafter's slots, admitted with their streams
-    tokens: mtl.Buffer, // u32 [ring]
-    next: u64 = 0, // the next free token slot
-    landed: u64 = 0, // slots below it are written
-    flights: std.ArrayList(Flight) = .empty,
+    ring: mtl.lane_backend.FlightRing = .{},
     values: []f32, // a logits row as f32, for the host twin of the GPU draw
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
@@ -53,18 +46,17 @@ pub const Metal = struct {
         errdefer gpa.destroy(out);
         var scratch = try st.Scratch.init(model.device, &model.config, st.batch_rows);
         errdefer scratch.deinit();
-        var prompt = try st.Scratch.init(model.device, &model.config, st.prompt_rows);
+        var prompt = try st.Scratch.init(model.device, &model.config, st.promptRows(&model.config));
         errdefer prompt.deinit();
-        const tokens = try model.device.buffer(ring * 4, mtl.ResourceOptions.shared);
-        errdefer tokens.deinit();
-        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .tokens = tokens, .values = try gpa.alloc(f32, model.config.vocab), .ledger = .{ .limit = options.budget } };
+        var ring = try mtl.lane_backend.FlightRing.init(model.device);
+        errdefer ring.deinit(gpa);
+        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring, .values = try gpa.alloc(f32, model.config.vocab), .ledger = .{ .limit = options.budget } };
         return out;
     }
 
     pub fn deinit(self: *Metal) void {
         self.drain() catch {};
-        self.flights.deinit(self.gpa);
-        self.tokens.deinit();
+        self.ring.deinit(self.gpa);
         self.gpa.free(self.values);
         self.setResident(null);
         var it = self.caches.valueIterator();
@@ -73,23 +65,14 @@ pub const Metal = struct {
             self.gpa.destroy(cache.*);
         }
         self.caches.deinit(self.gpa);
+        self.fills.deinit(self.gpa);
         self.scratch.deinit();
         self.prompt.deinit();
         self.gpa.destroy(self);
     }
 
     pub fn setResident(self: *Metal, hook: ?mtl.ResidencySet.Follow) void {
-        if (self.follow) |f| {
-            mtl.resident.fields.apply(&self.scratch, f, false);
-            mtl.resident.fields.apply(&self.prompt, f, false);
-        }
-        self.follow = hook;
-        if (hook) |f| {
-            mtl.resident.fields.apply(&self.scratch, f, true);
-            mtl.resident.fields.apply(&self.prompt, f, true);
-        }
-        var it = self.caches.valueIterator();
-        while (it.next()) |cache| cache.*.setResident(hook);
+        mtl.lane_backend.setResident(&self.follow, &self.scratch, &self.prompt, &self.caches, hook);
     }
 
     pub fn createCache(self: *Metal, capacity: usize) !*st.Cache {
@@ -106,14 +89,14 @@ pub const Metal = struct {
     }
 
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
+        return .{ .ptr = self, .vtable = &.{ .prefill = prefill.whole, .prefill_step = prefill.one, .cancel_prefill = prefill.cancel, .reports_fill = true, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
     }
 
     fn cast(ptr: *anyopaque) *Metal {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn cacheOf(self: *Metal, stream: *lanes.Stream) !*st.Cache {
+    pub fn cacheOf(self: *Metal, stream: *lanes.Stream) !*st.Cache {
         return self.caches.get(stream) orelse error.UnknownLlamaStream;
     }
 
@@ -122,82 +105,37 @@ pub const Metal = struct {
     }
 
     /// The GPU draw's host twin: argmax, or tf_sample_full's keyed race at `position` (gpu_full), a mask's tokens only.
-    fn draw(self: *Metal, l: []const u16, sampling: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
-        const t = sampled(sampling) orelse { // gpu_rule's argmax: the first largest, masked tokens at -inf
-            var best: ?usize = null;
-            for (l, 0..) |w, id| {
-                if (mask.len > 0 and !lanes.grammar.allows(mask, id)) continue;
-                if (best == null or logit(w) > logit(l[best.?])) best = id;
-            }
-            return @intCast(best orelse 0);
-        };
-        for (l, self.values, 0..) |w, *v, id| {
-            v.* = logit(w);
-            if (mask.len > 0 and !lanes.grammar.allows(mask, id)) v.* = -std.math.inf(f32);
-        }
-        return gpu_full.sample(self.gpa, self.values, t, @intCast(position), null);
-    }
+    const sampled = gpu_full.activeSampling;
 
-    fn sampled(sampling: ?lanes.Sampling) ?lanes.Sampling {
-        const t = sampling orelse return null;
-        return if (t.temperature > 0) t else null;
+    fn draw(self: *Metal, l: []const u16, sampling: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
+        return gpu_full.sampleHost(u16, self.gpa, l, self.values, sampling, position, mask);
     }
 
     /// `n` consecutive token slots, never wrapping the ring.
     fn take(self: *Metal, n: usize) u64 {
-        if (self.next % ring + n > ring) self.next += ring - self.next % ring;
-        const h = self.next;
-        self.next += n;
-        return h;
+        return self.ring.take(n);
     }
 
     fn slotOf(self: *Metal, h: u64) fwd.B {
-        return .{ .buf = self.tokens, .off = @intCast(h % ring * 4) };
-    }
-
-    /// Wait for the oldest step in flight.
-    fn land(self: *Metal) !void {
-        const f = self.flights.orderedRemove(0);
-        defer f.cb.release();
-        f.cb.wait();
-        if (f.cb.failure()) |msg| {
-            std.log.err("llama step: {s}", .{msg});
-            return error.GpuFailed;
-        }
-        self.landed = @max(self.landed, f.end);
+        return self.ring.slot(fwd.B, h);
     }
 
     /// Every step in flight landed: before the host reads caches or logits, or the GPU runs anything else.
     pub fn drain(self: *Metal) !void {
-        while (self.flights.items.len > 0) try self.land();
+        try self.ring.drain("llama step");
     }
 
-    /// Run `ids` at the cache's end in prompt chunks; a stream's pass stops at its chunk starts and reuse marks.
-    fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
-        const base = cache.len;
-        var at: usize = 0;
-        while (at < ids.len) {
-            var end = @min(ids.len, at + st.prompt_rows);
-            if (stream) |sm| {
-                try checkCancelled(sm, cache.len);
-                for (sm.chunks) |x| if (x > base + at and x < base + end) {
-                    end = x - base;
-                };
-                for (sm.reuse.marks) |x| if (x > base + at and x < base + end) {
-                    end = x - base;
-                };
-            }
-            const s = if (end - at > st.batch_rows) &self.prompt else &self.scratch;
-            try fwd.run(self.model, s, cache, ids[at..end], .{});
-            cache.len += end - at;
-            if (stream) |sm| lanes.prefill_widths.completed(self.gpa, sm, end - at);
-            at = end;
-            if (stream) |sm| if (std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(cache.len)) != null) if (sm.reuse.hook) |k| k.at(k.ptr, sm, @intCast(cache.len));
-        }
+    pub fn promptRows(self: *const Metal) usize {
+        return st.promptRows(&self.model.config);
     }
 
-    fn prefillFn(ptr: *anyopaque, stream: *lanes.Stream) !void {
-        const self = cast(ptr);
+    pub fn promptChunk(self: *Metal, cache: *st.Cache, ids: []const u32, last: bool) !void {
+        const scratch = if (ids.len > st.batch_rows) &self.prompt else &self.scratch;
+        try fwd.runPrompt(self.model, scratch, cache, ids, last);
+    }
+
+    /// Admit and restore once, before either a whole prompt pass or its first step.
+    pub fn opening(self: *Metal, stream: *lanes.Stream) !*st.Cache {
         try self.drain();
         const ids = stream.prompt();
         if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidLlamaPrompt;
@@ -234,7 +172,7 @@ pub const Metal = struct {
         };
         const admit: Admit = .{ .m = self, .stream = stream, .capacity = capacity, .ids = ids };
         budget.admitStream(&self.ledger, need, &admit) catch |err| {
-            if (err == error.LaneMemory) std.log.warn("llama: a {d}-token stream needs {d:.1} GiB of caches; {d:.1} of {d:.1} GiB are held", .{ capacity, gib(need + admit.growth()), gib(self.ledger.held), gib(self.ledger.limit) });
+            if (err == error.LaneMemory) std.log.warn("llama: a {d}-token stream needs {d:.1} GiB of caches; {d:.1} of {d:.1} GiB are held", .{ capacity, mtl.lane_backend.gib(need + admit.growth()), mtl.lane_backend.gib(self.ledger.held), mtl.lane_backend.gib(self.ledger.limit) });
             return err; // LaneMemory: the lane host queues the stream until another finishes, or fails it alone
         };
         errdefer { // as releaseFn: the bytes back and the prompt cache's room fitted to them (admission trimmed it)
@@ -256,16 +194,19 @@ pub const Metal = struct {
             } else stream.reuse_failed = true;
             if (stream.reuse_failed) try lanes.memory_restore.refuseFallback(stream); // never a placeholder row as text
         }
-        try self.feed(cache, ids[cache.len..], stream);
+        stream.fill_at.store(@intCast(cache.len), .monotonic);
+        return cache;
     }
 
     /// A prompt chunk and a decode window once: the first request skips the GPU's first touch.
     pub fn warm(self: *Metal) !void {
-        var cache = try st.Cache.init(self.model.device, &self.model.config, st.prompt_rows + st.window_rows);
+        const chunk = st.promptRows(&self.model.config);
+        var cache = try st.Cache.init(self.model.device, &self.model.config, chunk + st.window_rows);
         defer cache.deinit();
         var ids: [st.prompt_rows]u32 = undefined;
         for (&ids, 0..) |*t, i| t.* = @intCast((1000 + i * 37) % self.model.config.vocab);
-        try self.feed(&cache, &ids, null);
+        try self.promptChunk(&cache, ids[0..chunk], true);
+        cache.len += chunk;
         try fwd.run(self.model, &self.scratch, &cache, ids[0..st.window_rows], .{ .all = true });
     }
 
@@ -282,9 +223,7 @@ pub const Metal = struct {
         try self.drain();
         const cache = try self.cacheOf(stream);
         if (position != cache.len) return error.InvalidLlamaPosition;
-        const h = self.take(1);
-        self.tokens.slice(u32, ring)[h % ring] = try self.draw(self.logits(cache), stream.sampling, position, mask);
-        return h;
+        return self.ring.putNext(try self.draw(self.logits(cache), stream.sampling, position, mask));
     }
 
     /// A step behind those in flight: its token from the ring or the host, the next drawn into a slot; read() lands it.
@@ -296,20 +235,14 @@ pub const Metal = struct {
             .handle => |h| h,
             .value => |v| blk: {
                 if (v >= self.model.config.vocab) return error.InvalidLlamaToken;
-                const h = self.take(1);
-                self.tokens.slice(u32, ring)[h % ring] = v;
-                break :blk h;
+                break :blk self.ring.putNext(v);
             },
         };
         const out = self.take(1);
         const how: @FieldType(fwd.Draw, "how") = if (sampled(stream.sampling)) |t| .{ .sampled = .{ .sampling = t, .position = position } } else .greedy;
         var cb: mtl.CommandBuffer = undefined;
         try fwd.run(self.model, &self.scratch, cache, &.{0}, .{ .ids = self.slotOf(in), .draw = .{ .how = how, .out = self.slotOf(out) }, .flight = &cb });
-        self.flights.append(self.gpa, .{ .end = out + 1, .cb = cb }) catch |err| {
-            cb.wait();
-            cb.release();
-            return err;
-        };
+        try self.ring.push(self.gpa, out + 1, cb);
         cache.len += 1;
         return out;
     }
@@ -318,14 +251,13 @@ pub const Metal = struct {
         const self = cast(ptr);
         try self.drain();
         const l = self.logits(try self.cacheOf(stream));
-        return row(l, @intCast(argmax(l)), stream.logprobs orelse 0);
+        return row(l, @intCast(mtl.lane_backend.argmaxBf16(l)), stream.logprobs orelse 0);
     }
 
     /// A slot's token, once the step that writes it has landed (host-fed slots are written at once).
     fn readFn(ptr: *anyopaque, handle: u64) !u32 {
         const self = cast(ptr);
-        while (handle >= self.landed and self.flights.items.len > 0) try self.land();
-        const token = self.tokens.slice(u32, ring)[handle % ring];
+        const token = try self.ring.read("llama step", handle);
         if (token >= self.model.config.vocab) return error.InvalidLlamaToken;
         return token;
     }
@@ -393,6 +325,12 @@ pub const Metal = struct {
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {
         const self = cast(ptr);
         self.drain() catch |err| std.log.err("llama: a step in flight failed at release: {s}", .{@errorName(err)});
+        self.drop(stream);
+    }
+
+    /// A failed pass or a released stream returns its fill, cache and budget exactly once.
+    pub fn drop(self: *Metal, stream: *lanes.Stream) void {
+        _ = self.fills.remove(stream);
         if (self.caches.fetchRemove(stream)) |entry| {
             self.ledger.give(st.cacheBytes(&self.model.config, entry.value.capacity));
             entry.value.deinit();
@@ -428,54 +366,11 @@ pub const Metal = struct {
     }
 };
 
-fn gib(bytes: u64) f64 {
-    return @as(f64, @floatFromInt(bytes)) / (1 << 30);
-}
-
-fn logit(word: u16) f32 {
-    return @bitCast(@as(u32, word) << 16);
-}
-
-fn argmax(l: []const u16) usize {
-    var best: usize = 0;
-    for (l, 0..) |w, i| if (logit(w) > logit(l[best])) {
-        best = i;
+test "llama prefill: Metal exposes stepped admission and completed progress" {
+    const stepped = comptime blk: {
+        var metal: Metal = undefined;
+        const b = metal.backend();
+        break :blk b.vtable.prefill_step != null and b.vtable.cancel_prefill != null and b.vtable.reports_fill and !b.chunk_invariant;
     };
-    return best;
-}
-
-fn checkCancelled(s: *lanes.Stream, at: usize) error{Cancelled}!void {
-    if (!s.isCancelled()) return;
-    s.keepInterruptedPrefill(@intCast(at));
-    return error.Cancelled;
-}
-
-test "llama prefill: cancellation keeps a restored pass's last completed chunk" {
-    const Observer = struct {
-        cancelled: bool = false,
-        marked: usize = 0,
-        interrupted: ?u32 = null,
-        fn cancel(ptr: *anyopaque) bool {
-            return @as(*@This(), @ptrCast(@alignCast(ptr))).cancelled;
-        }
-        fn mark(ptr: *anyopaque, _: *lanes.Stream, _: u32) void {
-            @as(*@This(), @ptrCast(@alignCast(ptr))).marked += 1;
-        }
-        fn interrupt(ptr: *anyopaque, _: *lanes.Stream, at: u32) void {
-            @as(*@This(), @ptrCast(@alignCast(ptr))).interrupted = at;
-        }
-    };
-    var observer: Observer = .{};
-    const ids: [2 * st.prompt_rows + 17]u32 = @splat(3);
-    var stream = try lanes.Stream.init(std.testing.allocator, .{ .id = "cancel", .prompt = &ids, .max_new = 4, .drafts = false, .cancel_check = .{ .ptr = &observer, .check = Observer.cancel }, .reuse = .{ .hook = .{ .ptr = &observer, .at = Observer.mark, .interrupted = Observer.interrupt } } });
-    defer stream.deinit(std.testing.allocator);
-    stream.cached = 64;
-    const at = 64 + st.prompt_rows;
-    try checkCancelled(&stream, at);
-    try std.testing.expectEqual(@as(usize, 0), observer.marked);
-    try std.testing.expectEqual(@as(?u32, null), observer.interrupted);
-    observer.cancelled = true;
-    try std.testing.expectError(error.Cancelled, checkCancelled(&stream, at));
-    try std.testing.expectEqual(@as(usize, 0), observer.marked);
-    try std.testing.expectEqual(@as(?u32, @intCast(at)), observer.interrupted);
+    try std.testing.expect(stepped);
 }

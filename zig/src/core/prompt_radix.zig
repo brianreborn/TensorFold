@@ -8,6 +8,7 @@ const make_mod = @import("prompt_radix_make.zig");
 const tail_mod = @import("prompt_radix_tail.zig");
 const evict_mod = @import("prompt_radix_evict.zig");
 const flush_mod = @import("prompt_radix_flush.zig");
+const fork_mod = @import("kv_fork/forks.zig");
 const sched = @import("prompt_radix_query.zig").Schedule(Query);
 const why = @import("lanes").paged_why;
 const Allocator = std.mem.Allocator;
@@ -24,6 +25,7 @@ pub const Found = tree_mod.Found;
 pub const Tail = tail_mod.Tail;
 pub const Groups = parts.Groups;
 pub const PageDisk = @import("prompt_page_disk.zig");
+pub const PageShared = @import("prompt_page_shared.zig");
 
 /// The rules of prompt_cache.zig, paged: `page` set; a planned store cuts and resumes only on `grid`, a multiple of it.
 pub const Rules = pc.Rules;
@@ -31,31 +33,7 @@ pub const Rules = pc.Rules;
 /// What the tree may hold: pages, and snapshots.
 pub const Limits = struct { pages: usize = 0, snaps: usize = 0 };
 
-/// An owner's pages as the store holds them: `T` has retain, release, holders, available and maybe hold (kv_pool.Pool).
-pub fn pagesOf(comptime T: type, owner: *T, bytes: u64) Pages {
-    const V = struct {
-        fn of(p: *anyopaque) *T {
-            return @ptrCast(@alignCast(p));
-        }
-        fn retain(p: *anyopaque, id: u32) void {
-            of(p).retain(id);
-        }
-        fn release(p: *anyopaque, id: u32) void {
-            of(p).release(id);
-        }
-        fn holders(p: *anyopaque, id: u32) u32 {
-            return of(p).holders(id);
-        }
-        fn available(p: *anyopaque) usize {
-            return of(p).available();
-        }
-        fn hold(p: *anyopaque, out: []u32) bool {
-            return of(p).hold(out);
-        }
-    };
-    const has_hold = @hasDecl(T, "hold");
-    return .{ .ptr = owner, .bytes = bytes, .vtable = &.{ .retain = V.retain, .release = V.release, .holders = V.holders, .available = V.available, .hold = if (has_hold) V.hold else null } };
-}
+pub const pagesOf = @import("prompt_radix_pages.zig").pagesOf;
 
 /// An image's exact identity: its position, rows, patch grid and content hash.
 pub const Identity = @import("cache_images.zig").Identity;
@@ -121,6 +99,7 @@ pub const Store = struct {
     pub const WhySchedule = sched;
     tree: Tree,
     disk: ?*@import("prompt_page_disk.zig").Tier = null,
+    shm: ?*PageShared.Tier = null, // cuts shared with other processes
     rules: Rules,
     limits: Limits = .{},
     /// The tokens of recently planned shared cuts, hashed (at most SHARED_KEYS).
@@ -133,6 +112,9 @@ pub const Store = struct {
     page_only: bool = false,
     /// Checkpoints inside a page (C4): any row on the request's schedule, the partial page a held copy.
     tails: bool = false,
+    snapshot_tails: bool = false,
+    /// The named pins on its states (kv_fork/forks.zig); none until the store's owner gives them room.
+    forks: fork_mod.Forks = .{},
 
     const SHARED_KEYS = 64;
 
@@ -150,13 +132,16 @@ pub const Store = struct {
         for (groups.parts) |spec| if (spec.make == .retained and spec.rows == 0) return error.RetainedRows;
         if (groups.tails and hooks == null) return error.TailsNeedHooks; // copy_rows
         if (groups.tails and pages.vtable.hold == null) return error.TailsNeedHold;
+        if (groups.snapshot_tails and (!groups.legacy or groups.parts.len > 0 or groups.tails or groups.prefixCount() != 1))
+            return error.SnapshotTailGroups;
         return .{
             .tree = try Tree.init(gpa, family, pages, rules.page, rules.lookahead, groups.prefixCount()),
-            .rules = rules,
+            .rules = @import("prompt_message_starts.zig").configured(rules),
             .decl = .{ .specs = groups.parts, .hooks = hooks },
             .legacy = groups.legacy,
             .page_only = groups.none(),
-            .tails = groups.tails,
+            .tails = groups.tails or groups.snapshot_tails,
+            .snapshot_tails = groups.snapshot_tails,
         };
     }
 
@@ -174,7 +159,7 @@ pub const Store = struct {
 
     /// Ids a tail at `at` adds: one held copy a prefix group.
     fn tailIds(s: *const Store, at: u32) usize {
-        return if (s.addsTail(at)) s.per() else 0;
+        return if (s.addsTail(at) and !s.snapshot_tails) s.per() else 0;
     }
 
     /// Copy and copy_rows number the prefix groups after the parts.
@@ -188,7 +173,7 @@ pub const Store = struct {
     }
 
     /// What the tree matches of `q`: its first `len` words, its images, and its namespace and frame.
-    fn keyOf(q: Query, len: usize) Key {
+    pub fn keyOf(q: Query, len: usize) Key {
         return .{ .tokens = q.key[0..len], .images = q.images, .ns = .{ .namespace = q.namespace, .frame = q.frame, .salt = q.salt } };
     }
 
@@ -200,18 +185,21 @@ pub const Store = struct {
     }
 
     /// Tokens a resume leaves past its state: the lookahead it read, and at least one to prefill.
-    fn past(s: *const Store) u32 {
+    pub fn past(s: *const Store) u32 {
         return @max(1, s.rules.lookahead);
     }
 
     pub fn deinit(s: *Store) void {
         if (s.disk) |d| d.close();
+        if (s.shm) |x| x.close();
+        fork_mod.deinit(s);
         s.shared_keys.deinit(s.tree.gpa);
         s.tree.deinit();
     }
 
     /// Flushes (prompt_radix_flush.zig): `clear` drops every state, `flush` keeps the newest, `canFlush` asks first.
     pub const clear = flush_mod.clear;
+    pub const forgetPrefix = @import("prompt_radix_forget.zig").forget;
     pub const canFlush = flush_mod.canFlush;
     pub const flush = flush_mod.flush;
 
@@ -263,6 +251,7 @@ pub const Store = struct {
             note("a key of {d} words for a prompt of {d}: nothing reused or kept", .{ q.key.len, q.prompt_len });
             return .{ .marks = try a.alloc(u32, 0) };
         }
+        if (s.shm) |x| if (!x.external_restore) x.restore(q);
         if (s.disk) |d| if (!d.external_restore) d.restore(q);
         if (s.page_only) return s.beginPages(a, q, history_len, shared, adopt);
         const found = s.find(q);
@@ -366,6 +355,7 @@ pub const Store = struct {
     pub fn resumed(s: *Store, f: Found, prompt: []const u32, ok: bool) void {
         if (!ok) {
             s.tree.counts.failed += 1;
+            fork_mod.lose(s, f.node);
             return s.tree.evictAtReason(f, .expired);
         }
         const e = f.entry();
@@ -406,6 +396,7 @@ pub const Store = struct {
         const f = s.find(cut) orelse return;
         if (f.at() != at) return;
         s.tree.counts.failed += 1;
+        fork_mod.lose(s, f.node);
         s.tree.evictAtReason(f, .expired);
     }
 
@@ -486,7 +477,8 @@ pub const Store = struct {
         const np = at / s.rules.page; // whole logical pages below `at`
         const r = at % s.rules.page; // rows past them: a tail's (usable refuses them without tails)
         const whole = np * s.per();
-        if (!s.on() or !sched.keyed(q) or !sched.usable(s.cuts(), q, at) or at + s.rules.lookahead > prompt.len or mine.len != whole + @intFromBool(r > 0) * s.per() or path.len != whole) return .{ .held = false, .shared = 0 };
+        const extra = @intFromBool(r > 0 and !s.snapshot_tails) * s.per();
+        if (!s.on() or !sched.keyed(q) or !sched.usable(s.cuts(), q, at) or at + s.rules.lookahead > prompt.len or mine.len != whole + extra or path.len != whole) return .{ .held = false, .shared = 0 };
         if (at + s.rules.lookahead > (q.prefilled orelse q.prompt_len)) { // only prefilled rows: decoded ones need decode spans
             note("kept nothing at {d} tokens: past the {d} rows this pass prefills", .{ at, q.prefilled orelse q.prompt_len });
             return .{ .held = false, .shared = 0 };
@@ -522,6 +514,7 @@ pub const Store = struct {
         const node = t.insert(keyOf(q, tokens.len), mine[0..whole], path) catch |err| return s.fail(at, err, 0);
         if (!entry_kept) {
             if (s.disk) |d| d.kept(q, node);
+            if (s.shm) |x| x.kept(q, node);
             t.counts.kept += 1;
             return .{ .held = r == 0, .shared = whole };
         }
@@ -529,7 +522,10 @@ pub const Store = struct {
         defer node.pins -= 1;
         if (tailed) node.tails.ensureUnusedCapacity(t.gpa, 1) catch |err| return s.fail(at, err, whole);
         // the path stays whatever follows; the entry is published only whole
-        const tl: ?Tail = if (tailed) tail_mod.make(t, s.decl.hooks.?, owner, s.prefixGroup(), full, node.end, r, mine[whole..]) catch |err| return s.fail(at, err, whole) else null;
+        const tl: ?Tail = if (!tailed) null else if (s.snapshot_tails)
+            tail_mod.identity(t, full, node.end, r) catch |err| return s.fail(at, err, whole)
+        else
+            tail_mod.make(t, s.decl.hooks.?, owner, s.prefixGroup(), full, node.end, r, mine[whole..]) catch |err| return s.fail(at, err, whole);
         const made = s.decl.make(t, owner, at, retained) catch |err| {
             if (tl) |x| tail_mod.free(t, x);
             return s.fail(at, err, whole);
@@ -551,6 +547,7 @@ pub const Store = struct {
         if (tailed) node.tails.appendAssumeCapacity(e) else node.entry = e;
         t.snaps += 1;
         if (!tailed) if (s.disk) |d| d.kept(q, node);
+        if (!tailed) if (s.shm) |x| x.kept(q, node);
         t.counts.kept += 1;
         return .{ .held = true, .shared = whole };
     }
@@ -572,6 +569,7 @@ pub const Store = struct {
     pub fn reclaim(s: *Store, want: usize) bool {
         const pages = s.tree.pages;
         if (pages.vtable.available(pages.ptr) < want) if (s.disk) |d| d.pressure();
+        if (pages.vtable.available(pages.ptr) < want) if (s.shm) |x| x.pressure();
         // parts and tails first: their path may be in use
         if (s.decl.specs.len > 0 or s.tails) while (pages.vtable.available(pages.ptr) < want) {
             s.tree.evictAt(evict_mod.partVictim(&s.tree) orelse break);

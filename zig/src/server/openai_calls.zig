@@ -1,4 +1,4 @@
-//! Finished calls from native parsers or the shared markup parser, under the request's tool policy, with their ids.
+//! Finished calls from native or shared markup parsers, under the request's tool policy, with their ids.
 const std = @import("std");
 const json = @import("json");
 const chat = @import("chat.zig");
@@ -10,6 +10,10 @@ const Allocator = std.mem.Allocator;
 const Value = json.Value;
 
 pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+    if (reply.incremental_tools) {
+        if (reply.incremental_complete > 0) reply.finish_reason = finished(reply.finish_reason);
+        return null;
+    }
     const tools = r.plan.input.tools;
     if (tools.len == 0) return null;
     if (reply.native_tool_format) {
@@ -18,19 +22,34 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
         reply.content = try r.plan.policy.parsedContent(r.a, reply.content);
         if (!reply.native_cut_calls) reply.finish_reason = finished(reply.finish_reason);
         reply.tool_calls_streamed = false;
-        const kept = if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls;
+        const kept = try withoutCut(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls, reply.native_cut_call);
         try complete(r, reply, kept, reply.native_cut_call);
-        return if (@import("chat_inkling2.zig").enabled(r.srv)) try numbered(r, kept) else kept;
+        if (kept.len == 0) return null;
+        const returned = if (@import("chat_inkling2.zig").enabled(r.srv)) try numbered(r, kept) else kept;
+        return @import("tool_loop_guard.zig").filter(r, reply, returned, reply.native_cut_call);
     }
-    const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
+    const pass_unoffered = r.srv.config.pass_unoffered_tools;
+    const parsed = try tool_parse.parseWithOptions(r.a, reply.content, tools, r.plan.policy.maxCalls(), .{ .pass_unoffered = pass_unoffered });
+    for (parsed.resolved_aliases) |alias| {
+        log.line("info: resolved tool call name '{s}' -> '{s}'", .{ alias.written, alias.offered });
+    }
+    if (parsed.passed_unoffered > 0) {
+        const names = try std.mem.join(r.a, ", ", parsed.passed_unoffered_names);
+        log.line("warning: passed through {d} unoffered tool call(s) to client ([{s}])", .{ parsed.passed_unoffered, names });
+    }
     if (parsed.rejected_envelopes > 0) {
-        log.line("warning: kept {d} malformed or unoffered tool envelopes as content", .{parsed.rejected_envelopes});
+        if (parsed.unoffered_names.len > 0) {
+            const names = try std.mem.join(r.a, ", ", parsed.unoffered_names);
+            log.line("warning: kept {d} tool envelopes as content (unoffered={d} [{s}], malformed={d})", .{ parsed.rejected_envelopes, parsed.kept_unoffered, names, parsed.kept_malformed });
+        } else {
+            log.line("warning: kept {d} tool envelopes as content (unoffered={d}, malformed={d})", .{ parsed.rejected_envelopes, parsed.kept_unoffered, parsed.kept_malformed });
+        }
         r.srv.metrics.keptToolCalls(r.srv.io, parsed.kept_unoffered, parsed.kept_malformed);
         if (reply.runtime == .object) try reply.runtime.object.put(r.a, "kept_tool_calls", try keptBlock(r.a, parsed));
     }
-    // max_tokens cut a call the stream had begun: the whole reply returns it cut too, as the stream did (#1238)
-    const cut = if (!r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCalls(r.a, reply.content, tools) else null;
-    if (cut != null) reply.content = try tool_stream.cutProse(r.a, reply.content, tools);
+    // max_tokens cut a call the stream had begun: the whole reply returns it cut too (#1238), but see ``withoutCut``
+    const cut = if (!r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCallsWithOptions(r.a, reply.content, tools, pass_unoffered) else null;
+    if (cut != null) reply.content = try tool_stream.cutProseWithOptions(r.a, reply.content, tools, pass_unoffered);
     const found = cut orelse parsed.calls;
     const cut_call: ?*json.Object = if (cut) |list| if (list.len > 0) list[list.len - 1].object else null else null;
     const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse {
@@ -38,21 +57,32 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
         return null;
     };
     if (cut != null) {
-        const returned = try numbered(r, calls);
-        try complete(r, reply, returned, cut_call);
-        return returned;
+        const whole = try withoutCut(r, calls, cut_call);
+        try complete(r, reply, whole, cut_call);
+        if (whole.len == 0) return null;
+        const returned = try numbered(r, whole);
+        return @import("tool_loop_guard.zig").filter(r, reply, returned, cut_call);
     }
     reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
     reply.finish_reason = finished(reply.finish_reason);
     if (r.plan.policy.single) reply.tool_calls_streamed = false;
     const returned = try numbered(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls);
     try complete(r, reply, returned, null);
-    return returned;
+    return @import("tool_loop_guard.zig").filter(r, reply, returned, null);
 }
 
 /// Calls in a reply that ended on its own finish tool_calls; any other end (length, deadline, cancel, loop) stays.
 pub fn finished(reason: []const u8) []const u8 {
     return if (std.mem.eql(u8, reason, "stop")) "tool_calls" else reason;
+}
+
+/// The calls less the cut (last) one when its arguments do not parse, for chat/completions' whole reply alone.
+fn withoutCut(r: anytype, calls: []Value, cut: ?*json.Object) Allocator.Error![]Value {
+    const c = cut orelse return calls;
+    // a stream keeps its calls: deltas sent, or (native formats, tool_calls_streamed false) sent at its end from here
+    if (!r.withhold_cut_call or r.plan.stream or calls.len == 0 or calls[calls.len - 1] != .object or calls[calls.len - 1].object != c) return calls;
+    const args = if (calls[calls.len - 1].get("function")) |f| f.strField("arguments") orelse "" else "";
+    return if (try std.json.validate(r.a, args)) calls else calls[0 .. calls.len - 1];
 }
 
 /// A capped reply's complete call indices; object identity preserves the cut position after Cortheon filtering.
@@ -71,6 +101,7 @@ fn numbered(r: anytype, calls: []Value) Allocator.Error![]Value {
 
 /// A streamed call's opening delta takes the id ``attach`` gives the call at its index, so both replies agree.
 pub fn streamed(r: anytype, delta: Value) Allocator.Error!void {
+    if (@hasField(@TypeOf(r.plan.input), "fields")) @import("tool_loop_guard.zig").holdDelta(r.plan.input.fields, delta);
     const list = delta.get("tool_calls") orelse return;
     if (list != .array) return;
     for (list.array) |one| {

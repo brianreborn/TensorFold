@@ -8,13 +8,15 @@ pub const Inst3Mul: u32 = 89226354;
 pub const Inst3Add: u32 = 64248484;
 pub const McgMul: u32 = 0xCBAC1FED;
 pub const Mul1Mul: u32 = 0x83DCD12D;
+pub const Mul24Mul: u32 = 0x00DCD12D;
+pub const Mul24GridStep: f64 = 4.0 * 887.0 / 131072.0;
 pub const Mask: u32 = 0x8FFF8FFF;
 pub const Flip: u32 = 0x3B603B60;
 pub const Mul1ScaleBits: u16 = 0x1EEE; // fp16 bit pattern
 pub const Mul1BiasBits: u16 = 0xC931; // fp16 bit pattern
 pub const hadamard_dim = 128;
 
-/// Whole widths use twice the bit count; mul1 also admits odd half-bit units.
+/// Whole widths use twice the bit count; mul1 and mcg also admit odd half-bit units (layout ignores codebook).
 pub const Width = struct {
     halves: u16,
 
@@ -49,6 +51,58 @@ pub fn codebookValue(codebook: Codebook, state: u16) f16 {
     const lo: f64 = fp16(@intCast(masked & 0xFFFF));
     const hi: f64 = fp16(@intCast(masked >> 16));
     return @floatCast(lo + hi); // the float64 sum is exact: one fp16 rounding
+}
+
+pub const mul1_lut_moduli = [8]u32{ 256, 255, 253, 251, 247, 241, 239, 233 };
+
+/// The mul1 byte-sum grid index in [0, 1020] for a 16-bit trellis state.
+pub fn mul1Sum(state: u16) u16 {
+    const x: u32 = @truncate(@as(u64, state) * Mul1Mul);
+    const bs = (x & 0x00FF00FF) + ((x >> 8) & 0x00FF00FF);
+    return @intCast((bs *% 0x00010001) >> 16);
+}
+
+/// Exact mul1 fp16 weight from the grid sum: one f64 fused multiply-add, one f16 rounding.
+pub fn mul1WeightF16(sum: u16) f16 {
+    const hs: f16 = @bitCast(@as(u16, 0x6400 + sum));
+    return @floatCast(@mulAdd(f64, @floatCast(hs), fp16(Mul1ScaleBits), fp16(Mul1BiasBits)));
+}
+
+/// Every mul1 fp16 weight is an exact multiple of 2^-17; this is its exact integer grid coordinate.
+pub fn mul1WeightInt(sum: u16) i32 {
+    const w = mul1WeightF16(sum);
+    return @intFromFloat(@round(@as(f64, @floatCast(w)) * 131072.0));
+}
+
+/// Centered Ozaki residue in [-m/2, (m-1)/2] for even m and [-m/2+1, m/2-1] for odd m.
+pub fn centeredResidue(x: i32, m: i32) i8 {
+    var r: i32 = @mod(x, m);
+    if (r >= @divTrunc(m + 1, 2)) r -= m;
+    return @intCast(r);
+}
+
+/// Build the constant 8 KiB mul1 S-plane LUT (int8 [s][sum]) and 8 KiB packed u64 LUT.
+pub fn buildMul1Luts(out_s: *[8 * 1024]i8, out_packed: *[1024]u64) void {
+    @memset(out_s, 0);
+    @memset(out_packed, 0);
+    var sum: u16 = 0;
+    while (sum <= 1020) : (sum += 1) {
+        const wi = mul1WeightInt(sum);
+        var pack: u64 = 0;
+        for (0..8) |s| {
+            const r = centeredResidue(wi, @intCast(mul1_lut_moduli[s]));
+            out_s[s * 1024 + sum] = r;
+            pack |= @as(u64, @as(u8, @bitCast(r))) << @as(u6, @intCast(8 * s));
+        }
+        out_packed[sum] = pack;
+    }
+}
+
+/// Build the exact 4 KiB mul1 integer weight LUT (w = w_int * 2^-17 for s in [0, 1020]).
+pub fn buildMul1WeightInt(out_w: *[1024]i32) void {
+    @memset(out_w, 0);
+    var sum: u16 = 0;
+    while (sum <= 1020) : (sum += 1) out_w[sum] = mul1WeightInt(sum);
 }
 
 /// E(p) for p = 0..255: where value p's 16-bit window ends in the tile's bitstream (exclusive).
@@ -98,6 +152,44 @@ pub fn tilePlacement(placement: *[256]Placement) void {
             .row = @intCast(2 * (lane % 4) + (j & 1) + 8 * ((j >> 1) & 1)),
             .col = @intCast(lane / 4 + 8 * (j >> 2)),
         };
+    }
+}
+
+/// EXL3-INT8 (mul24 = 0x00DCD12D) signed int8 codebook value: q = (bytesum(s * 0x00DCD12D) - 509) >> 2.
+pub fn mul24Int8(state: u16) i8 {
+    const x: u32 = @as(u32, state) *% Mul24Mul;
+    const b: i32 = @intCast((x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + ((x >> 24) & 255));
+    return @intCast(@divFloor(b - 509, 4));
+}
+
+/// EXL3-INT8 (mul24) tile placement: lane = p / 8, j = p % 8 -> row = 8 * (lane / 16) + j, col = lane % 16.
+pub fn tilePlacementMul24(placement: *[256]Placement) void {
+    for (0..256) |p| {
+        const lane = p / 8;
+        const j = p % 8;
+        placement[p] = .{
+            .row = @intCast(8 * (lane >> 4) + j),
+            .col = @intCast(lane & 15),
+        };
+    }
+}
+
+/// W_q [K, N] fp16 in the rotated domain for EXL3-INT8 (mul24 = 0x00DCD12D, RDNA4 WMMA B-fragment layout).
+pub fn unpackMul24(w: Width, trellis: []const i16, tiles_k: usize, tiles_n: usize, out: []f16) void {
+    var placement: [256]Placement = undefined;
+    tilePlacementMul24(&placement);
+    const n = tiles_n * 16;
+    const words = w.tileWords();
+    for (0..tiles_k) |tk| {
+        for (0..tiles_n) |tn| {
+            const tile = trellis[(tk * tiles_n + tn) * words ..][0..words];
+            var states: [256]u32 = undefined;
+            tileStates(w, tile, &states);
+            for (0..256) |p| {
+                const q: f64 = @floatFromInt(mul24Int8(@intCast(states[p])));
+                out[(tk * 16 + placement[p].row) * n + tn * 16 + placement[p].col] = @floatCast(q * Mul24GridStep);
+            }
+        }
     }
 }
 
@@ -335,4 +427,91 @@ test "a real mcg 8.00 bpw block unpacks and dequantizes to the oracle's values" 
         max_mag = @max(max_mag, @abs(want));
     }
     try std.testing.expect(max_diff <= 1e-9 * (1.0 + max_mag));
+}
+
+test "mul24Int8 matches exact floor-shift formula across all 65536 states" {
+    try std.testing.expectEqual(@as(i8, -128), mul24Int8(0));
+    try std.testing.expectEqual(@as(i8, -9), mul24Int8(1));
+    var min_q: i8 = 127;
+    var max_q: i8 = -128;
+    for (0..65536) |s| {
+        const q = mul24Int8(@intCast(s));
+        const x: u32 = @as(u32, @intCast(s)) *% Mul24Mul;
+        const bsum: i32 = @intCast((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF));
+        const want: i8 = @intCast((bsum - 509) >> 2);
+        try std.testing.expectEqual(want, q);
+        if (q < min_q) min_q = q;
+        if (q > max_q) max_q = q;
+    }
+    try std.testing.expectEqual(@as(i8, -128), min_q);
+    try std.testing.expect(max_q > 100);
+}
+
+test "tilePlacementMul24 is a bijection onto 16x16 matching WMMA B-fragment layout" {
+    var placement: [256]Placement = undefined;
+    tilePlacementMul24(&placement);
+    var seen: [256]bool = @splat(false);
+    for (placement, 0..) |pl, p| {
+        try std.testing.expect(pl.row < 16 and pl.col < 16);
+        const idx = @as(usize, pl.row) * 16 + pl.col;
+        try std.testing.expect(!seen[idx]);
+        seen[idx] = true;
+        const lane = p / 8;
+        const j = p % 8;
+        try std.testing.expectEqual(@as(u8, @intCast(8 * (lane / 16) + j)), pl.row);
+        try std.testing.expectEqual(@as(u8, @intCast(lane % 16)), pl.col);
+    }
+    for (seen) |v| try std.testing.expect(v);
+}
+
+test "unpackMul24 decodes rectangular K=4 and K=6 trellises bit-for-bit" {
+    const gpa = std.testing.allocator;
+    const tiles_k: usize = 2;
+    const tiles_n: usize = 3;
+    const k = tiles_k * 16;
+    const n = tiles_n * 16;
+    var placement: [256]Placement = undefined;
+    tilePlacementMul24(&placement);
+    for ([_]u16{ 8, 12 }) |halves| {
+        const w: Width = .{ .halves = halves };
+        const words = w.tileWords();
+        const trellis = try gpa.alloc(i16, tiles_k * tiles_n * words);
+        defer gpa.free(trellis);
+        for (trellis, 0..) |*word, i| {
+            const u: u16 = @truncate((i *% 2654435761) ^ (i >> 3) ^ 0xA55A);
+            word.* = @bitCast(u);
+        }
+        const out = try gpa.alloc(f16, k * n);
+        defer gpa.free(out);
+        unpackMul24(w, trellis, tiles_k, tiles_n, out);
+        for (0..tiles_k) |tk| {
+            for (0..tiles_n) |tn| {
+                const tile = trellis[(tk * tiles_n + tn) * words ..][0..words];
+                var states: [256]u32 = undefined;
+                tileStates(w, tile, &states);
+                for (0..256) |p| {
+                    const q: f64 = @floatFromInt(mul24Int8(@intCast(states[p])));
+                    const want: f16 = @floatCast(q * Mul24GridStep);
+                    const got = out[(tk * 16 + placement[p].row) * n + tn * 16 + placement[p].col];
+                    try std.testing.expectEqual(@as(u16, @bitCast(want)), @as(u16, @bitCast(got)));
+                }
+            }
+        }
+    }
+}
+
+test "mul1WeightInt matches mul1WeightF16 * 2^17 exactly for all 1021 grid sums" {
+    var w_int: [1024]i32 = undefined;
+    buildMul1WeightInt(&w_int);
+    var max_abs: i32 = 0;
+    for (0..1021) |s| {
+        const wi = mul1WeightInt(@intCast(s));
+        try std.testing.expectEqual(wi, w_int[s]);
+        max_abs = @max(max_abs, @as(i32, @intCast(@abs(wi))));
+        const lhs = @as(f64, @floatFromInt(wi)) * std.math.ldexp(@as(f64, 1.0), -17);
+        const rhs: f64 = @floatCast(mul1WeightF16(@intCast(s)));
+        try std.testing.expectEqual(rhs, lhs);
+    }
+    try std.testing.expect(max_abs <= 452_608);
+    for (1021..1024) |s| try std.testing.expectEqual(@as(i32, 0), w_int[s]);
 }

@@ -10,10 +10,12 @@ const fwd = @import("forward.zig");
 const emit = @import("dspark_emit.zig");
 const iface = @import("draft/iface.zig");
 const dspark = @import("draft/dspark.zig");
+const headk4 = @import("draft/headk4.zig");
 const dsd = @import("dspark_dev.zig");
 const rows_mod = @import("dspark_rows.zig");
 const ph = @import("phases.zig");
 const gpu_device = @import("dspark_gpu_device.zig");
+const full_mk = @import("dspark_full_markov.zig");
 
 pub const Error = error{ Slots, NotAPrefix, NoWeight, CandidateWidth, BadCandidates };
 
@@ -26,6 +28,8 @@ pub const GpuPass = struct {
     /// the most rows an ingest takes at once (its buffers are planned for it)
     ingest_rows: u32,
     markov: dspark.Markov,
+    /// TF_DSV41_HEAD_K4=1: opt-in calibrated 4-bit Markov head replacing the host bf16 w1/w2 copies.
+    head4: ?headk4.Head = null,
     w1: []u16,
     w2: []u16,
     conf: ?[]f32,
@@ -48,6 +52,8 @@ pub const GpuPass = struct {
     hid: []f32,
     /// TF_DSV41_DRAFT_GRAPHS (dspark_dev.zig): candidates on the device, the pass graphed; null: the host step
     dev: ?*dsd.Dev = null,
+    /// TF_DSV41_DRAFT_FULL_MARKOV=1: opt-in full-vocabulary Markov chain before top-k selection (default off).
+    full_markov: full_mk.State = .{},
     /// the last eager pass's logits (a check pass compares the device candidates with the host's on them)
     last_logits: u64 = 0,
     last_v: usize = 0,
@@ -137,14 +143,19 @@ pub const GpuPass = struct {
         try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
         try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
         if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
+        if (try headK4Enabled()) try x.enableHeadK4(V, rank);
         x.pass_calls = try emit.emitPass(x.arena.allocator(), cfg, f.widths, f.opts, n);
         x.head = x.pass_calls.len;
         for (x.pass_calls, 0..) |c, i| if (std.mem.eql(u8, c.name, "glue.ds_out")) {
             x.head = i;
         };
         var publish_pick = false;
+        x.full_markov.enabled = try full_mk.fromEnv();
         const mode = try dsd.modeFromEnv();
-        if (mode != .host) {
+        if (x.full_markov.enabled) {
+            if (mode != .host and !quiet) std.log.scoped(.dsv41).warn("dspark full-markov: TF_DSV41_DRAFT_FULL_MARKOV=1 bypasses top-64 TF_DSV41_DRAFT_GRAPHS shortlist", .{});
+            if (!quiet) std.log.scoped(.dsv41).info("dspark full-markov: TF_DSV41_DRAFT_FULL_MARKOV=1 active (vocab={d}, rank={d}, world={d}, gpu_top1={})", .{ V, rank, world, r.kernels.others(r.stream).f.ds_markov_full != null });
+        } else if (mode != .host) {
             if (r.kernels.others(r.stream).f.ds_cands == null) {
                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
             } else {
@@ -190,8 +201,10 @@ pub const GpuPass = struct {
             if (x.stats.device_starts + x.stats.device_dropped > 0) std.log.scoped(.dsv41).info("draft graphs: {d} speculative passes started from the device pick, {d} unused", .{ x.stats.device_starts, x.stats.device_dropped });
             d.deinit();
         }
+        x.full_markov.deinit(gpa);
         if (x.send) |*b| b.free();
         if (x.gathered) |*b| b.free();
+        if (x.head4) |h| h.deinit(gpa);
         gpa.free(x.w1);
         gpa.free(x.w2);
         if (x.conf) |c| gpa.free(c);
@@ -202,6 +215,32 @@ pub const GpuPass = struct {
         gpa.free(x.hid);
         x.arena.deinit();
         gpa.destroy(x);
+    }
+
+    /// TF_DSV41_HEAD_K4 (default off): quantize host Markov tables to 4-bit HeadK4 at GpuPass startup.
+    pub fn headK4Enabled() !bool {
+        return @import("sys").environment.read(bool, "TF_DSV41_HEAD_K4", false);
+    }
+
+    /// Quantize fetched BF16 Markov tables into 4-bit HeadK4 in place and free the BF16 host copies.
+    pub fn enableHeadK4(x: *GpuPass, vocab: usize, rank: u32) !void {
+        if (x.head4 != null) return;
+        const bf16_bytes = (x.w1.len + x.w2.len) * @sizeOf(u16);
+        const h = (try headk4.build(x.gpa, .{ .on = true }, x.w1, x.w2, vocab, rank, x.conf, null)).?;
+        x.gpa.free(x.w1);
+        x.gpa.free(x.w2);
+        x.w1 = &.{};
+        x.w2 = &.{};
+        x.head4 = h;
+        x.markov = .{ .w1 = &.{}, .w2 = &.{}, .rank = rank, .conf = x.conf, .head4 = &x.head4.? };
+        if (!quiet) std.log.scoped(.dsv41).info(
+            "dspark headk4: TF_DSV41_HEAD_K4=1 quantized Markov head {d:.1} MiB -> {d:.1} MiB ({d:.1} MiB reclaimed)",
+            .{
+                @as(f64, @floatFromInt(bf16_bytes)) / (1 << 20),
+                @as(f64, @floatFromInt(h.bytes())) / (1 << 20),
+                @as(f64, @floatFromInt(bf16_bytes -| h.bytes())) / (1 << 20),
+            },
+        );
     }
 
     fn fetch(r: *run.Runner, name: []const u8, out: []u8) !void {
@@ -394,6 +433,9 @@ pub const GpuPass = struct {
         defer scratch.deinit();
         const tc = ph.start(x.f.phases, .@"draft.chain");
         defer tc.stop();
+        if (x.full_markov.enabled) {
+            return x.full_markov.finishSlot(x.gpa, scratch.allocator(), x.f, x.f.runner, x.markov, x.conf != null, 0, c, a.anchor, a.params, if (x.conf != null) x.hid else null, out[0].drafts, out[0].conf, out[0].cand, out[0].base);
+        }
         try dspark.chain(scratch.allocator(), x.markov, x.cand, x.cval, c, a.anchor, a.params, if (x.conf != null) x.hid else null, out[0].drafts, out[0].conf);
         // trees (lanes' siblings): the gathered candidates and base logits [block][world x k]
         if (out[0].cand) |cd| {

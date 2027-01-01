@@ -18,6 +18,7 @@ pub fn drainThread(h: *LaneHost) void {
     h.lock();
     h.closing.store(true, .release);
     h.wake.broadcast(h.io);
+    while (h.restoration.active) h.restoration.done.waitUncancelable(h.io, &h.mutex);
     h.unlock();
     if (h.thread) |t| t.join();
     h.thread = null;
@@ -30,9 +31,20 @@ pub fn ask(ctx: *anyopaque, a: *api.ImprintAsk) bool {
     defer h.unlock();
     const none = h.cache == null and h.disk.shared == null;
     if (a.op == .flush and h.cache == null) if (h.disk.shared) |s| if (!s.canFlush(a.retain)) return false;
-    if (h.closing.load(.acquire) or (a.op == .flush and none) or !h.disk.push(h.gpa, a)) return false; // no store: 501
+    if (h.closing.load(.acquire) or (a.op == .flush and none) or (a.op == .touch and h.cache == null) or !h.disk.push(h.gpa, a)) return false; // no store: 501
     h.wake.signal(h.io);
     return true;
+}
+
+/// Withdraw a touch under the queue lock; a taken ask observes cancellation on the engine thread.
+pub fn withdraw(ctx: *anyopaque, a: *api.ImprintAsk) bool {
+    const h: *LaneHost = @ptrCast(@alignCast(ctx));
+    h.lock();
+    defer h.unlock();
+    const removed = h.disk.removeTouch(a);
+    _ = a.withdraw();
+    if (removed) a.releaseOwned();
+    return removed;
 }
 
 /// Every queued ask answered (between rounds, on the engine thread).
@@ -42,11 +54,22 @@ pub fn answer(h: *LaneHost) void {
     };
     h.lock();
     const list = h.disk.take(h.gpa);
+    var touches = h.disk.takeTouches();
     // a flush waits for the requests in flight to end; admit.pick and the planner hold new ones meanwhile
     var flushes = if (h.admitted.items.len == 0 and h.core.activeCount() == 0) h.disk.takeFlushes() else Flushes.empty;
     h.unlock();
     defer h.gpa.free(list);
+    defer touches.deinit(h.gpa);
     defer flushes.deinit(h.gpa);
+    if (touches.items.len > 0) if (h.cache) |store| if (store.disk) |r| {
+        if (r.sync_writes) _ = rows.write.stepBudget(r, rows.write.slice.round_slice_ns);
+    };
+    for (touches.items) |a| if (a.answerTouch(h.cache) == null) {
+        h.lock();
+        const kept = h.disk.pushTouch(h.gpa, a);
+        h.unlock();
+        if (!kept) _ = a.answerTouch(null);
+    };
     for (list) |a| if (a.op.handover()) @import("handover_engine.zig").answer(h, a) else reply(h, a, .{ .spans = h.decoded_rows }); // keyed as its lookups are
     for (flushes.items) |a| reply(h, a, .{});
     if (flushes.items.len > 0) published(h);
@@ -61,6 +84,7 @@ fn reply(h: *LaneHost, a: *api.ImprintAsk, keys: @import("rows_ask.zig").Keys) v
         std.debug.assert(answered);
         return;
     };
+    if (a.op == .load) if (h.elastic) |pool| pool.prepare(h, a.prompt.len);
     a.answer(h.cache, keys);
 }
 
@@ -82,7 +106,7 @@ pub fn ready(h: *LaneHost) bool {
     const store = h.cache orelse return false;
     const r = store.disk orelse return false;
     if (!rows.write.ready(r)) return false;
-    if (h.queued.items.len > 0 or h.admitted.items.len > 0 or h.cancels.items.len > 0 or h.closing.load(.acquire)) return false;
+    if (h.queued.items.len > 0 or h.admitted.items.len > 0 or @import("lane_host_end.zig").hasPendingCancels(h) or h.closing.load(.acquire)) return false;
     return !r.sync_writes or h.disk.quiet(h.admissions, std.Io.Clock.awake.now(h.io).toNanoseconds());
 }
 
@@ -100,6 +124,7 @@ pub fn idle(h: *LaneHost) bool {
             return true;
         }
     };
+    if (h.elastic) |pool| pool.idle(h);
     if (!ready(h)) return false;
     h.unlock();
     step(h);

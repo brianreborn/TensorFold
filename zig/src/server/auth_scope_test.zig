@@ -79,14 +79,15 @@ const inference_routes = [_][]const u8{
     "/responses",      "/v1/messages", "/messages",            "/messages/count_tokens", "/v1/messages/count_tokens",
     "/v1/tokenize",    "/tokenize",    "/v1/detokenize",       "/detokenize",            "/v1/audio/speech",
     "/v1/embeddings",  "/decisions",   "/v1/decisions",        "/systemone",             "/v1/systemone",
-} ++ [_][]const u8{ "/apply-template", "/v1/apply-template", "/rerank", "/v1/rerank", "/v2/rerank", "/score", "/v1/score" };
+} ++ [_][]const u8{ "/apply-template", "/v1/apply-template", "/rerank", "/v1/rerank", "/v2/rerank", "/score", "/v1/score", "/v1/cache/touch" };
 const read_routes = [_][]const u8{ "/metrics", "/v1/metrics", "/v1/load", "/memory", "/v1/memory", "/stats", "/dashboard", "/v1/benchmark/manifest" };
 const private_routes = [_][]const u8{
-    "/v1/slide/learn",   "/v1/slide/graph",     "/v1/slide/fact/1",  "/v1/recall",           "/v1/imprint",
-    "/v1/imprint/load",  "/v1/imprint/resume",  "/v1/responses/id",  "/responses/id",        "/x/models",
-    "/x/completions",    "/x/chat/completions", "/x/systemone",      "/v1/completions/more", "/v1/../imprint/load",
-    "/v1/%63ompletions", "/V1/COMPLETIONS",     "/v1/completions#x", "http://h/v1/models",   "/future/private",
-    "/slide/unknown.js", "/v1/completions/..",  "/./v1/completions", "/v2/score",            "/v1/v2/rerank",
+    "/v1/slide/learn",     "/v1/slide/graph",   "/v1/slide/fact/1",    "/v1/recall",        "/v1/imprint",
+    "/v1/imprint/forget",  "/v1/imprint/load",  "/v1/imprint/resume",  "/v1/responses/id",  "/responses/id",
+    "/x/models",           "/x/completions",    "/x/chat/completions", "/x/systemone",      "/v1/completions/more",
+    "/v1/../imprint/load", "/v1/%63ompletions", "/V1/COMPLETIONS",     "/v1/completions#x", "http://h/v1/models",
+    "/future/private",     "/slide/unknown.js", "/v1/completions/..",  "/./v1/completions", "/v2/score",
+    "/v1/v2/rerank",
 };
 
 test "auth scopes: route grants are exact and every other method or resource is refused" {
@@ -264,4 +265,18 @@ test "auth scopes: POST /api/embeddings requires inference scope and refuses rea
     try t.expect(scope.allows(.{ .inference = true }, "POST", "/api/embeddings"));
     try t.expect(!scope.allows(.{ .read = true }, "POST", "/api/embeddings"));
     try t.expect(scope.allows(scope.full, "POST", "/api/embeddings"));
+}
+
+test "security: session admin routes need an explicitly listed admin scope, never an unscoped key" {
+    for ([_][]const u8{ "freeze", "thaw", "fork", "resume", "control" }) |op| {
+        const route = try std.fmt.allocPrint(t.allocator, "/v1/sessions/{s}", .{op});
+        defer t.allocator.free(route);
+        try t.expect(scope.allows(.{ .admin = true, .listed = true }, "POST", route));
+        try t.expect(!scope.allows(.{ .admin = true, .listed = true }, "GET", route));
+        for ([_]scope.Scopes{ scope.full, .{}, .{ .inference = true, .listed = true }, .{ .read = true, .listed = true }, .{ .switching = true, .listed = true } }) |sc|
+            try t.expect(!scope.allows(sc, "POST", route));
+    }
+    try t.expect(!scope.sessionAdminRoute("/v1/sessions/verify"));
+    try t.expect(!scope.sessionAdminRoute("/v1/sessions/xfreeze"));
+    try t.expect(scope.allows(.{ .inference = true, .listed = true }, "POST", "/v1/sessions/verify"));
 }

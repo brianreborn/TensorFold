@@ -6,6 +6,7 @@ const errors = @import("errors.zig");
 const openai = @import("openai.zig");
 const reply_text = @import("reply_text.zig");
 const model_text = @import("model_text.zig");
+const rerank_order = @import("rerank_order.zig");
 const wait = @import("wait_reason.zig");
 const refusals = @import("refusals.zig");
 const Server = @import("server.zig").Server;
@@ -34,8 +35,7 @@ const Ask = struct {
 /// #1895's default cap on a prompt's tokens: the model card's max_length.
 pub const max_length_default = 8192;
 
-/// One document's score and the label logits it came from.
-const Scored = struct { score: f64, yes: f64, no: f64 };
+const Scored = rerank_order.Scored;
 
 /// Compact separators and UTF-8 as it is.
 pub fn encode(a: Allocator, v: Value) Allocator.Error![]u8 {
@@ -114,9 +114,16 @@ pub fn replyOptions(srv: *Server, cx: *Cx, body: Value, gone: anytype, truncate:
         const no = logits[2 * i + 1];
         // a NaN or an infinity is no score, and would not even be JSON
         if (!std.math.isFinite(yes) or !std.math.isFinite(no)) return cx.fail(.server, "rerank inference failed", .{});
-        row.* = .{ .score = 1.0 / (1.0 + @exp(no - yes)), .yes = yes, .no = no };
+        row.* = .{ .score = probability(yes, no), .yes = yes, .no = no };
     }
     return build(srv, cx, ask, &frame, scored, tokens);
+}
+
+/// The existing sigmoid bits while exp is finite; beyond overflow, exp of the negative gap retains subnormals.
+fn probability(yes: f64, no: f64) f64 {
+    const gap = no - yes;
+    const e = @exp(gap);
+    return if (std.math.isFinite(e)) 1.0 / (1.0 + e) else @exp(-gap);
 }
 
 /// The prompts `replyOptions` would score, built and checked with no engine work: a request of pairs checks all first.
@@ -395,12 +402,7 @@ fn message(a: Allocator, role: []const u8, words: []const u8) Allocator.Error!Va
 /// #1895's shape: `results` best first (equal scores in request order, cut to top_n), then `usage`.
 fn build(srv: *Server, cx: *Cx, ask: Ask, frame: *?Frame, scored: []const Scored, tokens: usize) errors.Refused!Value {
     const order = try cx.a.alloc(usize, scored.len);
-    for (order, 0..) |*o, i| o.* = i;
-    std.sort.insertion(usize, order, scored, struct {
-        fn before(s: []const Scored, x: usize, y: usize) bool {
-            return s[x].score > s[y].score;
-        }
-    }.before);
+    rerank_order.sort(scored, order);
     const n = @min(order.len, ask.top_n orelse order.len);
     const results = try cx.a.alloc(Value, n);
     for (order[0..n], results) |i, *item| {
@@ -435,4 +437,20 @@ fn meta(a: Allocator, ask: Ask, s: Scored, ids: []const u32) Allocator.Error!?Va
         try o.put(a, "prompt_token_ids", .{ .array = list });
     }
     return .{ .object = o };
+}
+
+test "rerank: ordinary probability bits and extreme finite logit gaps" {
+    const t = std.testing;
+    for ([_][2]f64{ .{ -2, 1 }, .{ 3, -1 }, .{ 0.5, 0 }, .{ 0, 0 }, .{ -700, 0 }, .{ 700, 0 } }) |pair| {
+        const old = 1.0 / (1.0 + @exp(pair[1] - pair[0]));
+        try t.expectEqual(@as(u64, @bitCast(old)), @as(u64, @bitCast(probability(pair[0], pair[1]))));
+    }
+    const huge = std.math.floatMax(f64);
+    try t.expectEqual(@as(f64, 0), probability(-huge, huge));
+    try t.expectEqual(@as(f64, 1), probability(huge, -huge));
+    try t.expectEqual(@as(f64, 0.5), probability(huge, huge));
+}
+
+test {
+    _ = @import("rerank_probability_test.zig");
 }

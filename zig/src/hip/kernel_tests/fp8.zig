@@ -43,7 +43,7 @@ fn product(t: *Rig, p: Proj, hx: []const u16) ![]f32 {
             var acc: f64 = 0;
             var abs: f64 = 0;
             for (0..p.k) |j| {
-                const term = t.value(hx[r * p.k + j]) * quant.fp8.e4m3(p.codes[c * p.k + j]);
+                const term = rig.bf16Value(hx[r * p.k + j]) * quant.fp8.e4m3(p.codes[c * p.k + j]);
                 acc += term;
                 abs += @abs(term);
             }
@@ -84,7 +84,7 @@ fn product(t: *Rig, p: Proj, hx: []const u16) ![]f32 {
     for (want, 0..) |wv, i| {
         const tol = per_element * mag[i];
         if (mag[i] > 0) worst = @max(worst, @abs(@as(f64, got[i]) - wv) / tol);
-        if (@abs(@as(f64, got[i]) - wv) > tol) {
+        if (!@import("finite.zig").within(got[i], wv, tol)) {
             std.debug.print("fp8 {d}x{d} rows {d}: [{d}, {d}] is {d} against {d}, bound {d}\n", .{ p.n, p.k, rows, i / p.n, i % p.n, got[i], wv, tol });
             return error.TestUnexpectedResult;
         }
@@ -109,7 +109,7 @@ test "FP8: the product holds the format reference at one row, at three and at fi
         for ([_]usize{ 1, 3, 5 }) |rows| {
             const hx = try gpa.alloc(u16, rows * p.k);
             defer gpa.free(hx);
-            for (hx) |*v| v.* = t.bits(rng.unit());
+            for (hx) |*v| v.* = rig.bf16Bits(rng.unit());
             const got = try product(t, p, hx);
             gpa.free(got);
         }
@@ -125,10 +125,33 @@ test "FP8: a row's bits are the same alone and in a round of seventeen" {
     defer p.deinit();
     const hx = try gpa.alloc(u16, 17 * p.k);
     defer gpa.free(hx);
-    for (hx) |*v| v.* = t.bits(rng.unit());
+    for (hx) |*v| v.* = rig.bf16Bits(rng.unit());
     const alone = try product(t, p, hx[0..p.k]);
     defer gpa.free(alone);
     const round = try product(t, p, hx);
     defer gpa.free(round);
     try std.testing.expectEqualSlices(f32, alone, round[0..p.n]);
+}
+
+test "FP8: every finite code alone in its column is the quant contract's weight bit for bit" {
+    const exact = @import("core").contract.quant;
+    const t = try Rig.open(1 << 16);
+    defer t.close();
+    const n = 256;
+    const k = 64;
+    var codes: [n * k]u8 = @splat(0);
+    // the reader refuses the two NaN codes, which the kernel takes for 480 and -480: their columns stay zero
+    for (0..n) |c| codes[c * k + c % k] = if (c & 0x7f == 0x7f) 0 else @intCast(c);
+    // 1 and 17 rows take the decode block and the 64-row tile
+    const hx: [17 * k]u16 = @splat(0x3f80);
+    for ([_]f32{ 1, 0.3, 0.01171875, 0x1p-100 }) |scale| for ([_]usize{ 1, 17 }) |rows| {
+        const got = try product(t, .{ .codes = &codes, .scale = scale, .n = n, .k = k }, hx[0 .. rows * k]);
+        defer gpa.free(got);
+        for (got, 0..) |v, i| {
+            const c = i % n;
+            // the sum starts at +0, so a product of -0 leaves +0
+            const want = (exact.Exact{}).add(exact.blockFp8(codes[c * k + c % k], scale)).round(exact.fp32);
+            try std.testing.expectEqual(want, @as(u32, @bitCast(v)));
+        }
+    };
 }

@@ -7,17 +7,42 @@ const tp = @import("tp");
 const tp_kernel = @import("tp_kernel");
 const profile = @import("profile");
 const model = @import("model.zig");
+const Batch = @import("batch.zig");
 
 /// Fabric's tensor parallel module (the tests' NCCL collective behind the rank key proof).
 pub const fabric = tp;
 
+/// A rank above 0 polls for rank 0's next call this long before it sleeps: decode never waits for a wake-up.
+const call_spin_ns = 100 * std.time.ns_per_ms;
+
+/// This family's poll unless TF_TP_PLAN_LINK names a link, which keeps its own; empty is unset, as in fabric.
+fn planSpin(link: ?[]const u8, own: u64) u64 {
+    const named = if (link) |l| l.len > 0 else false;
+    return if (named) own else call_spin_ns;
+}
+
 /// What rank 0 asks of the other rank's model before it runs the same on its own (follower.zig replays them).
-pub const Op = enum(i64) { stop = 0, open = 1, close = 2, feed = 3, window = 4, rewind = 5, save = 6, restore = 7, drop = 8 };
+pub const Op = enum(i64) { stop = 0, open = 1, close = 2, feed = 3, window = 4, rewind = 5, save = 6, restore = 7, drop = 8, greedy = 9, draft = 10, batch = 11, batch_format = 12, taps = 13 };
+
+pub const Purpose = @import("hca_local.zig").Purpose;
+
+/// An open names the head policy on both ranks, independent of earlier streams or interrupted pricing.
+pub const Open = struct {
+    id: u64,
+    cap: u64,
+    purpose: Purpose,
+
+    pub fn start(o: Open, m: anytype) !model.Stream {
+        var st = try m.openFor(o.cap);
+        st.purpose = o.purpose;
+        return st;
+    }
+};
 
 /// An op and its arguments: `id` a stream's (rank 0's lane), `sid` a kept state's.
 pub const Call = union(Op) {
     stop: void,
-    open: struct { id: u64, cap: u64 },
+    open: Open,
     close: struct { id: u64 },
     feed: Rows,
     window: Rows,
@@ -25,6 +50,12 @@ pub const Call = union(Op) {
     save: struct { id: u64, at: u64, sid: u64 },
     restore: struct { id: u64, sid: u64 },
     drop: struct { sid: u64 },
+    greedy: Rows, // a verify window through each rank's half of the head (halves.feed)
+    draft: struct { pending: u64 }, // a DSpark block's head and picks on each rank's half of the vocabulary
+
+    batch: Batch,
+    batch_format: Batch.Format,
+    taps: []const u32, // the layers a drafter reads, before any stream opens
 
     pub const Rows = struct { id: u64, ids: []const u32 };
 };
@@ -35,7 +66,11 @@ pub fn encode(gpa: std.mem.Allocator, c: Call, out: *std.ArrayList(i64)) !void {
     try out.append(gpa, @backingInt(@as(Op, c)));
     switch (c) {
         .stop => {},
-        .feed, .window => |r| {
+        .open => |o| try out.appendSlice(gpa, &.{ @intCast(o.id), @intCast(o.cap), @backingInt(o.purpose) }),
+        .batch => |*b| try b.write(gpa, out),
+        .batch_format => |v| try out.append(gpa, @backingInt(v)),
+        .taps => |layers| for (layers) |l| try out.append(gpa, l),
+        .feed, .window, .greedy => |r| {
             try out.appendSlice(gpa, &.{ @intCast(r.id), @intCast(r.ids.len) });
             for (r.ids) |t| try out.append(gpa, t);
         },
@@ -51,8 +86,24 @@ pub fn decode(gpa: std.mem.Allocator, words: []const i64, ids: *std.ArrayList(u3
     const f = words[1..];
     switch (op) {
         .stop => return if (f.len == 0) .stop else error.BadPlan,
-        inline .feed, .window => |o| {
-            if (f.len < 2 or f.len != 2 + f[1]) return error.BadPlan;
+        .open => {
+            if (f.len != 3) return error.BadPlan;
+            const purpose = std.enums.fromInt(Purpose, f[2]) orelse return error.BadPlan;
+            return .{ .open = .{ .id = @intCast(f[0]), .cap = @intCast(f[1]), .purpose = purpose } };
+        },
+        .batch => return .{ .batch = try Batch.read(f) },
+        .batch_format => {
+            if (f.len != 1) return error.BadPlan;
+            return .{ .batch_format = std.enums.fromInt(Batch.Format, f[0]) orelse return error.BadPlan };
+        },
+        .taps => {
+            if (f.len == 0 or f.len > @import("taps.zig").most) return error.BadPlan;
+            ids.clearRetainingCapacity();
+            for (f) |x| try ids.append(gpa, std.math.cast(u32, x) orelse return error.BadPlan);
+            return .{ .taps = ids.items };
+        },
+        inline .feed, .window, .greedy => |o| {
+            if (f.len < 2 or f[1] != f.len - 2) return error.BadPlan;
             ids.clearRetainingCapacity();
             for (f[2..]) |x| try ids.append(gpa, std.math.cast(u32, x) orelse return error.BadPlan);
             return @unionInit(Call, @tagName(o), .{ .id = @intCast(f[0]), .ids = ids.items });
@@ -77,14 +128,15 @@ pub const Identity = extern struct {
     context: u64,
     chunk: u64,
     world: u64,
+    batch_ffn: u64 = 1,
+
+    fn check(mine: *const Identity, peer: *const Identity) !void {
+        if (!std.mem.eql(u8, std.mem.asBytes(mine), std.mem.asBytes(peer))) return error.RankIdentityMismatch;
+    }
 };
 
-fn fileHash(a: std.mem.Allocator, io: std.Io, path: []const u8) ![32]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 28));
-    defer a.free(bytes);
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
-    return out;
+fn fileHash(io: std.Io, path: []const u8) ![32]u8 {
+    return @import("sys").file_identity.hash(io, path, std.math.maxInt(u64));
 }
 
 /// This rank's identity; TENSORFOLD_CHECKPOINT_SHA256 skips hashing the release's 154.5 GiB.
@@ -101,7 +153,15 @@ pub fn identity(a: std.mem.Allocator, io: std.Io, dir: []const u8, context: usiz
     defer a.free(idx);
     const prog = try std.process.executablePathAlloc(io, a);
     defer a.free(prog);
-    return .{ .config = try fileHash(a, io, cfg), .index = try fileHash(a, io, idx), .program = try fileHash(a, io, prog), .checkpoint = checkpoint, .context = context, .chunk = chunk, .world = world };
+    return .{
+        .config = try fileHash(io, cfg),
+        .index = try fileHash(io, idx),
+        .program = try fileHash(io, prog),
+        .checkpoint = checkpoint,
+        .context = context,
+        .chunk = chunk,
+        .world = world,
+    };
 }
 
 pub const OpenOptions = struct { rank: usize, master: ?[]const u8 = null, master_port: u16 = 29550, device: u32 = 0 };
@@ -157,6 +217,7 @@ const LinuxSession = struct {
         errdefer s.vote.free();
         // RoCE's mailbox kernel for small sums, NCCL above its size (as Hy4-flash's); TF_COMM_BACKEND overrides
         if (profile.lookup("TF_COMM_BACKEND") == null and tp_kernel.mailbox.len > 0) cfg.backend = .roce;
+        cfg.plan_spin_ns = planSpin(profile.lookup("TF_TP_PLAN_LINK"), cfg.plan_spin_ns);
         try s.inner.open(d, cfg, tp_kernel.mailbox);
         errdefer s.inner.close();
         try s.verify(d, mine);
@@ -192,7 +253,7 @@ const LinuxSession = struct {
         try c.check();
         var both: [2]Identity = undefined;
         try dev.download(sz, std.mem.sliceAsBytes(&both));
-        for (both) |x| if (!std.mem.eql(u8, std.mem.asBytes(&mine), std.mem.asBytes(&x))) return error.RankIdentityMismatch;
+        for (&both) |*x| try mine.check(x);
     }
 
     /// Both ranks' room after the load: the smaller, and the other rank's.
@@ -233,6 +294,40 @@ const LinuxSession = struct {
     }
 };
 
+test "rank identity: fileHash streams multi-chunk and empty files matching Sha256" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = try t.allocator.alloc(u8, 100_000);
+    defer t.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate((i *% 131) ^ (i >> 7));
+    for ([_][]const u8{ payload, "" }) |bytes| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "rank.bin", .data = bytes });
+        const path = try tmp.dir.realPathFileAlloc(t.io, "rank.bin", t.allocator);
+        defer t.allocator.free(path);
+        var want: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &want, .{});
+        try t.expectEqual(want, try fileHash(t.io, path));
+    }
+}
+
+test "rank 1 polls 100 ms by default; TF_TP_PLAN_LINK=tcp sleeps at once and rdma keeps TF_TP_PLAN_SPIN_US" {
+    const Env = struct {
+        var link: ?[]const u8 = null;
+        fn get(name: []const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "TF_TP_PLAN_SPIN_US")) return "200";
+            const v = if (std.mem.eql(u8, name, "TF_TP_PLAN_LINK")) link orelse return null else return null;
+            return if (v.len == 0) null else v; // as fabric reads the environment
+        }
+    };
+    const cases = [_]struct { ?[]const u8, u64 }{ .{ null, 100_000_000 }, .{ "", 100_000_000 }, .{ "tcp", 0 }, .{ "nccl", 0 }, .{ "rdma", 200_000 } };
+    for (cases) |c| {
+        Env.link = c[0];
+        const cfg = try tp.Config.parseFor(&Env.get, 2, 1);
+        try std.testing.expectEqual(c[1], planSpin(c[0], cfg.plan_spin_ns));
+    }
+}
+
 test "every call encodes to words that decode to it" {
     const gpa = std.testing.allocator;
     var words: std.ArrayList(i64) = .empty;
@@ -240,14 +335,17 @@ test "every call encodes to words that decode to it" {
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(gpa);
     const rows = [_]u32{ 201215, 0, 7 };
-    const calls = [_]Call{ .stop, .{ .open = .{ .id = 3, .cap = 4103 } }, .{ .close = .{ .id = 3 } }, .{ .feed = .{ .id = 4, .ids = &rows } }, .{ .window = .{ .id = 5, .ids = rows[0..1] } }, .{ .rewind = .{ .id = 4, .len = 99 } }, .{ .save = .{ .id = 4, .at = 1000, .sid = 2 } }, .{ .restore = .{ .id = 6, .sid = 2 } }, .{ .drop = .{ .sid = 2 } } };
+    const calls = [_]Call{ .stop, .{ .open = .{ .id = 3, .cap = 4103, .purpose = .price } }, .{ .close = .{ .id = 3 } }, .{ .feed = .{ .id = 4, .ids = &rows } }, .{ .window = .{ .id = 5, .ids = rows[0..1] } }, .{ .rewind = .{ .id = 4, .len = 99 } }, .{ .save = .{ .id = 4, .at = 1000, .sid = 2 } }, .{ .restore = .{ .id = 6, .sid = 2 } }, .{ .drop = .{ .sid = 2 } }, .{ .greedy = .{ .id = 7, .ids = rows[1..] } }, .{ .draft = .{ .pending = 201215 } }, .{ .taps = &rows } };
     for (calls) |c| {
         try encode(gpa, c, &words);
         const back = try decode(gpa, words.items, &ids);
         try std.testing.expectEqual(@as(Op, c), @as(Op, back));
         switch (c) {
-            .feed, .window => |r| {
-                const b = if (back == .feed) back.feed else back.window;
+            .feed, .window, .greedy => |r| {
+                const b = switch (back) {
+                    .feed, .window, .greedy => |x| x,
+                    else => unreachable,
+                };
                 try std.testing.expectEqual(r.id, b.id);
                 try std.testing.expectEqualSlices(u32, r.ids, b.ids);
             },
@@ -260,7 +358,41 @@ test "words no encode writes are refused" {
     const gpa = std.testing.allocator;
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(gpa);
-    const bad = [_][]const i64{ &.{}, &.{9}, &.{-1}, &.{ 0, 1 }, &.{ 1, 3 }, &.{ 3, 4, 2, 5 }, &.{ 3, 4, 1, 1 << 40 }, &.{ 8, 2, 2 } };
+    const bad = [_][]const i64{ &.{}, &.{9}, &.{11}, &.{-1}, &.{ 0, 1 }, &.{ 1, 3 }, &.{ 1, 3, 5 }, &.{ 1, 3, 5, 2 }, &.{ 1, 3, 5, 1, 0 }, &.{ 3, 4, 2, 5 }, &.{ 3, 4, 1, 1 << 40 }, &.{ 3, 4, std.math.maxInt(i64) }, &.{ 8, 2, 2 }, &.{13}, &.{ 13, 1 << 40 }, &.{ 13, 1, 2, 3, 4, 5 } };
     for (bad) |w| try std.testing.expectError(error.BadPlan, decode(gpa, w, &ids));
     std.testing.refAllDecls(@This());
+}
+
+test "the shared verify op has a bounded wire image" {
+    const gpa = std.testing.allocator;
+    var words: std.ArrayList(i64) = .empty;
+    defer words.deinit(gpa);
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    for ([_]Batch.Format{ .mxfp4, .a8 }) |format| {
+        try encode(gpa, .{ .batch_format = format }, &words);
+        try std.testing.expectEqual(format, (try decode(gpa, words.items, &ids)).batch_format);
+    }
+    for ([_][]const i64{ &.{12}, &.{ 12, 2 }, &.{ 12, 1, 0 } }) |bad|
+        try std.testing.expectError(error.BadPlan, decode(gpa, bad, &ids));
+    var b: Batch = .{};
+    for (0..4) |i| try b.add(i + 1, 9, &@as([8]u32, @splat(42)), true);
+    try encode(gpa, .{ .batch = b }, &words);
+    try std.testing.expectEqual(50, words.items.len);
+    const call = try decode(gpa, words.items, &ids);
+    try std.testing.expectEqualDeep(b, call.batch);
+    words.items[words.items.len - 1] = -1;
+    try std.testing.expectError(error.BadPlan, decode(gpa, words.items, &ids));
+}
+
+test "the shared FFN switch is part of rank identity even before admission" {
+    var first = std.mem.zeroes(Identity);
+    first.batch_ffn = 1;
+    var second = first;
+    try first.check(&second);
+    second.batch_ffn = 0;
+    try std.testing.expectError(error.RankIdentityMismatch, first.check(&second));
+    try std.testing.expectError(error.RankIdentityMismatch, second.check(&first));
+    first.batch_ffn = 0;
+    try first.check(&second);
 }

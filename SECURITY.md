@@ -64,21 +64,33 @@ is closed. It is sent no checkpoint identity, no NCCL or RCCL id and no prompt, 
   `defaultMode: 0400`.
 - Rank 0 logs each connection it refuses with the peer's address and the reason: no key, a different key, or no hello
   within 2 seconds. A connection that sends nothing is dropped after those 2 seconds.
-- Ranks with no key meet only on one host. A rank that reaches another host without a key refuses to start, and its
-  error names the setting.
+- Ranks with no key file meet only on one host, and only when one account started them. Each proves a key kept in
+  `~/.tensorfold/rank-host.key`, a file made on first use that only that account can read, so a process of another
+  account cannot join the group or stand in for rank 0. A rank that reaches another host without a key file refuses
+  to start, and so does one whose account has no home folder it can write that key to; the error names the setting.
+  Ranks that share a host but not a home folder, as containers on one network do, need the key file as well. Another
+  account can still listen on rank 0's port first, which stops the group from starting and gives it nothing.
 - To change the key, replace the file on every host and restart the group.
 
-The proof shows which process connected. On the ROCm ranks' command link, every byte after it then crosses in
-ChaCha20-Poly1305 records under a key the proof leaves at both ends, so a host on the path can neither read the
-commands nor change them. A group with no key, which meets on one host only, is not sealed. Nothing else is sealed: the
-CUDA control links, and the NCCL, RCCL and RDMA traffic on every backend, are clear text, so run the ranks on a network
-you trust or on an encrypted one. The cluster links (`serve --cluster`, `tensorfold node`) are a separate transport and
-do not use this key.
+The proof shows which process connected. On a group with a key, every byte the engine itself sends on the
+tensor-parallel bootstrap, fate and plan links, the ranks' liveness lines and the ROCm ranks' command link crosses
+after the proof in ChaCha20-Poly1305 records under a key the proof leaves at both ends, so a host on the path reads no
+settings, plan, failure reason or NCCL id, and a record it changes, drops or replays closes the link. A group with no
+key file, on one host only, is not sealed. The Flash Next pair's control link is still clear text. The tensors
+do not cross on those links. NCCL, RCCL and RDMA carry them, and that traffic is clear text, so run the ranks on a
+network you trust or on an encrypted one. The GLM and MiniMax ranks also broadcast each step's header and prompt token
+ids over NCCL (`glm/cuda_follow.zig`, `minimax_m3/cuda_follow.zig`), so on those families that network carries the
+prompt as well and has to be trusted the same way. The cluster links (`serve --cluster`, `tensorfold node`) are a
+separate transport and do not use this key.
 
 ## Release files
 
-Each release's archives have SHA-256 files beside them on the release page, and Homebrew checks the macOS archive's
-SHA-256. The Mac app is signed and notarized.
+Each release's archives have a `.sha256` file and an Ed25519 signature over it (`.sha256.sig`) beside them on the
+release page. The integrity control is that Ed25519 signature, made with the TensorFold release key: `packaging/install.sh`
+and `packaging/install.ps1` verify it with the embedded public key before they trust the SHA-256, then check the archive
+and refuse to extract on any mismatch. A `.sha256` file checked on its own (`shasum -c`) comes from the same place as the
+archive, so it only detects a damaged download. Homebrew checks the macOS archive's SHA-256 pinned in the formula. The
+Mac app is signed and notarized.
 
 Malformed or folded headers and unsupported request targets are refused before routing. Each request on a pooled
 connection is checked afresh. Rejections close before `100 Continue` and unread bodies are not dispatched. Key files

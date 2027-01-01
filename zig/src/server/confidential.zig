@@ -35,7 +35,8 @@ const credential_names = [_][]const u8{"BRAVE_SEARCH_API_KEY"};
 /// The first flag that keeps request content on disk, sends it to another process or fetches its URLs; null: none.
 pub fn kept(args: cli.Args) ?[]const u8 {
     const checks = [_]struct { []const u8, bool }{
-        .{ "--record", args.record != null },
+        .{ "--record", args.record != null or args.record_lens != null },
+        .{ "--horizon-kv", args.horizon_kv != null },
         .{ "--prompt-cache-gib", (args.prompt_cache_gib orelse 0) > 0 },
         .{ "--checkpoint-slots", (args.checkpoint_slots orelse 0) > 0 },
         .{ "--prompt-cache-disk or --learn-conversations", args.learn_conversations },
@@ -45,17 +46,32 @@ pub fn kept(args: cli.Args) ?[]const u8 {
         .{ "--spill-gib", (args.spill_gib orelse 0) > 0 },
         .{ "--spill-max-age", args.spill_max_age_days != 7 },
         .{ "--compact-memory", args.compact_memory != null },
+        .{ "--precog-dir", args.precog_dir != null }, // reads and writes request state files on disk
         .{ "--fsr-route-trace", args.fsr_trace != null },
         .{ "--cortheon", args.cortheon },
-        .{ "--tp", args.tp > 1 }, // prompt token ids go to the other ranks
+        .{ "--tp", args.tp > 1 and !sealedPair(args) }, // prompt token ids and tensors go to the other ranks
         .{ "--speed-up", args.speed_up != null }, // and to the other Mac
         .{ "--vision-urls", args.vision_urls }, // a request's URL, path and query fetched over the network
         .{ "--vision-pdf", args.vision_pdf }, // a request's PDF parsed in a child process, which no deny-attach covers
         .{ "--manage-voices", args.voice.manage }, // a request's reference audio and transcript kept in the catalog
         .{ "--vision", args.vision }, // image, video and PDF input: their codecs are found outside the engine's folder
+        .{ "--workspace or --workspace-state", args.workspace != null or args.workspace_state != null }, // token ids
+        .{ "--media-jobs-dir", args.media_jobs_dir != null }, // a job's request and its result kept in the folder
+        .{ "--session-dir", args.session_dir != null }, // session snapshots keep the prompt and its KV state on disk
+        .{ "--prefill-from or --mcdma-link", args.remote_prefill.on() }, // the prompt goes to the other host
+        .{ "--mcdma-produce", args.remote_prefill.produce != null }, // sends hand-off prompt state over link
+        .{ "--myelin", args.myelin }, // live shader compilation and persisted kernel caches stay off
+        .{ "--myelin-day0", args.myelin_day0 }, // Day-0 runtime synthesis stays off under confidential mode
+        .{ "--myelin-cache-dir", args.myelin_cache_dir != null }, // persisted kernel schedule files on disk
+        .{ "--allow-myelin-install", args.allow_myelin_install }, // installs HTTP-supplied kernel source in-process
     };
     for (checks) |c| if (c[1]) return c[0];
     return null;
+}
+
+/// Two ranks whose links are all sealed: --encrypt-link's tensor path, and the TCP links under --rank-secret.
+fn sealedPair(args: cli.Args) bool {
+    return args.tp == 2 and args.encrypt_link and args.rank_secret;
 }
 
 /// The refused variables `env` sets, sorted by name; their values are never read.
@@ -137,7 +153,7 @@ pub const native_ops = struct {
     pub fn swapUsage() !SwapUsage {
         var usage: SwapUsage = undefined;
         var len: usize = @sizeOf(SwapUsage);
-        if (std.c.sysctlbyname("vm.swapusage", &usage, &len, null, 0) != 0 or len != @sizeOf(SwapUsage)) return error.SwapUnreadable;
+        if (@import("sys").sysctlByName("vm.swapusage", &usage, &len, null, 0) != 0 or len != @sizeOf(SwapUsage)) return error.SwapUnreadable;
         return usage;
     }
 };
@@ -210,6 +226,7 @@ pub fn enforceWith(a: Allocator, args: cli.Args, env: ?*const std.process.Enviro
 pub fn enforce(a: Allocator, args: cli.Args, env: ?*const std.process.Environ.Map) !?[]const u8 {
     if (!args.confidential) return null;
     if (try enforceWith(a, args, env, native_ops)) |why| return why;
+    if (args.encrypt_link) @import("sys").load_policy.allowVerbs();
     @import("sys").load_policy.confine();
     @import("confidential_output.zig").confine();
     return null;

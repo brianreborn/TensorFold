@@ -7,11 +7,13 @@ test {
     _ = @import("prompt_cache_queue_room_test.zig");
     _ = @import("prompt_cache_index_test.zig");
     _ = @import("prompt_cache_test.zig");
+    _ = @import("prompt_park_test.zig");
     _ = @import("prompt_cache_learn_test.zig");
     _ = @import("prompt_cache_rewind_test.zig");
     _ = @import("prompt_cache_interior_test.zig");
     _ = @import("prompt_cache_intermediate_test.zig");
     _ = @import("prompt_cache_branch_test.zig");
+    _ = @import("prompt_cache_dual_branch_test.zig");
     _ = @import("prompt_cache_newest_test.zig");
     _ = @import("prompt_cache_fork_test.zig");
     _ = @import("prompt_cache_give_test.zig");
@@ -26,6 +28,13 @@ test {
     _ = @import("prompt_cache_others_test.zig");
     _ = @import("prompt_cache_miss_test.zig");
     _ = @import("prompt_cache_message_starts_test.zig");
+    _ = @import("prompt_cache_head_message_starts_test.zig");
     _ = @import("prompt_cache_why_test.zig");
     _ = @import("prompt_cache_remote_test.zig");
+    _ = @import("prompt_splice.zig");
+    _ = @import("prompt_cache_splice.zig");
+    _ = @import("prompt_cache_compress_test.zig");
+    _ = @import("prompt_cache_ram_prod_test.zig");
+    _ = @import("rows_compress_bounds_test.zig");
+    _ = @import("prompt_cache_anchors_test.zig");
 }

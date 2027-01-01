@@ -65,6 +65,9 @@ pub const Auth = struct {
 
     /// Refuse complete raw or encoded credentials; ambiguous suffixes stay buffered until later bytes decide.
     pub const Body = struct {
+        /// Maximum undecided suffix retained across chunks before failing closed.
+        pub const max_pending: usize = 64 << 10;
+
         auth: Auth,
         pending: std.ArrayList(u8) = .empty,
 
@@ -93,7 +96,13 @@ pub const Auth = struct {
             while (i < b.pending.items.len) : (i += 1) {
                 const found = try matcher.secretAt(i, &secrets);
                 if (found.consumed > 0) return error.HubCredentialBody;
-                if (found.hold and found.prefix_len > 0) return b.pending.items[0..i];
+                if (found.hold and found.prefix_len > 0) {
+                    if (b.pending.items.len - i > max_pending) {
+                        b.pending.clearRetainingCapacity();
+                        return error.HubCredentialBody;
+                    }
+                    return b.pending.items[0..i];
+                }
             }
             return b.pending.items;
         }
@@ -180,7 +189,11 @@ pub const Auth = struct {
             req.* = try client.request(method, at, o);
             errdefer req.deinit();
             try req.sendBodiless();
-            const response = try req.receiveHead(&.{});
+            const response = req.receiveHead(&.{}) catch |err| {
+                // The HTTP reader folds a stopped socket read into ReadFailed.
+                if (err == error.ReadFailed) try @import("pull_cancel.zig").check(client.io);
+                return err;
+            };
             const status = response.head.status;
             if ((status == .unauthorized or status == .forbidden) and auth.owns(at)) return error.HubDenied;
             if (status.class() != .redirect or left == .unhandled) return response;

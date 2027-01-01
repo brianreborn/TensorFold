@@ -1,17 +1,37 @@
-//! DeepSeek-V4.1 EXL3 Metal lane: exact TwoSum kernels and pure Metal 3.2 fast indirect MoE + epilogues.
+//! DeepSeek-V4.1 EXL3 Metal lane: exact TwoSum kernels, fast indirect MoE, opt-in TensorOps prefill, fast decode.
 const std = @import("std");
 const mtl = @import("metal");
 const Config = @import("dsv41").config.Config;
 const x3 = @import("exl3_proj").exl3_projection;
 pub const x3_fast = @import("exl3_proj").exl3_fast;
+pub const x3_to = @import("exl3_proj").exl3_tensorops;
+pub const x3_to_moe = @import("exl3_proj").exl3_tensorops_moe;
+const x3_fd = @import("exl3_proj").exl3_fast_decode;
+const x3_wave = @import("exl3_proj").exl3_projection_wave;
 const xe = @import("experts_exl3.zig");
+const reglean = @import("exl3_reglean.zig");
 const glue = @import("glue.zig");
+const x3_dec = @import("exl3_decode_lane.zig");
+pub const exact_dense = @import("exl3_exact_dense.zig");
+const x3_oz_lane = @import("exl3_ozaki_lane.zig");
+pub const ozaki_moe_lane = @import("exl3_ozaki_moe_lane.zig");
+pub const x3_oz = @import("exl3_proj").exl3_ozaki;
+pub const x3_oz_moe = @import("exl3_proj").exl3_ozaki_moe;
+pub const round_dense = @import("exl3_round_dense.zig");
+
+pub const Mode = x3_to.Mode;
 
 const Ref = glue.Ref;
+
+/// #7911's tensor-unit MoE reads the same expert tables the exact kernels do.
+pub const ExpertTables = xe.Tables;
 pub const Matrix = x3.Matrix;
 
-/// Rows a launch takes on the exact TwoSum lane: 1-16 rows bit-equal per row.
-pub const max_rows = 16;
+/// Rows a launch takes on the exact lane: 1-256 rows bit-equal per row (32 and up use tf_exl3_matmul_prefill).
+pub const max_rows = 256;
+/// The vocab head and exact experts keep their 16-row scratch, which already covers every served call.
+pub const head_max_rows = 16;
+pub const xe_max_rows = 16;
 /// Ungrouped row threshold on the fast EXL3 MoE lane (18 rows = 108 slots at topk=6).
 pub const fast_max_rows: u32 = x3_fast.dispatch.ungrouped_fast_max_rows;
 
@@ -20,6 +40,19 @@ pub const LoadOptions = struct {
     fast_moe: bool = false,
     /// Optional `TF_EXL3_FAST_MOE128={0,1}` override; `null` uses chip-aware auto-dispatch.
     moe128: ?bool = null,
+    /// Split-K Compensated TwoSum slices; 0 keeps tf_exl3_matmul_row (the server passes TF_EXL3_ROW_SPLIT_K).
+    split_k: u32 = 0,
+    prefill_tensorops: Mode = .off,
+    /// TF_EXL3_PREFILL_OZAKI: exact-rounded dense/shared EXL3 across rows = 1..N.
+    prefill_ozaki: bool = false,
+    /// TF_DSV41_EXL3_REGLEAN: the register-lean exact slot kernels on Apple10+ GPUs (default off).
+    reglean: bool = false,
+    /// TF_EXL3_FAST_DECODE: compensated-TwoSum mul1 SWAR 1-8-row decode; default on; =0 exact.
+    fast_decode: bool = true,
+    /// TF_DSV41_EXL3_EXACT: decode's dense mcg sums on the tensor units in the default walk's bits (default off).
+    exact: bool = false,
+    /// TF_DSV41_EXL3_ROUND: dense mcg sums on the tensor units, the exact sum rounded once (default off).
+    round: bool = false,
 };
 
 pub const Pipes = struct {
@@ -27,37 +60,109 @@ pub const Pipes = struct {
     gate_up: x3.gate_up.Pipelines,
     experts: xe.Pipelines,
     fast: ?x3_fast.Pipelines = null,
+    tensorops: ?x3_to.Pipelines = null,
+    tensorops_moe: ?x3_to_moe.Pipelines = null,
+    ozaki: ?x3_oz.Pipelines = null,
+    ozaki_moe: ?x3_oz_moe.Pipelines = null,
+    ozaki_small: ?x3_oz.small.Pipelines = null,
+    ozaki_moe_small: ?x3_oz_moe.small.Pipelines = null,
+    fast_decode: ?x3_fd.Pipelines = null,
+    /// the opt-in bit-exact tensor-unit lane with its copies and column norms; null leaves every launch as it was
+    exact: ?exact_dense.Lane = null,
+    /// the opt-in exactly rounded lane with its copies; null leaves every launch as it was
+    round: ?round_dense.Lane = null,
 
     pub fn load(device: mtl.Device) !Pipes {
         return loadWith(device, .{});
     }
 
     pub fn loadWith(device: mtl.Device, opts: LoadOptions) !Pipes {
-        var rows = try x3.Pipelines.load(device);
+        return loadWithChecked(device, opts, false);
+    }
+
+    /// The same load with a switch that fails after the fast MoE and tensor paths are acquired.
+    pub fn loadWithChecked(device: mtl.Device, opts: LoadOptions, fail_after_fast: bool) !Pipes {
+        var rows = try x3.Pipelines.loadWith(device, .{ .split_k = opts.split_k });
         errdefer rows.deinit();
+        if (rows.split_k > x3.max_split_k) return error.InvalidExl3SplitK;
+        // One partials buffer for the widest served shape: 32768 columns x at most max_split_k slices x 2 floats.
+        if (rows.split_k > 1) {
+            const widest: u32 = 32768;
+            const bytes = std.math.mul(usize, rows.split_k, @as(usize, widest) * @sizeOf(f32) * 2) catch return error.InvalidExl3SplitK;
+            rows.split_partials = try device.buffer(bytes, mtl.ResourceOptions.shared);
+            rows.split_n = widest;
+        }
         var pair = try x3.gate_up.Pipelines.load(device);
         errdefer pair.deinit();
-        var ex_p = try xe.Pipelines.load(device);
+        var ex_p = try xe.Pipelines.loadWith(device, .{ .lean = reglean.chosen(opts.reglean, device) });
         errdefer ex_p.deinit();
-        const fp: ?x3_fast.Pipelines = if (opts.fast_moe)
+        var fp: ?x3_fast.Pipelines = if (opts.fast_moe)
             try x3_fast.Pipelines.loadWith(device, .{ .moe128 = opts.moe128 })
         else
             null;
-        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp };
+        errdefer if (fp) |*q| q.deinit();
+        var to: ?x3_to.Pipelines = if (opts.prefill_tensorops != .off and device.tensorUnits())
+            try x3_to.Pipelines.loadWith(device, opts.prefill_tensorops)
+        else
+            null;
+        errdefer if (to) |*tp| tp.deinit();
+        var tom: ?x3_to_moe.Pipelines = if (opts.prefill_tensorops != .off and device.tensorUnits())
+            try x3_to_moe.Pipelines.loadWith(device, opts.prefill_tensorops)
+        else
+            null;
+        errdefer if (tom) |*tp| tp.deinit();
+        var ozl = try x3_oz_lane.load(device, opts.prefill_ozaki and !opts.round, opts.prefill_tensorops == .off);
+        errdefer ozl.deinit();
+        if (fail_after_fast) return error.InjectedLoadFailure;
+        var fd: ?x3_fd.Pipelines = null;
+        if (opts.fast_decode) {
+            fd = x3_fd.Pipelines.load(device) catch |err| switch (err) {
+                error.UnsupportedExl3Simd => blk: {
+                    std.log.warn("dsv41 metal: fast decode kernels unavailable; using the exact EXL3 lane", .{});
+                    break :blk null;
+                },
+                else => return err,
+            };
+        }
+        errdefer if (fd) |*q| q.deinit();
+        // one sum cannot be both the default's bits and the exact sum rounded once: with both set, neither loads
+        if (opts.exact and opts.round) return error.Exl3ExactWithRound;
+        const xl: ?exact_dense.Lane = if (opts.exact) try exact_dense.Lane.load(device, &rows) else null;
+        const rl: ?round_dense.Lane = if (opts.round) try round_dense.Lane.load(device, &rows) else null;
+        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .ozaki = ozl.oz, .ozaki_moe = ozl.ozm, .ozaki_small = ozl.ozs, .ozaki_moe_small = ozl.ozms, .fast_decode = fd, .exact = xl, .round = rl };
+    }
+
+    pub fn ozakiSmall(p: *const Pipes) ?*const x3_oz.small.Pipelines {
+        if (p.ozaki_small) |*q| return q;
+        return if (p.ozaki) |*o| &o.small_pipes else null;
+    }
+
+    pub fn ozakiMoeSmall(p: *const Pipes) ?*const x3_oz_moe.small.Pipelines {
+        if (p.ozaki_moe_small) |*q| return q;
+        return if (p.ozaki_moe) |*o| &o.small_pipes else null;
     }
 
     pub fn deinit(p: *Pipes) void {
+        if (p.round) |*l| l.deinit();
+        if (p.exact) |*l| l.deinit();
+        if (p.ozaki_moe_small) |*q| q.deinit();
+        if (p.ozaki_small) |*q| q.deinit();
+        if (p.ozaki_moe) |*q| q.deinit();
+        if (p.ozaki) |*q| q.deinit();
         if (p.fast) |*fp| fp.deinit();
+        if (p.tensorops_moe) |*tp| tp.deinit();
+        if (p.tensorops) |*tp| tp.deinit();
+        if (p.fast_decode) |*fd| fd.deinit();
         p.proj.deinit();
         p.gate_up.deinit();
         p.experts.deinit();
     }
 };
 
-/// Maximum rows per fast ungrouped MoE chunk given `topk` (respects `moe_plan_max_rows` = 224 gate+up slots).
+/// Maximum rows per fast ungrouped MoE chunk given `topk` (keeps main's 224-slot gate/up grouping budget).
 pub fn fastMaxRows(topk: u32) u32 {
     const k = @max(topk, 1);
-    const by_plan: u32 = @intCast(x3_fast.moe_plan_max_rows / (2 * k));
+    const by_plan: u32 = @intCast(@min(x3_fast.moe_plan_max_rows, 224) / (2 * k));
     return @min(fast_max_rows, @max(by_plan, 1));
 }
 
@@ -74,7 +179,7 @@ pub fn canFastExperts(t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, r
 }
 
 /// Each linear's K x N of an EXL3 pack: the kernels decode whole 128-value Hadamard blocks on both sides.
-fn shapes(c: *const Config, out: *[11][2]usize) []const [2]usize {
+pub fn shapes(c: *const Config, out: *[11][2]usize) []const [2]usize {
     const kg = @as(usize, c.heads) / c.o_groups * c.head_dim;
     out[0..10].* = .{
         .{ c.hidden, c.q_lora },                          .{ c.hidden, c.head_dim },
@@ -93,21 +198,33 @@ pub fn check(c: *const Config) !void {
     if (c.format != .exl3) return;
     if (c.o_groups > max_groups) return error.UnsupportedShape;
     var buf: [11][2]usize = undefined;
-    for (shapes(c, &buf)) |s| _ = try x3.scratchBytes(s[0], s[1], max_rows);
+    for (shapes(c, &buf), 0..) |s, i| {
+        const cap: usize = if (i == 9) head_max_rows else max_rows;
+        _ = try x3.scratchBytes(s[0], s[1], cap);
+    }
     _ = try x3.gate_up.scratchBytes(c.hidden, c.expert_width, max_rows);
 }
 
 /// wo_a's groups an EXL3 pack may hold (the release has 8).
 pub const max_groups = 8;
 
-/// Scratch of one launch at the widest linear (including fast 18-row MoE), or 0 for the release's format.
+/// Scratch of one launch at the widest linear; the vocab head and exact experts stay at 16 rows.
 pub fn scratchBytes(c: *const Config) !usize {
     if (c.format != .exl3) return 0;
     var most: usize = 0;
     var buf: [11][2]usize = undefined;
-    for (shapes(c, &buf)) |s| most = @max(most, try x3.scratchBytes(s[0], s[1], max_rows));
+    for (shapes(c, &buf), 0..) |s, i| {
+        const cap: usize = if (i == 9) head_max_rows else max_rows; // shapes() tenth entry is the vocab head
+        most = @max(most, try x3.scratchBytes(s[0], s[1], cap));
+    }
     const gu = try x3.gate_up.scratchBytes(c.hidden, c.expert_width, max_rows);
-    const call: xe.Call = .{ .rows = max_rows, .k = c.hidden, .n = c.expert_width, .experts = c.experts, .topk = c.topk };
+    const call: xe.Call = .{
+        .rows = xe_max_rows,
+        .k = c.hidden,
+        .n = c.expert_width,
+        .experts = c.experts,
+        .topk = c.topk,
+    };
     const fast_slots: usize = @as(usize, fastMaxRows(c.topk)) * c.topk;
     const fast_moe = try x3_fast.moeScratchBytes(c.hidden, c.expert_width, fast_slots);
     return @max(@max(most, gu), @max(xe.scratchBytes(call), fast_moe));
@@ -121,53 +238,201 @@ fn at(r: Ref, bytes: usize) Ref {
     return .{ .buf = r.buf, .off = r.off + bytes };
 }
 
-/// x [rows][k] bf16 through `m` into y [rows][n] (bf16 or fp32), 16 rows a launch; `scratch` holds one launch.
+/// Rows per launch that fit the scratch: the request, capped at 256 normally and 16 for the wide vocab head.
+pub fn chunkRows(k: usize, n: usize, rows: u32, scratch_bytes: usize) !u32 {
+    const cap = @min(rows, max_rows);
+    const head_cap = @min(rows, head_max_rows);
+    if (try x3.scratchBytes(k, n, cap) <= scratch_bytes) return cap;
+    if (try x3.scratchBytes(k, n, head_cap) <= scratch_bytes) return head_cap;
+    return error.ScratchTooSmall;
+}
+
+/// x [rows][k] bf16 through `m` into y [rows][n] (bf16 or fp32); `scratch` holds one launch.
 pub fn proj(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !void {
+    if (rows == 0) return;
+    if (round_dense.entry(p, m)) |ent| return round_dense.proj(p, e, m, ent, in, out, rows, f32_out, scratch);
+    if (p.tensorops) |*to| {
+        if (try x3_to.encodeDense(to, e, m, view(in), view(out), .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 })) return;
+    }
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.proj(if (p.ozaki) |*o| o else null, ozs, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
+    if (p.fast_decode) |fd| {
+        if (x3_fd.eligible(m, rows) and m.n % 128 == 0) {
+            try x3_fd.encodeHybrid(&fd, &p.proj, e, m, view(in), view(out), view(scratch), rows, f32_out, true);
+            return;
+        }
+    }
+    try projExact(p, e, m, in, out, rows, f32_out, scratch);
+}
+
+/// The exact lane: rotate_in, the row kernels and rotate_out through `scratch`, its trailing barrier kept.
+fn projExact(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !void {
     const ob: usize = if (f32_out) 4 else 2;
+    const step = try chunkRows(m.k, m.n, rows, scratch.buf.length() -| scratch.off);
     var r: u32 = 0;
-    while (r < rows) : (r += max_rows) {
-        const n = @min(max_rows, rows - r);
+    while (r < rows) : (r += step) {
+        const n = @min(step, rows - r);
         const rs: x3.Rows = .{ .count = n, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 };
         try x3.encode(&p.proj, e, m, view(at(in, r * m.k * 2)), view(at(out, r * m.n * ob)), view(scratch), rs);
+        if (r + step < rows) e.barrier();
     }
+}
+
+/// `proj` for a wave the caller closes: the fused launch writes `out` with no scratch and no trailing barrier.
+pub fn projWave(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !void {
+    if (rows == 0) return;
+    if (round_dense.entry(p, m)) |ent| return round_dense.proj(p, e, m, ent, in, out, rows, f32_out, scratch);
+    if (p.tensorops) |*to| {
+        const rs: x3.Rows = .{
+            .count = rows,
+            .x_stride = m.k,
+            .y_stride = m.n,
+            .output = if (f32_out) .f32 else .bf16,
+        };
+        if (try x3_to.encodeDense(to, e, m, view(in), view(out), rs)) return;
+    }
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.proj(if (p.ozaki) |*o| o else null, ozs, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
+    if (p.fast_decode) |fd| {
+        if (x3_fd.eligible(m, rows) and m.n % 128 == 0) {
+            try x3_fd.encodeHybrid(&fd, &p.proj, e, m, view(in), view(out), view(scratch), rows, f32_out, false);
+            return;
+        }
+    }
+    try projExact(p, e, m, in, out, rows, f32_out, scratch);
+}
+
+/// Batched dense projections sharing shape `(K, N)` on Ozaki V2; false lets the caller loop per group.
+pub fn projBatch(p: *const Pipes, e: mtl.ComputeEncoder, mats: []const Matrix, ins: []const Ref, outs: []const Ref, rows: u32, f32_out: bool) !bool {
+    if (p.ozaki) |*oz| return x3_oz_lane.projBatch(oz, e, mats, ins, outs, rows, f32_out);
+    return false;
+}
+
+/// One projection of a wave the caller closes: its matrix, its input and the output it lands in.
+pub const Wave = struct { m: Matrix, in: Ref, out: Ref, f32_out: bool = false };
+
+/// A wave of one to eight projections: every sums launch back to back, one barrier, every rotate_out.
+pub fn projWaveBatch(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !void {
+    if (rows == 0 or items.len == 0) return;
+    if (try round_dense.waveBatch(p, e, items, rows, scratch, trail_barrier)) return;
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.projWaveBatch(ozs, &p.proj, e, items, rows, scratch, trail_barrier)) return;
+    if (p.fast_decode) |fd| {
+        var fast = items.len <= 8;
+        for (items) |it| if (!x3_fd.eligible(it.m, rows) or it.m.n % 128 != 0 or (p.ozakiSmall() != null and x3_oz.small.eligible(it.m, rows))) {
+            fast = false;
+            break;
+        };
+        if (fast) {
+            var v: [8]x3_fd.WaveItem = undefined;
+            for (items, 0..) |it, i| v[i] = .{ .m = it.m, .in = view(it.in), .out = view(it.out), .f32_out = it.f32_out };
+            try x3_fd.encodeWave(&fd, &p.proj, e, v[0..items.len], rows, view(scratch), trail_barrier);
+            return;
+        }
+    }
+    if (try walkWave(p, e, items, rows, scratch, trail_barrier)) return;
+    for (items) |it| try proj(p, e, it.m, it.in, it.out, rows, it.f32_out, scratch);
+}
+
+/// Rows of a wave on the exact lane (decode's verify launches); the scratch of 256 rows holds eight such launches.
+pub const wave_max_rows = 16;
+/// A wave no fast kernel takes, its stages side by side on the exact lane in `proj`'s bytes; false: not taken.
+pub fn walkWave(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !bool {
+    // tensorops cannot take fewer than min_rows rows so the independent walks can share barriers
+    if ((p.tensorops != null and rows >= x3_to.min_rows) or rows > wave_max_rows or items.len > x3_wave.max_items) return false;
+    var v: [x3_wave.max_items]x3_wave.Item = undefined;
+    for (items, 0..) |it, i| {
+        if (p.fast_decode != null and x3_fd.eligible(it.m, rows) and it.m.n % 128 == 0) return false;
+        if (p.ozakiSmall() != null and x3_oz.small.eligible(it.m, rows)) return false;
+        v[i] = .{ .m = it.m, .x = view(it.in), .y = view(it.out), .f32_out = it.f32_out };
+    }
+    return x3_wave.encode(&p.proj, e, v[0..items.len], rows, view(scratch), trail_barrier);
 }
 
 /// The shared expert's w1 and w3 on x [rows][k], its clamped SwiGLU into y and that SwiGLU's act_quant into yq.
 pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in: Ref, y: Ref, yq: Ref, rows: u32, limit: f32, scratch: Ref) !void {
+    if (try round_dense.gateUp(p, e, w1, w3, in, y, yq, rows, limit, scratch)) return;
+    if (p.tensorops) |*to| {
+        if (p.tensorops_moe) |*moe| {
+            const rs: x3.Rows = .{ .count = rows, .x_stride = w1.k, .y_stride = w1.n };
+            if (rows >= x3_to.min_rows and x3_to.supports(w1, rows, rs) and x3_to.supports(w3, rows, rs)) {
+                _ = try x3_to.encodeDense(to, e, w1, view(in), view(y), rs);
+                _ = try x3_to.encodeDense(to, e, w3, view(in), view(yq), rs);
+                e.barrier();
+                x3_to_moe.encodeSwigluActq(moe, e, view(y), view(yq), view(y), view(yq), rows, @intCast(w1.n), limit);
+                return;
+            }
+        }
+    }
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.gateUp(ozs, &p.gate_up, e, w1, w3, in, y, yq, rows, limit, scratch)) return;
+    if (p.fast_decode) |fd| {
+        if (x3_fd.eligible(w1, rows) and x3_fd.eligible(w3, rows) and w1.n % 128 == 0 and w1.n == w3.n) {
+            try x3_fd.encodeGateUp(&fd, &p.gate_up, e, w1, w3, view(in), view(y), view(yq), rows, limit, view(scratch));
+            return;
+        }
+    }
     var r: u32 = 0;
     while (r < rows) : (r += max_rows) {
         const n = @min(max_rows, rows - r);
         const rs: x3.Rows = .{ .count = n, .x_stride = w1.k, .y_stride = w1.n };
         const yo = r * w1.n * 2;
         try x3.gate_up.encode(&p.proj, &p.gate_up, e, w1, w3, view(at(in, r * w1.k * 2)), view(at(y, yo)), view(at(yq, yo)), view(scratch), rs, limit);
+        if (r + max_rows < rows) e.barrier();
     }
 }
 
-/// The exact TwoSum routed experts of up to 16 rows: gate and up with the route weight inside, then down into `out`.
+/// Exact TwoSum routed experts up to 16 rows: gate and up include the route weight, then down into `out`.
 pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, r: xe.Route, act: Ref, out: Ref, scratch: Ref, c: xe.Call, limit: f32) !void {
     try xe.check(c, t);
     xe.up(&p.experts, e, cast(in), t, r, cast(act), cast(scratch), c, limit);
+    e.barrier();
     xe.down(&p.experts, e, cast(act), t, r, cast(out), cast(scratch), c);
 }
 
+/// True when the loaded MoE tensor path can take this call; its descriptors must hold the five served widths.
+pub fn canTensorOpsMoE(p: *const Pipes, t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, rows: u32) bool {
+    if (p.tensorops_moe == null or t.count == 0 or t.count > x3_to_moe.max_experts) return false;
+    if (!x3_to_moe.descriptorsSupported(.{ .buffer = t.gate.buf, .offset = t.gate.off }, t.count)) return false;
+    if (!x3_to_moe.descriptorsSupported(.{ .buffer = t.up.buf, .offset = t.up.off }, t.count)) return false;
+    if (!x3_to_moe.descriptorsSupported(.{ .buffer = t.down.buf, .offset = t.down.off }, t.count)) return false;
+    return x3_to_moe.supports(.{ .scratch = .{ .act_bytes = 0, .eout_bytes = 0 }, .rows = rows, .experts = t.count, .picks = topk, .hidden = hidden, .width = expert_width, .limit = 10.0 });
+}
+
+/// Count a loaded MoE lane's call that stayed on the exact kernels.
+pub fn noteMoeFallback() void {
+    x3_to_moe.noteFallback();
+}
+
+pub const MoeScratch = x3_to_moe.Scratch;
+
+/// Routed MoE through the plan and six TensorOps buckets, then the fused act_quant and combine.
+pub fn expertsTensorOps(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, picks: Ref, wts: Ref, shared_down: Ref, out: Ref, act: Ref, eout: Ref, scratch: MoeScratch, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool) !bool {
+    const moe = if (p.tensorops_moe) |*m| m else {
+        x3_to_moe.noteFallback();
+        return false;
+    };
+    const gate_desc = x3.View{ .buffer = t.gate.buf, .offset = t.gate.off };
+    const up_desc = x3.View{ .buffer = t.up.buf, .offset = t.up.off };
+    const down_desc = x3.View{ .buffer = t.down.buf, .offset = t.down.off };
+    return x3_to_moe.encodeMoE(moe, e, gate_desc, up_desc, down_desc, view(picks), view(wts), view(shared_down), view(in), view(act), view(eout), view(out), .{
+        .scratch = scratch,
+        .rows = rows,
+        .experts = t.count,
+        .picks = topk,
+        .hidden = hidden,
+        .width = expert_width,
+        .limit = limit,
+        .has_shared = has_shared,
+    });
+}
+
+/// A combine's hyper-connection post, written by the same launch as the combine (see expertsFastPost).
+pub const HcPost = x3_fast.encode.HcPost;
+
 /// Fast Metal 3.2 routed MoE (chip-aware W=8/moe128) with fused rot_swiglu_prerotate and rot_combine.
-pub fn expertsFast(
-    fp: *const x3_fast.Pipelines,
-    e: mtl.ComputeEncoder,
-    in: Ref,
-    t: xe.Tables,
-    picks: Ref,
-    wts: Ref,
-    shared_down: Ref,
-    out: Ref,
-    scratch: Ref,
-    rows: u32,
-    hidden: u32,
-    expert_width: u32,
-    topk: u32,
-    limit: f32,
-    has_shared: bool,
-) !void {
+pub fn expertsFast(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, picks: Ref, wts: Ref, shared_down: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool) !void {
+    return expertsFastPost(fp, e, in, t, picks, wts, shared_down, out, scratch, rows, hidden, expert_width, topk, limit, has_shared, null);
+}
+
+/// expertsFast whose combine, given `hc`, also writes the hyper-connection post of its output in the same launch.
+pub fn expertsFastPost(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, picks: Ref, wts: Ref, shared_down: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) !void {
     const slots: usize = @as(usize, rows) * topk;
     const gu_slots: usize = slots * 2;
     const gu_part = try x3_fast.partialsOffset(hidden, expert_width, gu_slots);
@@ -176,6 +441,16 @@ pub fn expertsFast(
     const routes_bytes = x3_fast.align16(gu_slots * 4);
     const fused_ids = at(scratch, tail_off);
     const fused_sources = at(scratch, tail_off + routes_bytes);
+    // two rows and up of a halves-5 mcg table group by expert; the plans take the bucketed planner's unused bytes
+    const grouped = t.h5_mcg and rows >= 2 and slots <= x3_fast.moe_rows_max_slots and !fp.prefer_moe128;
+    const dn_plan = at(scratch, tail_off - x3_fast.moe_plan_bytes);
+    const gu_plan = at(dn_plan, x3_fast.moe_rows_plan_bytes);
+    if (grouped) try x3_fast.encode.encodeRowsPlan(fp, e, view(picks), view(dn_plan), .{
+        .slots = @intCast(slots),
+        .experts = t.count,
+        .gu_n = expert_width,
+        .dn_n = hidden,
+    });
 
     x3_fast.encode.encodeGateUpRoutes(fp, e, view(picks), view(fused_ids), view(fused_sources), .{
         .rows = rows,
@@ -197,7 +472,7 @@ pub fn expertsFast(
         .input_rows = rows,
         .output_rows = gu_slots,
         .routes = .{ .ids = view(fused_ids), .repeat = 1 },
-    }, .{ .no_epilogue = true });
+    }, .{ .no_epilogue = true, .no_mul1 = t.no_mul1, .h5_mcg = t.h5_mcg, .rows_plan = if (grouped) view(gu_plan) else null });
 
     const gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots);
     const gu_sums_gate = at(scratch, gu_sums_off);
@@ -237,10 +512,10 @@ pub fn expertsFast(
         .input_rows = slots,
         .output_rows = slots,
         .routes = .{ .ids = view(picks), .repeat = 1 },
-    }, .{ .prerotated = true, .no_epilogue = true });
+    }, .{ .prerotated = true, .no_epilogue = true, .no_mul1 = t.no_mul1, .h5_mcg = t.h5_mcg, .rows_plan = if (grouped) view(dn_plan) else null });
 
     const dn_sums_off = try x3_fast.sumsOffset(expert_width, slots);
-    x3_fast.encode.encodeRotCombine(
+    x3_fast.encode.encodeRotCombineTail(
         fp,
         e,
         view(at(scratch, dn_sums_off)),
@@ -248,6 +523,7 @@ pub fn expertsFast(
         view(picks),
         down_desc,
         view(out),
+        hc,
         .{
             .rows = rows,
             .n = hidden,
@@ -260,19 +536,60 @@ pub fn expertsFast(
     );
 }
 
+/// The shared expert and the routed experts in six overlapped stages (exl3_decode_lane.zig holds the schedule).
+pub fn moeFastDecode(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32) !void {
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    const os = p.ozakiSmall();
+    return x3_dec.moeFastDecodeWith(fd, os, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit);
+}
+/// The overlap schedule's pure gate: fast pipelines plus every shape and scratch constraint.
+pub fn fastDecodeEligible(p: *const Pipes, w1: Matrix, w3: Matrix, w2: Matrix, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32) bool {
+    if (p.fast == null or p.fast_decode == null) return false;
+    return x3_dec.eligible(w1, w3, w2, rows, hidden, expert_width, topk, scratch);
+}
+
+/// The shared w1/w3 sum slices for the overlap schedule's first two waves.
+pub fn fastDecodeSharedViews(w1: Matrix, w2: Matrix, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32) !x3_dec.SharedViews {
+    return x3_dec.sharedViews(w1, w2, rows, hidden, expert_width, topk, scratch);
+}
+
+/// One shared projection's fast-decode sums; the caller places the barrier for the wave.
+pub fn fastDecodeSums(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32) !void {
+    if (p.ozakiSmall()) |ozs| if (x3_oz.small.eligible(m, rows)) return x3_oz.small.encodeSums(ozs, e, m, view(in), sums, rows);
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    try x3_fd.encodeSums(fd, e, m, view(in), sums, rows);
+}
+pub fn fastDecodeSumsStart(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32, slot: usize, allow_ozaki: bool) !u32 {
+    if (p.ozakiSmall()) |ozs| {
+        const ep = try x3_oz_lane.fastSumsStart(ozs, e, m, in, sums, rows, slot, allow_ozaki);
+        if (ep != 0) return ep;
+    }
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    try x3_fd.encodeSums(fd, e, m, view(in), sums, rows);
+    return 0;
+}
+
+/// The overlap schedule after its first two waves (exl3_decode_lane.zig holds the stages).
+pub fn moeFastDecodeRest(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32) !void {
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    return x3_dec.moeFastDecodeRest(fd, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit);
+}
+
+/// moeFastDecodeRest whose combine, given `hc`, also writes the hyper-connection post of its output.
+pub fn moeFastDecodeRestPost(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, hc: ?x3_fast.encode.HcPost) !void {
+    const os = p.ozakiSmall();
+    errdefer if (os) |o| o.clearSharedEpochs();
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    return x3_dec.moeFastDecodeRestPostWith(fd, os, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit, hc);
+}
+
 fn cast(r: Ref) xe.Ref {
     return .{ .buf = r.buf, .off = r.off };
 }
 
-test "an EXL3 config's scratch holds its widest launch and the release's takes none" {
-    var c: Config = .{};
-    try std.testing.expectEqual(@as(usize, 0), try scratchBytes(&.{ .format = .release_fp8 }));
-    try check(&c);
-    try std.testing.expectEqual(@as(u32, 18), fastMaxRows(6));
-    try std.testing.expectEqual(@as(u32, 14), fastMaxRows(8));
-    try std.testing.expect((try scratchBytes(&c)) >= 16 * 5120 * 2 + 16 * @as(usize, c.vocab) * 4);
-    try std.testing.expect((try scratchBytes(&c)) >= try x3_fast.moeScratchBytes(c.hidden, c.expert_width, 18 * 6));
-    c.q_lora = 1200;
-    try std.testing.expectError(error.UnsupportedExl3Shape, check(&c));
-    try std.testing.expectError(error.UnsupportedExl3Shape, scratchBytes(&c));
+test {
+    _ = @import("exl3_lane_test.zig");
 }

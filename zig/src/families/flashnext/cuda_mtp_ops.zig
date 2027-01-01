@@ -61,7 +61,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         }
 
         /// A lane of the head's grouped pass: its draft's cache and pages.
-        fn headLane(d: *Draft, rows: usize, score_rows: u64) batch.Lane {
+        pub fn headLane(d: *Draft, rows: usize, score_rows: u64) batch.Lane {
             return .{ .seq = .{ .media = null, .conv = &.{}, .state = &.{}, .kc = (&d.kc)[0..1], .vc = (&d.vc)[0..1], .ikc = (&d.ikc)[0..1], .pooled = (&d.pooled)[0..1], .pg = d.pg, .tail = d.kc, .history = &d.unused_history, .cap = d.cap, .scores = score_rows }, .pos = d.len, .rows = rows };
         }
 
@@ -95,12 +95,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 // the same copies and row best in the same order, inside the window's graph when it has one
                 var tail: graph_tail.Tail = .{};
                 if (keeps) {
-                    tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = ple_tail_n * wide * 2 };
-                    tail.after = .{ .dst = d.saved.ptr + d.layout.nrow_at, .n = n * wide * 2 };
+                    tail.before = .{ .dst = d.saved_tail, .src = seq.tail.ptr, .n = ple_tail_n * wide * 2 };
+                    tail.after = .{ .dst = d.saved_nrow, .n = n * wide * 2 };
                 }
                 if (ahead) {
                     tail.head = o.h;
-                    tail.scores = d.logits.ptr;
+                    tail.scores = if (hooks.logits_out != 0) hooks.logits_out else d.logits.ptr; // on pieces: out
                     tail.vocab = vocab;
                     tail.rows = n;
                     tail.best = d.best.ptr;
@@ -110,9 +110,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, with);
                 d.best_queued = ahead;
             } else {
-                if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+                if (keeps) try copyAsync(o.stream(), d.saved_tail, seq.tail.ptr, ple_tail_n * wide * 2);
                 try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, hooks);
-                if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow, n * wide * 2);
+                if (keeps) try copyAsync(o.stream(), d.saved_nrow, o.e.batch_s.?.ple_nrow, n * wide * 2);
             }
         }
         /// The head's work over a sequence: pass, verify, rollback, forward, chains.
@@ -134,16 +134,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return o.e.stream.*;
                 }
 
-                /// Prompt rows [at, stop): the pass and its streams, then the head over rows.
-                pub fn prefillChunk(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
+                /// Prompt rows [at, stop) (keeping `marks`), their streams, then the head. `next` is Hooks.next.
+                pub fn prefillChunk(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark, next: []const u32) !void {
                     if (stop > d.cap or stop <= at or stop - at > d.rows_cap) return error.PromptTooLong;
                     if (seq.fed != at or d.len != at or d.drafted != 0 or d.pending != 0) return error.PositionMismatch;
                     d.media = if (seq.media) |*m| m.view() else null;
                     const last = stop == ids.len;
-                    try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks });
+                    try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .stream_rows = .{ .bases = d.stream_blocks, .rows = Draft.streamRows(d.rows_cap) }, .prompt = true, .marks = marks, .next = next });
                     const head_to = @min(stop, ids.len - 1);
                     if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
-                    if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
+                    if (last) d.prompt_last = d.streamAt(stop - 1 - at);
                 }
 
                 /// The whole prompt a chunk of the engine's rows at a time, from an empty head cache.
@@ -152,7 +152,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     var at: usize = 0;
                     while (at < ids.len) {
                         const stop = @min(ids.len, at + @min(o.e.chunk, d.rows_cap));
-                        try o.prefillChunk(seq, d, ids, at, stop, .{ .{}, .{} });
+                        try o.prefillChunk(seq, d, ids, at, stop, .{ .{}, .{} }, ids[stop..@min(ids.len, stop + (stop - at))]);
                         at = stop;
                     }
                 }
@@ -198,7 +198,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         p.rows = m;
                         p.pos0 = d.len;
                         try p.stage(next[at..][0..m]);
-                        const one: pieces.Piece(Self, batch.Pass(Tri)) = .{ .o = o, .p = &p, .d = d, .input = rows + at * wide * 2, .m = m, .last = at + m == next.len, .score = at + m == next.len and scores, .kv_only = lean };
+                        // on pages a piece past the first block of streams is gathered into the pass's free rows first
+                        const paged = d.stream_blocks.len > 0 and rows == d.streams.ptr and at + m > mtp.max_rows;
+                        if (paged) try d.gatherStreams(&p, at, m);
+                        const one: pieces.Piece(Self, batch.Pass(Tri)) = .{ .o = o, .p = &p, .d = d, .input = if (paged) s.h else rows + at * wide * 2, .m = m, .last = at + m == next.len, .score = at + m == next.len and scores, .kv_only = lean };
                         try pieces.runPiece(one, score_rows);
                         d.len += m;
                         at += m;
@@ -218,12 +221,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 pub fn pick(o: Self, d: *Draft, position: u64, sm: ?Sampling) !Pick {
                     return @import("cuda_draft_draw.zig").NS(S).single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on and o.main == null);
                 }
-
                 /// One shared verify group completes its reductions before drawing in stream order.
                 pub fn drawsMany(o: Self, scores: u64, ds: []const *Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32) !void {
-                    return @import("cuda_draw_batch.zig").NS(S).drawsMany(o.h, o.stream(), o.e.gpa, scores, ds, sms, masks, outs);
+                    return o.drawsManyReady(scores, ds, sms, masks, outs, false);
                 }
-
+                pub fn drawsManyReady(o: Self, scores: u64, ds: []const *Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32, ready: bool) !void {
+                    return @import("cuda_draw_batch.zig").NS(S).drawsManyReady(o.h, o.stream(), o.e.gpa, scores, ds, sms, masks, outs, ready);
+                }
                 /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts.
                 pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
                     out.n = 0;
@@ -319,10 +323,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 pub fn draftMany(o: Self, ds: []const *Draft, nexts: []const []const u32, rows: []const u64, counts: []const usize, positions: []const u64, sms: []const ?Sampling, confidences: []const f64, outs: []const *Chain) !void {
                     return module.draftMany(o, ds, nexts, rows, counts, positions, sms, confidences, outs);
                 }
-
                 /// One forward over the window `ids` from seq.fed: scores and streams.
                 pub fn verify(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32) !void {
                     if (o.main) |m| return m.verify(m.ptr, seq, d, ids);
+                    return o.verifyIn(seq, d, ids, try d.windowScores()); // refused on pieces before any state moves
+                }
+
+                /// `verify`, the scores first in `out` ([rows, vocab]); on pieces each row then goes to its own piece.
+                pub fn verifyIn(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, out: u64) !void {
+                    if (o.main != null) return error.UnsupportedRankOperation;
+                    const scores = if (d.logit_paged) out else d.logits.ptr;
                     o.e.round_graph.clear();
                     const n = ids.len;
                     if (!mtp.rowsOk(n)) return error.WindowTooWide;
@@ -334,13 +344,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     d.rows = n;
                     d.history = seq.history;
                     @memcpy(d.ids[0..n], ids);
-                    const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").NS(S).verifyHostLogits() };
+                    const hooks: batch.Hooks = .{ .logits = .all, .logits_out = scores, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").NS(S).verifyHostLogits() };
                     try verifyTail(o, seq, d, ids, hooks, keeps);
+                    d.window_scores = scores;
                     d.open = keeps;
                 }
-
-                /// Several streams' windows in one forward; `out` takes all scores.
+                /// Several streams' windows in one forward; `out` takes scores or `greedy_best` takes fp32 argmax.
                 pub fn verifyMany(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64) !void {
+                    return o.verifyManyBest(seqs, ds, idss, out, null);
+                }
+                pub fn verifyManyBest(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64, greedy_best: ?@import("cuda_head_screen.zig").NS(S).GreedyBestOut) !void {
                     if (o.main != null) return error.UnsupportedRankOperation;
                     // every window refused before any stream's state moves
                     for (seqs, idss, ds) |seq, ids, d| {
@@ -359,14 +372,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         d.rows = n;
                         d.history = seq.history;
                         @memcpy(d.ids[0..n], ids);
-                        if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
-                        w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
+                        if (keeps) try copyAsync(o.stream(), d.saved_tail, seq.tail.ptr, ple_tail_n * wide * 2);
+                        w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = if (d.logit_paged or o.e.collective == null) 0 else d.logits.ptr };
                     }
-                    try o.e.windows(Tri, o.tri, wins, out);
+                    try o.e.windowsBest(Tri, o.tri, wins, out, greedy_best);
                     var row0: usize = 0;
                     for (ds, idss, wins) |d, ids, w| {
+                        d.window_scores = out + row0 * vocab * 2; // a paged draft's draws read its rows here
                         const keeps = w.keep != null;
-                        if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow + row0 * wide * 2, ids.len * wide * 2);
+                        if (keeps) try copyAsync(o.stream(), d.saved_nrow, o.e.batch_s.?.ple_nrow + row0 * wide * 2, ids.len * wide * 2);
                         d.open = keeps;
                         row0 += ids.len;
                     }
@@ -380,7 +394,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try o.lateCtl(d);
                     return true;
                 }
-
                 /// The log's first pending row | its pending rows << 16 on the device (fn_late's ctl), in stream order.
                 fn lateCtl(o: Self, d: *const Draft) !void {
                     const st = o.stream();
@@ -458,17 +471,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     d.open = false;
                 }
             };
-        }
-
-        test "a grouped head's lane carries its draft's page table" {
-            var d: Draft = undefined;
-            d.pg = .{ .pt = 0x7000, .ps = 4096, .ptok = 256 };
-            d.len = 300;
-            d.cap = 1024;
-            const l = headLane(&d, 3, 0);
-            try std.testing.expectEqual(d.pg, l.seq.pg);
-            try std.testing.expectEqual(@as(usize, 300), l.pos);
-            try std.testing.expectEqual(@as(usize, 3), l.rows);
         }
 
         test "graph tail: a rank keeps eager copies and its draw's row best with the switch on" {

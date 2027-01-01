@@ -1,6 +1,6 @@
 //! Host regressions use no shaders, model or GPU execution.
 const std = @import("std");
-pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
+pub fn tests(b: *std.Build, test_step: *std.Build.Step, build_options: *std.Build.Module, optimize: std.builtin.OptimizeMode) void {
     const real_metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = b.graph.host });
     const recording = b.createModule(.{ .root_source_file = b.path("zig/qwen27_quant_metal.zig"), .target = b.graph.host, .imports = &.{.{ .name = "real_metal", .module = real_metal }} });
     const quant_sources = b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/sources.zig") });
@@ -10,9 +10,18 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     const quant_run = b.addRunArtifact(quant_test);
     test_step.dependOn(&quant_run.step);
     b.step("test-qwen27-quant-host", "Prepared head cache identity and prompt row capacity without a GPU").dependOn(&quant_run.step);
+    const vocab = b.createModule(.{ .root_source_file = b.path("zig/qwen27_draft_vocab_host.zig"), .target = b.graph.host, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "metal", .module = recording }, .{ .name = "kernel_sources", .module = quant_sources } } });
+    vocab.addImport("core", vocab);
+    b.step("test-dflash-pruned-vocab-host", "Actual draft-only row copies, mapping, allocation unwinds and unchanged target verification").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = vocab })).step);
     const mixed = b.createModule(.{ .root_source_file = b.path("zig/qwen27_mixed_host.zig"), .target = b.graph.host, .imports = &.{.{ .name = "contract", .module = @import("kernel_contract.zig").module(b, b.graph.host, .debug) }} });
     mixed.addImport("core", mixed);
     b.step("test-qwen27-mixed-host", "The production attention projection stage has no slice dispatch").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mixed, .filters = &.{"qwen27 mixed:"} })).step);
+    const yarn_precise = b.step("test-qwen27-yarn-precise-host", "Qwen27 Metal YaRN RoPE's precise sine and cosine, plain RoPE's main calls, Debug and ReleaseSafe");
+    for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe }) |mode| {
+        const run = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/qwen27_yarn_precise_host.zig"), .target = b.graph.host, .optimize = mode }) }));
+        yarn_precise.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
     const loop_cfg = b.createModule(.{ .root_source_file = b.path("zig/sensenova_loop_config_host.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     loop_cfg.addImport("core", loop_cfg);
     const loop_cfg_run = b.addRunArtifact(b.addTest(.{ .root_module = loop_cfg, .filters = &.{"SenseNova loop config table:"} }));
@@ -41,14 +50,24 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     const flight_fallback = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/qwen27/flight_fallback.zig"), .target = b.graph.host }) }));
     b.step("test-qwen27-flight-fallback-host", "A queued decode flight that cannot stage takes the sync step, without a GPU").dependOn(&flight_fallback.step);
     test_step.dependOn(&flight_fallback.step);
+    const qtip = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/core/qtip325.zig"), .target = b.graph.host }) }));
+    b.step("test-qtip325-host", "QTIP bitshift-trellis 3.25-bit window decode and Viterbi encode on the host").dependOn(&qtip.step);
+    test_step.dependOn(&qtip.step);
+    // the pair's start-up order on a fake kit: every failed step releases what it made, once (no Metal, no link)
+    const pair_start = b.createModule(.{ .root_source_file = b.path("zig/src/pair_rows_start_test.zig"), .target = b.graph.host, .optimize = .debug });
+    const pair_start_run = b.addRunArtifact(b.addTest(.{ .root_module = pair_start, .filters = &.{"pair start:"} }));
+    pair_start_run.has_side_effects = true;
+    test_step.dependOn(&pair_start_run.step);
+    b.step("test-qwen27-pair-start-host", "The pair's start-up releases each object once when any step fails").dependOn(&pair_start_run.step);
     const metrics = b.createModule(.{ .root_source_file = b.path("zig/src/metal/pass_metrics.zig"), .target = b.graph.host });
     b.step("test-qwen27-pass-metrics-host", "Pass timing and forwarding allocator without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = metrics })).step);
     const submission = b.createModule(.{ .root_source_file = b.path("zig/src/families/qwen27/submission.zig"), .target = b.graph.host, .imports = &.{.{ .name = "metal", .module = real_metal }} });
     const submission_step = b.step("test-qwen27-metal4-host", "Check Qwen27 queue selection and record Metal submission without shaders");
     submission_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = submission })).step);
+    const command = b.createModule(.{ .root_source_file = b.path("zig/src/metal/command.zig"), .target = b.graph.host, .link_libc = true });
+    if (b.graph.host.result.os.tag == .macos) command.linkSystemLibrary("objc", .{});
+    submission_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = command, .filters = &.{"Metal submission stages:"} })).step);
     if (b.graph.host.result.os.tag == .macos) {
-        const command = b.createModule(.{ .root_source_file = b.path("zig/src/metal/command.zig"), .target = b.graph.host, .link_libc = true });
-        command.linkSystemLibrary("objc", .{});
         submission_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = command, .filters = &.{"Metal submission:"} })).step);
     }
     const mtp_flags = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_mtp_flags.zig"), .target = b.graph.host }) }));
@@ -82,16 +101,18 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     test_step.dependOn(&draws_run.step);
     b.step("test-qwen27-draws-host", "A sampled window's rows drawn on host threads equal the walk's tokens and first error").dependOn(&draws_run.step);
     const metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = b.graph.host });
-    const root = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_speed_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "metal", .module = metal }} });
+    const dflash_metal = b.createModule(.{ .root_source_file = b.path("zig/src/families/dflash/root.zig"), .target = b.graph.host, .imports = &.{.{ .name = "metal", .module = metal }} });
+    const root = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_speed_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "dflash", .module = dflash_metal } } });
     const run = b.addRunArtifact(b.addTest(.{ .root_module = root, .filters = &.{"qwen27 speed:"} }));
     run.has_side_effects = true;
     b.step("test-qwen27-speed-host", "Prompt tap guards, attention admission and cache failure ownership").dependOn(&run.step);
     const fake = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_speed_metal.zig"), .target = b.graph.host });
     const core = b.createModule(.{ .root_source_file = b.path("zig/qwen27_speed_core.zig"), .target = b.graph.host, .imports = &.{.{ .name = "metal", .module = fake }} });
     core.addImport("core", core);
-    const pass = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_pass_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "core", .module = core } } });
+    const dflash_fake = b.createModule(.{ .root_source_file = b.path("zig/src/families/dflash/root.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "core", .module = core } } });
+    const pass = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_pass_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "core", .module = core }, .{ .name = "dflash", .module = dflash_fake } } });
     b.step("test-qwen27-pass-host", "Count actual draft scratch allocations without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pass, .filters = &.{"qwen27 pass:"} })).step);
-    const memory = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_memory_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "core", .module = core } } });
+    const memory = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_memory_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "core", .module = core }, .{ .name = "dflash", .module = dflash_fake } } });
     const memory_run = b.addRunArtifact(b.addTest(.{ .root_module = memory, .filters = &.{"qwen27 memory:"} }));
     test_step.dependOn(&memory_run.step);
     b.step("test-qwen27-memory-host", "Prompt scratch and working-set fit without a GPU").dependOn(&memory_run.step);
@@ -110,9 +131,9 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     keep.has_side_effects = true;
     b.step("test-qwen27-keep-host", "Actual shared round keep with a recording Metal facade").dependOn(&keep.step);
     var names: std.ArrayList([]const u8) = .empty;
-    tryNames(b, &names, @embedFile("../src/families/qwen27/gdn_test.zig"));
+    tryNames(b, &names, readSource(b, "zig/src/families/qwen27/gdn_test.zig"));
     tryNames(b, &names, @embedFile("../src/families/qwen27/attention_plan.zig"));
-    tryNames(b, &names, @embedFile("../src/families/qwen27/attention_test.zig"));
+    tryNames(b, &names, readSource(b, "zig/src/families/qwen27/attention_test.zig"));
     const plans = b.addRunArtifact(b.addTest(.{ .root_module = keep_module, .filters = names.items }));
     plans.has_side_effects = true;
     b.step("test-qwen27-plans-host", "Shared GDN and attention plans with no shaders or GPU").dependOn(&plans.step);
@@ -126,14 +147,25 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     }), .filters = &.{"qwen27 speed:"} }));
     equal.has_side_effects = true;
     b.step("test-qwen27-equality-host", "Shared lanes drafted, resumed and concurrent equality on the fake target").dependOn(&equal.step);
-    const resume_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .link_libc = true });
-    const resume_api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = resume_lanes }} });
+    const resume_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = optimize, .link_libc = true });
+    const resume_api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = b.graph.host, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = resume_lanes }} });
     const prompt_stats = b.createModule(.{ .root_source_file = b.path("zig/src/qwen27_prefill_stats_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "lanes", .module = resume_lanes }, .{ .name = "engine_api", .module = resume_api } } });
     const prompt_stats_run = b.addRunArtifact(b.addTest(.{ .root_module = prompt_stats, .filters = &.{"qwen27 prefill stats:"} }));
     prompt_stats_run.has_side_effects = true;
     test_step.dependOn(&prompt_stats_run.step);
     b.step("test-qwen27-prefill-stats-host", "Completed prompt passes through the lane host and server mailbox without a GPU").dependOn(&prompt_stats_run.step);
-    const idle_extents = b.createModule(.{ .root_source_file = b.path("zig/src/families/qwen27/idle_release_test.zig"), .target = b.graph.host, .link_libc = true });
+    const idle_adapter = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_idle.zig") });
+    const idle_extents = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/qwen27/idle_release_test.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "engine_api", .module = resume_api }, .{ .name = "lanes", .module = resume_lanes }, .{ .name = "idle_adapter", .module = idle_adapter } },
+    });
+    b.step("test-lane-host-rows", "Lane host rows persistence and idle writer drains").dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = resume_api,
+        .filters = &.{"lane_host_rows_test."},
+    })).step);
     const idle_step = b.step("test-qwen27-idle-release-host", "Exact serialized extents, quiet release, restore failures and pre-admission hooks without a GPU");
     idle_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = idle_extents })).step);
     // the Metal bridge's purgeable states, as numbers the Metal ABI defines: testable without a Mac
@@ -164,7 +196,8 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
         b.step("test-qwen27-gpu-ring-host", "Qwen27 Metal GPU next-token draw policy and lanes gpu_tokens parity on the CPU").dependOn(&ring_host.step);
         test_step.dependOn(&ring_host.step);
         dspineHost(b, dspineRecording(b));
-        fullCacheHost(b, mods.engine, api, mods.metal, mods.living);
+        fullCacheHost(b, mods.engine, api, mods.metal, mods.living, build_options);
+        @import("disk_identity_host.zig").qwen27Witness(b, mods.metal, mods.engine, api);
         b.step("test-sensenova-mtp-scratch-host", "SenseNova MTP scratch allocation sizes on the host").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.engine, .filters = &.{"mtp scratch"} })).step);
         const mac = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
         const mac_mods = @import("metal_targets.zig").metalEngineModules(b, mac, .Debug, draft_ids);
@@ -173,14 +206,14 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
         const empty = b.addWriteFiles().add("qwen27-mtp-compile-only.metallib", "");
         mac_mods.sources.addImport("nemotron_packed_metallib", @import("metal_targets.zig").embedded(b, empty, "nemotron_packed.metallib"));
         const mac_api = mac_mods.engine.import_table.get("engine_api").?;
-        const mac_host = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_served.zig"), .target = mac, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = mac_mods.metal }, .{ .name = "tensorfold", .module = mac_mods.engine }, .{ .name = "engine_api", .module = mac_api }, .{ .name = "living", .module = mac_mods.living } } });
+        const mac_host = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_served.zig"), .target = mac, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = mac_mods.metal }, .{ .name = "tensorfold", .module = mac_mods.engine }, .{ .name = "engine_api", .module = mac_api }, .{ .name = "living", .module = mac_mods.living }, .{ .name = "build_options", .module = build_options } } });
         handoffCompile(b, mac, mac_mods.metal, mac_mods.engine, mac_api, mac_host);
         const mtp_object = b.addObject(.{ .name = "qwen27-sensenova-mtp-compile", .root_module = b.createModule(.{
             .root_source_file = b.path("zig/qwen27_speed_compile.zig"),
             .target = mac,
             .optimize = .debug,
             .link_libc = true,
-            .imports = &.{ .{ .name = "metal", .module = mac_mods.metal }, .{ .name = "tensorfold", .module = mac_mods.engine }, .{ .name = "engine_api", .module = mac_api }, .{ .name = "qwen27_served", .module = mac_host } },
+            .imports = &.{ .{ .name = "metal", .module = mac_mods.metal }, .{ .name = "tensorfold", .module = mac_mods.engine }, .{ .name = "engine_api", .module = mac_api }, .{ .name = "qwen27_served", .module = mac_host }, .{ .name = "build_options", .module = build_options } },
         }) });
         _ = mtp_object.getEmittedBin();
         b.step("check-qwen27-sensenova-mtp-host", "Compile the real SenseNova MTP transformer as a Darwin object without linking or shaders").dependOn(&mtp_object.step);
@@ -192,11 +225,11 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     b.step("test-qwen27-handoff-rules-host", "Standing handoff resume rules without a GPU").dependOn(&handoff_run.step);
 }
 
-pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.Module, lanes: *std.Build.Module) void {
+pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.Module, lanes: *std.Build.Module, build_options: *std.Build.Module) void {
     const ownership = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_engine.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{.{ .name = "tensorfold", .module = engine }} });
     b.step("test-qwen-dense-route-host", "Existing 2B route and untied 9B and 27B route without weights").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ownership, .filters = &.{"a qwen3_5 checkpoint opens"} })).step);
     var dense_names: std.ArrayList([]const u8) = .empty;
-    inline for (.{ "config_test.zig", "weights_test.zig", "geometry_test.zig" }) |file| tryNames(b, &dense_names, @embedFile("../src/families/qwen27/" ++ file));
+    inline for (.{ "config_test.zig", "weights_test.zig", "geometry_test.zig" }) |file| tryNames(b, &dense_names, readSource(b, "zig/src/families/qwen27/" ++ file));
     inline for (.{ "dflash_checkpoint.zig", "dflash_projection.zig", "dflash_affine.zig" }) |file| tryNames(b, &dense_names, @embedFile("../src/core/" ++ file));
     tryNames(b, &dense_names, @embedFile("../src/families/qwen3_5/config.zig"));
     b.step("test-qwen-dense-geometry-host", "Dense config and full-size packed headers without shaders or a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = dense_names.items })).step);
@@ -205,10 +238,17 @@ pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.M
     // memory_controller.zig imports living: the engine's own, as residency_host.zig gives its host module
     const living = engine.import_table.get("living") orelse b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = b.graph.host, .link_libc = true });
     const host = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_served.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "engine_api", .module = api }, .{ .name = "living", .module = living } } });
+    host.addImport("build_options", build_options);
+    host.addImport("fabric", engine.import_table.get("fabric").?);
     handoffComparisons(b, metal, engine, api, host);
     handoffCompile(b, b.graph.host, metal, engine, api, host);
     b.step("test-qwen27-outgrown-host", "A paged slot out of KV pages ends its stream with length; the round goes on").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host, .filters = &.{"qwen27 outgrown:"} })).step);
     b.step("test-qwen27-reply-cache-host", "Served reply keeps retain a reusable history within the cache caps").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host, .filters = &.{ "qwen27 reply cache:", "a reply's end keeps its prompt's born", "qwen27 hand-off:" } })).step);
+    // pair refusals are decided before a model loads: the host's own tests run on CPU alone
+    const served = b.step("test-qwen27-served-host", "The pair's refusals, seam window and ready check, no shaders or GPU");
+    const served_run = b.addRunArtifact(b.addTest(.{ .root_module = host, .filters = &.{"qwen27 pair:"} }));
+    served_run.has_side_effects = true; // a rerun must re-execute the tests, not replay a cached pass
+    served.dependOn(&served_run.step);
     const startup_test = b.addTest(.{ .root_module = host, .filters = &.{ "qwen27 startup:", "qwen27 MTP:" } });
     const startup_step = b.step("test-qwen27-startup-host", "Startup draft stream counts, suffixes and the MTP head's own block without a GPU");
     const costs = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_costs.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine } } });
@@ -269,6 +309,7 @@ fn fullCacheHost(
     api: *std.Build.Module,
     metal: *std.Build.Module,
     living: *std.Build.Module,
+    build_options: *std.Build.Module,
 ) void {
     const root = b.createModule(.{
         .root_source_file = b.path("zig/src/native/qwen27_full_cache_host_test.zig"),
@@ -283,6 +324,8 @@ fn fullCacheHost(
         },
     });
     const host = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_served.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "engine_api", .module = api }, .{ .name = "living", .module = living } } });
+    host.addImport("build_options", build_options);
+    host.addImport("fabric", engine.import_table.get("fabric").?);
     handoffComparisons(b, metal, engine, api, host);
     const run = b.addRunArtifact(b.addTest(.{ .root_module = root }));
     const step = b.step("test-qwen27-reply-cache-host", "Served full-cache warm and history resumes without GPU work");
@@ -331,6 +374,11 @@ fn dspineRecording(b: *std.Build) *std.Build.Module {
     engine.addImport("core", engine);
     engine.addImport("exl3_proj", engine);
     engine.addImport("exl3_quant", @import("exl3_quant.zig").engineModule(b, target, .Debug, metal, sources, engine));
+    engine.addImport("inkling2_small_ops_plan", b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/metal/small_ops_plan.zig"), .target = target, .optimize = .Debug }));
     _ = @import("qwen27.zig").engineModules(b, target, metal, sources, engine);
     return engine;
+}
+
+fn readSource(b: *std.Build, path: []const u8) []const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .limited(4 << 20)) catch @panic("qwen27_host source unreadable");
 }

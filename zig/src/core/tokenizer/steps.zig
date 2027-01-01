@@ -16,6 +16,7 @@ pub const Context = struct {
     raw_bytes: bool = false,
     spans: std.ArrayList(Span) = .empty,
     hits: std.ArrayList([2]usize) = .empty,
+    bpe: @import("model.zig").Model.BpeScratch = .{},
 };
 
 pub const Span = struct { start: usize, end: usize, matched: bool };
@@ -70,7 +71,7 @@ pub const Pattern = union(enum) {
     }
 
     /// Splits `s` into matched and unmatched spans like tokenizers' Pattern::find_matches.
-    fn find(p: *const Pattern, ctx: *Context, s: []const u8) Error![]const Span {
+    pub fn find(p: *const Pattern, ctx: *Context, s: []const u8) Error![]const Span {
         ctx.spans.clearRetainingCapacity();
         if (s.len == 0) {
             try ctx.spans.append(ctx.a, .{ .start = 0, .end = 0, .matched = false });
@@ -201,7 +202,7 @@ pub const Normalizer = union(enum) {
                 };
                 if (st.right) while (end > start) {
                     var at = end - 1;
-                    while (s[at] & 0xC0 == 0x80) at -= 1;
+                    while (at > start and s[at] & 0xC0 == 0x80) at -= 1;
                     if (!unicode.isSpace(unicode.decodeAt(s, at).cp)) break;
                     end = at;
                 };
@@ -240,6 +241,21 @@ const char_bytes: [0x144]i16 = blk: {
     for (byte_chars, 0..) |cp, b| table[cp] = b;
     break :blk table;
 };
+
+/// A token's bytes in the byte-level step: its characters mapped back, or its own text if one stands for no byte.
+pub fn appendBytes(out: *std.ArrayList(u8), a: Allocator, token: []const u8) Allocator.Error!void {
+    const start = out.items.len;
+    var i: usize = 0;
+    while (i < token.len) {
+        const c = unicode.decodeAt(token, i);
+        if (c.cp >= char_bytes.len or char_bytes[c.cp] < 0) {
+            out.shrinkRetainingCapacity(start);
+            return out.appendSlice(a, token);
+        }
+        try out.append(a, @intCast(char_bytes[c.cp]));
+        i += c.len;
+    }
+}
 
 const gpt2_pattern = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+";
 
@@ -448,20 +464,7 @@ pub const Decoder = union(enum) {
             },
             .byte_level => {
                 var bytes: std.ArrayList(u8) = .empty;
-                for (tokens) |token| {
-                    const start = bytes.items.len;
-                    var i: usize = 0;
-                    const mapped = while (i < token.len) {
-                        const c = unicode.decodeAt(token, i);
-                        if (c.cp >= char_bytes.len or char_bytes[c.cp] < 0) break false;
-                        try bytes.append(a, @intCast(char_bytes[c.cp]));
-                        i += c.len;
-                    } else true;
-                    if (!mapped) {
-                        bytes.shrinkRetainingCapacity(start);
-                        try bytes.appendSlice(a, token);
-                    }
-                }
+                for (tokens) |token| try appendBytes(&bytes, a, token);
                 if (ctx.raw_bytes) return a.dupe([]const u8, &.{bytes.items});
                 var text: std.ArrayList(u8) = .empty;
                 try unicode.appendLossy(&text, a, bytes.items);
@@ -501,7 +504,7 @@ pub const Decoder = union(enum) {
                     n = 0;
                     while (n < st.stop and hi > lo) : (n += 1) {
                         var at = hi - 1;
-                        while (t[at] & 0xC0 == 0x80) at -= 1;
+                        while (at > lo and t[at] & 0xC0 == 0x80) at -= 1;
                         if (unicode.decodeAt(t, at).cp != st.content) break;
                         hi = at;
                     }

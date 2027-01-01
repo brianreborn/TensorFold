@@ -1,8 +1,10 @@
 //! TensorFold tokenizer for HF tokenizer.json files: encode equals tokenizers' encode(text, add_special_tokens=False).
 const std = @import("std");
 pub const kimi_tiktoken = @import("tiktoken.zig");
+pub const tekken = @import("tekken.zig");
 pub const unicode = @import("unicode.zig");
 const steps = @import("steps.zig");
+const mask_spans = @import("mask_spans.zig");
 const regex = @import("regex.zig");
 const models = @import("model.zig");
 pub const qwen2_slow = @import("qwen2_slow.zig");
@@ -17,6 +19,8 @@ pub const umt5 = @import("umt5_clean.zig");
 pub const spiece = @import("spiece_load.zig");
 const Allocator = std.mem.Allocator;
 pub const Memo = @import("memo.zig").Memo;
+pub const split_barrier = @import("split_barrier.zig");
+pub const byte_join = @import("byte_join.zig");
 pub const eos = @import("checkpoint_eos"); // a shared module: std-only families read it too
 pub const identity = @import("identity.zig").identity; // what ids mean as loaded: what Recall keys its record by
 
@@ -106,7 +110,7 @@ pub const Tokenizer = struct {
     specials: std.StringHashMapUnmanaged(void) = .empty,
     memo: ?*Memo = null, // long segments' ids kept between encodes (null: each encode tokenizes everything)
     fast: ?fast_bpe.FastPath = null,
-
+    byte_pieces: ?byte_join.Pieces = null,
     pub fn deinit(t: *Tokenizer) void {
         t.vocab.deinit();
         t.id_to_token.deinit();
@@ -274,18 +278,21 @@ pub const Tokenizer = struct {
             return;
         };
         var zero: usize = if (pre) |p| p.zero else if (first) unicode.decodeAt(text, 0).len else 0;
-        const normalized = if (pre) |p| p.text else if (t.normalizer) |*n| try n.apply(ctx, text, &zero) else text;
+        var mapped_spans = spans;
+        const can_map = if (t.normalizer) |*n| mask_spans.mapsSpans(n) else true;
+        const norm_ptr: ?*const steps.Normalizer = if (t.normalizer) |*n| n else null;
+        const normalized = try mask_spans.normalize(norm_ptr, ctx, text, first, added, &zero, &mapped_spans) orelse
+            if (pre) |p| p.text else if (norm_ptr) |n| try n.apply(ctx, text, &zero) else text;
         const whole = [_]Segment{.{ .start = 0, .end = normalized.len, .id = null }};
         // A normalized match in a mixed gap requires exact byte offsets; otherwise refuse it.
-        const exact_offsets = if (t.normalizer) |*n| n.preservesBytes() else true;
-        if (added and spans.len > 0 and !exact_offsets and t.normalized.next(normalized, 0) != null)
+        if (added and spans.len > 0 and !can_map and t.normalized.next(normalized, 0) != null)
             return error.UnsafeNormalizedAddedTokenMask;
         const segs: []const Segment = if (!added)
             &whole
         else if (spans.len == 0)
             try t.splitAdded(ctx, &t.normalized, normalized)
-        else if (exact_offsets)
-            try t.splitAddedMasked(ctx, &t.normalized, normalized, spans, null)
+        else if (can_map)
+            try t.splitAddedMasked(ctx, &t.normalized, normalized, mapped_spans, null)
         else
             &whole;
         for (segs) |seg| {
@@ -346,7 +353,7 @@ pub const Tokenizer = struct {
             var k = start;
             while (k > done) {
                 var c = k - 1;
-                while (s[c] & 0xC0 == 0x80) c -= 1;
+                while (c > done and s[c] & 0xC0 == 0x80) c -= 1;
                 if (!unicode.isSpace(unicode.decodeAt(s, c).cp)) break;
                 k = c;
             }
@@ -417,7 +424,7 @@ pub fn loadTokenizer(io: std.Io, a: Allocator, path: []const u8) !Tokenizer {
     if (std.mem.endsWith(u8, path, ".model")) return loadSpiece(io, a, path);
     const file = if (std.mem.endsWith(u8, path, ".json")) try a.dupe(u8, path) else try std.fmt.allocPrint(a, "{s}/tokenizer.json", .{path});
     defer a.free(file);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 30)) catch |e| {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(128 << 20)) catch |e| {
         if (e != error.FileNotFound or std.mem.endsWith(u8, path, ".json")) return e;
         const model = try std.fmt.allocPrint(a, "{s}/spiece.model", .{path});
         defer a.free(model);
@@ -431,7 +438,7 @@ pub fn loadTokenizer(io: std.Io, a: Allocator, path: []const u8) !Tokenizer {
 }
 
 fn loadSpiece(io: std.Io, a: Allocator, path: []const u8) !Tokenizer {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 30));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 << 20));
     defer a.free(bytes);
     return parseSpiece(a, bytes);
 }
@@ -494,9 +501,9 @@ pub fn parse(a: Allocator, json: []const u8) Error!Tokenizer {
     try addTokens(&t, keep, scratch, added);
     t.unk_id = if (t.model.unk_token) |u| t.model.id(&t.vocab, u) else null;
     t.fast = fast_bpe.detect(&t.model, &t.vocab, t.normalizer, t.pre_tokenizer);
+    t.byte_pieces = try byte_join.build(&t, keep);
     return t;
 }
-
 /// Registers added tokens the way tokenizers' AddedVocabulary does: vocabulary ids first, then new ids past the model.
 fn addTokens(t: *Tokenizer, keep: Allocator, scratch: Allocator, list: std.json.Value) Error!void {
     if (list == .null) return;
@@ -586,6 +593,7 @@ test "an added token whose new id would be 2^32 - 1 or more is refused, not wrap
 }
 
 test {
+    _ = tekken;
     _ = @import("tokenizer_test.zig");
     _ = @import("json_depth.zig");
     _ = @import("masked_test.zig");
@@ -596,6 +604,7 @@ test {
     _ = @import("spiece_proto_test.zig");
     _ = @import("unigram_load_test.zig");
     _ = @import("umt5_clean_test.zig");
+    _ = split_barrier;
 }
 
 /// The first Split whose pattern is a regex, in a pre-tokenizer or its sequence.

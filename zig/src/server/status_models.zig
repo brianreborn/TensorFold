@@ -65,15 +65,25 @@ fn manifestParts(srv: *Server, a: Allocator, env: *const std.process.Environ.Map
 pub fn models(srv: *Server, conn: *Conn, a: Allocator) !void {
     // --allow-switch: the listing names the served model only while READY, from one coherent read
     _ = model_switch.lockRead(srv);
-    const built = modelsBody(srv, a);
+    const owned = if (srv.switch_state != null and srv.switch_sched != null) try srv.switch_sched.?.listModelIds(a) else null;
+    defer if (owned) |list| {
+        for (list) |s| a.free(s);
+        a.free(list);
+    };
+    const built = modelsBody(srv, a, owned);
     model_switch.unlockRead(srv);
     routes.sendValue(conn, a, 200, try built);
 }
 
-fn modelsBody(srv: *Server, a: Allocator) !json.Value {
+fn modelsBody(srv: *Server, a: Allocator, owned_ids: ?[]const []const u8) !json.Value {
     const o = try json.newObject(a);
     try o.put(a, "object", .{ .string = "list" });
-    const ids = if (srv.switch_state) |sw| model_switch.modelIds(sw) else srv.config.model_ids;
+    const ids: []const []const u8 = if (owned_ids) |list|
+        list
+    else if (srv.switch_state) |sw|
+        model_switch.modelIds(sw)
+    else
+        srv.config.model_ids;
     try o.put(a, "data", .{ .array = try entries(srv, a, ids) });
     return .{ .object = o };
 }
@@ -117,9 +127,10 @@ pub fn entries(srv: *Server, a: Allocator, ids: []const []const u8) ![]Value {
     const created = std.Io.Clock.real.now(srv.io).toSeconds();
     const data = try a.alloc(Value, ids.len);
     const reasoning = try modelReasoning(a, srv);
-    const limits = try @import("request_limits.zig").Limits.of(info, srv.config.default_max_tokens).value(a);
+    const inputs: Inputs = .of(info.vision, srv.video_decoder, info.audio != null);
+    const limits = try @import("request_limits.zig").Limits.of(info, srv.config.default_max_tokens, inputs.video).value(a);
     for (ids, data) |id, *slot| {
-        slot.* = try modelValue(a, id, info, created, reasoning, .of(info.vision, srv.video_decoder, info.audio != null));
+        slot.* = try modelValue(a, id, info, created, reasoning, inputs);
         try slot.get("capabilities").?.object.put(a, "limits", limits);
     }
     return data;
@@ -142,8 +153,11 @@ pub fn modelValue(a: Allocator, id: []const u8, info: api.Info, created: i64, re
     try m.put(a, "created", try json.intValue(a, created));
     try m.put(a, "owned_by", .{ .string = "tensorfold" });
     const capabilities = try json.newObject(a);
-    inline for (@typeInfo(api.Info.Capability).@"enum".field_names) |name|
-        try capabilities.put(a, name, .{ .bool = info.capability(@field(api.Info.Capability, name)) });
+    inline for (@typeInfo(api.Info.Capability).@"enum".field_names) |name| {
+        const enabled = info.capability(@field(api.Info.Capability, name));
+        if (!std.mem.eql(u8, name, "prefill_anchor") or enabled)
+            try capabilities.put(a, name, .{ .bool = enabled });
+    }
     try m.put(a, "capabilities", .{ .object = capabilities });
     const window = info.reported_context_window orelse info.context_window;
     if (window > 0) {

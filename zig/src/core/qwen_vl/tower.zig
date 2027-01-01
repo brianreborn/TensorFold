@@ -10,11 +10,11 @@ const wts = @import("weights.zig");
 
 pub const Ref = wts.Ref;
 
-const theta = grid.axial_theta;
+pub const theta = grid.axial_theta;
 
-const Kernels = struct {
+pub const Kernels = struct {
     lib: mtl.Library,
-    gemm: [3][2][2]mtl.Pipeline, // [bf16 nt, f32 nt, f32 nn][M % 64 == 0][N % 128 == 0]
+    gemm: mtl.vision_ops.GemmSet,
     embed: mtl.Pipeline,
     norm: mtl.Pipeline,
     qkv: mtl.Pipeline,
@@ -26,19 +26,16 @@ const Kernels = struct {
 
     const names = .{ .{ "embed", "qwv_embed" }, .{ "norm", "qwv_layer_norm" }, .{ "qkv", "qwv_qkv" }, .{ "softmax", "qwv_softmax" }, .{ "heads", "qwv_heads" }, .{ "gelu", "qwv_bias_gelu" }, .{ "residual", "qwv_residual" }, .{ "bias", "qwv_bias" } };
 
-    fn load(gpa: std.mem.Allocator, device: mtl.Device) !Kernels {
+    pub fn load(gpa: std.mem.Allocator, device: mtl.Device) !Kernels {
         const src = try frags.source(device, gpa, sources.core_qwen_vision);
         defer gpa.free(src);
         var k: Kernels = undefined;
         k.lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         errdefer k.lib.deinit();
-        var made: usize = 0; // a failed pipeline releases the ones made before it, then the library
-        errdefer k.release(made);
-        for ([_][]const u8{ "bf16_nt", "f32_nt", "f32_nn" }, 0..) |kind, ki| for (0..2) |m| for (0..2) |n| {
-            var name: [32]u8 = undefined;
-            k.gemm[ki][m][n] = try mtl.Pipeline.init(device, k.lib, try std.fmt.bufPrint(&name, "qwv_gemm_{s}_{d}{d}", .{ kind, m, n }), false);
-            made += 1;
-        };
+        k.gemm = try mtl.vision_ops.GemmSet.init(device, k.lib, "qwv");
+        errdefer k.gemm.deinit();
+        var made: usize = 0; // a failed pipeline releases the ones made before it, then the gemms and library
+        errdefer k.releaseGlue(made);
         inline for (names) |kv| {
             @field(k, kv[0]) = try mtl.Pipeline.init(device, k.lib, kv[1], false);
             made += 1;
@@ -46,14 +43,9 @@ const Kernels = struct {
         return k;
     }
 
-    /// The first `n` pipelines in the order `load` makes them: the gemms, then the glue.
-    fn release(k: *Kernels, n: usize) void {
+    /// The first `n` glue pipelines in the order `load` makes them.
+    fn releaseGlue(k: *Kernels, n: usize) void {
         var i: usize = 0;
-        for (&k.gemm) |*a| for (a) |*b| for (b) |p| {
-            if (i == n) return;
-            p.deinit();
-            i += 1;
-        };
         inline for (names) |kv| {
             if (i == n) return;
             @field(k, kv[0]).deinit();
@@ -61,26 +53,29 @@ const Kernels = struct {
         }
     }
 
-    fn deinit(k: *Kernels) void {
-        k.release(3 * 2 * 2 + names.len);
+    pub fn deinit(k: *Kernels) void {
+        k.releaseGlue(names.len);
+        k.gemm.deinit();
         k.lib.deinit();
     }
 };
 
 /// One buffer's parts for `P` patches, each 256-aligned, and the query rows one attention pass scores.
-const Scratch = struct {
+pub const Scratch = struct {
     parts: [15]usize,
     chunk: u32,
 
-    fn of(c: Config, P: usize) Scratch {
+    pub fn of(c: Config, P: usize) Scratch {
         const h: usize = c.hidden;
         const hd: usize = c.headDim();
-        // the scores take at most 256 MiB: every head's `chunk` query rows by P keys in fp32
-        const chunk: u32 = @intCast(std.math.clamp((256 << 20) / (c.heads * P * 4) / 64 * 64, 64, 4096));
-        return .{ .chunk = chunk, .parts = .{ P * c.patchWidth() * 2, P * 4 * 4, P * 4 * 4, P * hd * 4, P * hd * 4, P * h * 4, P * h * 2, P * h * 2, P * 3 * h * 2, P * h * 4, P * h * 4, P * h * 4, @as(usize, c.heads) * chunk * P * 4, @as(usize, c.heads) * chunk * hd * 4, P * c.intermediate * 2 } };
+        // Cap attention score scratch to 32 MiB on iOS (256 MiB desktop) to stay inside Jetsam limits.
+        const score_budget: usize = if (@import("builtin").os.tag == .ios) (32 << 20) else (256 << 20);
+        const chunk: u32 = @intCast(std.math.clamp(score_budget / (c.heads * P * 4) / 64 * 64, 64, 4096));
+        const att_elems: usize = @max(P * h, (P / (c.merge * c.merge)) * c.mergerMid());
+        return .{ .chunk = chunk, .parts = .{ P * c.patchWidth() * 2, P * 4 * 4, P * 4 * 4, P * hd * 4, P * hd * 4, P * h * 4, P * h * 2, att_elems * 2, P * 3 * h * 2, P * h * 4, P * h * 4, P * h * 4, @as(usize, c.heads) * chunk * P * 4, @as(usize, c.heads) * chunk * hd * 4, P * c.intermediate * 2 } };
     }
 
-    fn bytes(s: Scratch) usize {
+    pub fn bytes(s: Scratch) usize {
         var total: usize = 0;
         for (s.parts) |n| total += std.mem.alignForward(usize, n, 256);
         return total;
@@ -141,14 +136,20 @@ pub const Tower = struct {
     }
 
     pub fn loadWithPrefixes(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: Config, max_tokens: u32, factory: anytype, prefixes: []const []const u8) !*Tower {
+        var w = try wts.loadWithPrefixes(gpa, io, factory, dir, c, prefixes);
+        errdefer w.deinit(gpa);
+        return assemble(gpa, device, c, max_tokens, factory, w);
+    }
+
+    /// A tower over weights already in Metal's memory, which it owns once this returns.
+    pub fn assemble(gpa: std.mem.Allocator, device: mtl.Device, c: Config, max_tokens: u32, factory: anytype, w: wts.Weights) !*Tower {
         const t = try gpa.create(Tower);
         errdefer gpa.destroy(t);
         t.gpa = gpa;
         t.c = c;
+        t.w = w;
         t.k = try Kernels.load(gpa, device);
         errdefer t.k.deinit();
-        t.w = try wts.loadWithPrefixes(gpa, io, factory, dir, c, prefixes);
-        errdefer t.w.deinit(gpa);
         t.inv = try gpa.alloc(f32, c.headDim() / 4);
         errdefer gpa.free(t.inv);
         grid.invFreq(t.inv, c.headDim(), theta);
@@ -169,8 +170,10 @@ pub const Tower = struct {
     }
 
     pub fn deinit(t: *Tower) void {
+        _ = mtl.objc.msg(usize, t.scratch.id, "setPurgeableState:", .{@as(usize, 4)});
         t.scratch.deinit();
         t.gpa.free(t.inv);
+        _ = mtl.objc.msg(usize, t.w.buf.id, "setPurgeableState:", .{@as(usize, 4)});
         t.w.deinit(t.gpa);
         t.k.deinit();
         t.gpa.destroy(t);
@@ -209,8 +212,10 @@ pub const Tower = struct {
         }
     }
 
+    pub const encodeStreamed = @import("streamed.zig").encodeStreamed;
+
     /// The host's part: bf16 patches, each patch's four learned-position taps, its rotary cos and sin.
-    fn tables(t: *Tower, pixels: []const f32, gh: u32, gw: u32) void {
+    pub fn tables(t: *Tower, pixels: []const f32, gh: u32, gw: u32) void {
         const P: usize = @as(usize, gh) * gw;
         const hd: usize = t.c.headDim();
         const dst: [*]u16 = @ptrCast(@alignCast(t.patches.addr()));
@@ -228,7 +233,8 @@ pub const Tower = struct {
         grid.rotary(cs[0 .. P * hd], sn[0 .. P * hd], gh, gw, t.c.merge, t.inv);
     }
 
-    fn encode(t: *Tower, e: mtl.ComputeEncoder, P: u32, out: Ref, deep: []const Ref) void {
+    /// The patches' embedding: the residual stream's start.
+    pub fn embed(t: *Tower, e: mtl.ComputeEncoder, P: u32) void {
         const c = t.c;
         const h = c.hidden;
         t.linear(e, t.patches, t.w.patch_w, t.xn, P, h, c.patchWidth());
@@ -237,6 +243,11 @@ pub const Tower = struct {
         e.setValue(h, 5);
         e.setBuffer(t.x.buf, t.x.off, 6);
         e.dispatchThreads(mtl.Size.of(h, P, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    fn encode(t: *Tower, e: mtl.ComputeEncoder, P: u32, out: Ref, deep: []const Ref) void {
+        const c = t.c;
+        t.embed(e, P);
         for (t.w.blocks, 0..) |b, i| {
             t.block(e, b, P);
             if (deep.len != 0) for (c.taps(), t.w.deep, deep) |at, m, o| if (at == i) t.merger(e, m, o, P, true);
@@ -245,22 +256,19 @@ pub const Tower = struct {
     }
 
     /// The residual's merged rows through `m` to `out`: normed per patch over hidden, or after the shuffle over merged.
-    fn merger(t: *Tower, e: mtl.ComputeEncoder, m: wts.Merger, out: Ref, P: u32, post_shuffle: bool) void {
+    pub fn merger(t: *Tower, e: mtl.ComputeEncoder, m: wts.Merger, out: Ref, P: u32, post_shuffle: bool) void {
         const c = t.c;
         const T = P / (c.merge * c.merge);
+        const mid = if (post_shuffle) c.merged() else c.mergerMid();
         // the merge: four neighbouring patches' rows, in merge order, are one row of x or xn read as [T, merged]
         if (post_shuffle) t.norm(e, t.x, m.norm_w, m.norm_b, t.xn, T, c.merged()) else t.norm(e, t.x, m.norm_w, m.norm_b, t.xn, P, c.hidden);
-        t.linear(e, t.xn, m.fc1_w, t.att, T, c.merged(), c.merged());
-        t.gelu(e, t.att, m.fc1_b, T, c.merged(), true);
-        t.linear(e, t.att, m.fc2_w, out, T, c.out_hidden, c.merged());
-        e.setPipeline(t.k.bias);
-        e.setBuffer(out.buf, out.off, 0);
-        e.setBuffer(m.fc2_b.buf, m.fc2_b.off, 1);
-        e.setValue(c.out_hidden, 2);
-        e.dispatchThreads(mtl.Size.of(c.out_hidden, T, 1), mtl.Size.of(256, 1, 1));
+        t.linear(e, t.xn, m.fc1_w, t.att, T, mid, c.merged());
+        t.gelu(e, t.att, m.fc1_b, T, mid, true);
+        t.linear(e, t.att, m.fc2_w, out, T, c.out_hidden, mid);
+        mtl.vision_ops.biasAdd(e, t.k.bias, out, m.fc2_b, T, c.out_hidden);
     }
 
-    fn block(t: *Tower, e: mtl.ComputeEncoder, b: wts.Block, P: u32) void {
+    pub fn block(t: *Tower, e: mtl.ComputeEncoder, b: wts.Block, P: u32) void {
         const c = t.c;
         const h = c.hidden;
         const hd = c.headDim();
@@ -292,52 +300,32 @@ pub const Tower = struct {
         t.residual(e, t.xn, b.proj_b, P, h);
         t.norm(e, t.x, b.norm2_w, b.norm2_b, t.xn, P, h);
         t.linear(e, t.xn, b.fc1_w, t.mid, P, c.intermediate, h);
-        t.gelu(e, t.mid, b.fc1_b, P, c.intermediate, false);
+        t.gelu(e, t.mid, b.fc1_b, P, c.intermediate, c.exact_gelu);
         t.linear(e, t.mid, b.fc2_w, t.xn, P, h, c.intermediate);
         t.residual(e, t.xn, b.fc2_b, P, h);
     }
 
     /// y [M, N] = x [M, K] w^T in bf16 with fp32 sums (w as stored, [N, K]).
-    fn linear(t: *Tower, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, M: u32, N: u32, K: u32) void {
-        t.gemm(e, 0, x, w, y, M, N, K, K, K, N, 1, 0, 0, 0);
+    pub fn linear(t: *Tower, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, M: u32, N: u32, K: u32) void {
+        t.k.gemm.linear(e, x, w, y, M, N, K, N);
     }
 
     /// tfp::gemm_nax: d [batch, M, N] = a x b (kind 0: bf16 a b^T, 1: fp32 a b^T, 2: fp32 a b), batches `s*` apart.
     fn gemm(t: *Tower, e: mtl.ComputeEncoder, kind: usize, a: Ref, b: Ref, d: Ref, M: u32, N: u32, K: u32, lda: u32, ldb: u32, ldd: u32, batch: u32, sa: usize, sb: usize, sd: usize) void {
-        const tn = (N + 127) / 128;
-        const tm = (M + 63) / 64;
-        e.setPipeline(t.k.gemm[kind][@intFromBool(M % 64 == 0)][@intFromBool(N % 128 == 0)]);
-        e.setBuffer(a.buf, a.off, 0);
-        e.setBuffer(b.buf, b.off, 1);
-        var p: [16]i32 = @splat(0);
-        const vals = [_]usize{ M, N, K, lda, ldb, ldd, tn, tm, 2, K / 256, sa, sb, sd, 0, 0 };
-        for (vals, 0..) |x, i| p[i] = @intCast(x);
-        e.setBytes(std.mem.asBytes(&p), 2);
-        e.setBuffer(d.buf, d.off, 3);
-        e.dispatchThreads(mtl.Size.of(@as(usize, tn << 2) * 32, (tm + 3) / 4 * 4, @as(usize, batch) * 2), mtl.Size.of(32, 4, 2));
+        t.k.gemm.dispatch(e, kind, a, b, d, M, N, K, lda, ldb, ldd, batch, sa, sb, sd);
     }
 
     fn norm(t: *Tower, e: mtl.ComputeEncoder, x: Ref, w: Ref, b: Ref, y: Ref, rows: u32, width: u32) void {
-        e.setPipeline(t.k.norm);
-        for ([_]Ref{ x, w, b, y }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
-        e.setValue(extern struct { rows: u32, width: u32, eps: f32 }{ .rows = rows, .width = width, .eps = 1e-6 }, 4);
-        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+        mtl.vision_ops.layerNorm(e, t.k.norm, x, w, b, y, rows, width, t.c.norm_eps);
     }
 
-    fn gelu(t: *Tower, e: mtl.ComputeEncoder, y: Ref, b: Ref, rows: u32, width: u32, exact: bool) void {
-        e.setPipeline(t.k.gelu);
-        e.setBuffer(y.buf, y.off, 0);
-        e.setBuffer(b.buf, b.off, 1);
-        e.setValue([2]u32{ width, @intFromBool(exact) }, 2);
-        e.dispatchThreads(mtl.Size.of(width, rows, 1), mtl.Size.of(256, 1, 1));
+    pub fn gelu(t: *Tower, e: mtl.ComputeEncoder, y: Ref, b: Ref, rows: u32, width: u32, exact: bool) void {
+        mtl.vision_ops.biasGelu(e, t.k.gelu, y, b, rows, width, exact);
     }
 
     /// x += y + b on the residual stream.
     fn residual(t: *Tower, e: mtl.ComputeEncoder, y: Ref, b: Ref, rows: u32, width: u32) void {
-        e.setPipeline(t.k.residual);
-        for ([_]Ref{ t.x, y, b }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
-        e.setValue(width, 3);
-        e.dispatchThreads(mtl.Size.of(width, rows, 1), mtl.Size.of(256, 1, 1));
+        mtl.vision_ops.residualAdd(e, t.k.residual, t.x, y, b, rows, width);
     }
 };
 

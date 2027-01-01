@@ -5,12 +5,16 @@ const core = @import("core");
 const Config = @import("config.zig").Config;
 const forward = @import("forward.zig");
 const weights = @import("weights.zig");
+const hca_local = @import("hca_local.zig");
+const dsa_local = @import("dsa_local.zig");
+const HcaPlan = @import("hca_rows.zig").Plan;
 const state = @import("state.zig");
 const plan = @import("plan.zig");
 const hca_cuda = @import("cuda_hca.zig");
 const index_cuda = @import("cuda_index.zig");
-const head_cuda = @import("cuda_head.zig");
 const route = @import("route.zig");
+const halves = @import("halves.zig");
+const l2pf = @import("l2pf.zig");
 const tp = @import("tp");
 
 const DeviceBuffer = cuda.DeviceBuffer;
@@ -18,6 +22,9 @@ const window = index_cuda.window;
 const kv = core.kv_pool;
 
 pub const Kernels = @import("kernels.zig").Kernels;
+
+/// A prompt chunk's rows, the store's grid for a call's HCA rings.
+pub const prompt_rows: u32 = 2048;
 
 /// A layer's attention state for one stream, by position.
 const LayerState = union(plan.Attention) {
@@ -28,6 +35,7 @@ const LayerState = union(plan.Attention) {
 /// One stream's state on the device: every layer's keys by position, and the positions it holds.
 pub const Stream = struct {
     layers: []LayerState,
+    purpose: hca_local.Purpose = .serve,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     len: usize = 0,
     /// Positions it may hold: its DSA rows' (the HCA rows are the model's `store.positions`).
@@ -47,7 +55,8 @@ pub const Taps = @import("taps.zig").Taps;
 pub const Peer = struct { comm: tp.Collective, rank: usize };
 
 /// The most rows a verify window feeds at once: DSpark's 7 drafts after the pending token.
-pub const window_rows = 8;
+const Batch = @import("batch.zig");
+pub const window_rows = Batch.width;
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -58,6 +67,7 @@ pub const Model = struct {
     plan: plan.Plan,
     /// The most rows a call takes, and the most positions a stream holds.
     rows: usize,
+    batch_ffn: bool = false,
     store: state.Store,
     part: u64 = 0,
     freq: u64 = 0, // HCA's YaRN
@@ -76,11 +86,14 @@ pub const Model = struct {
     fb: forward.DenseBufs = undefined,
     /// Two virtual ranks in place of one (#3476's definition of the split): each rank's rows, where they meet.
     split: bool = false,
+    bf16_prompt: ?cuda.qmmf.Lane = null,
+    bulk: ?@import("qmmf_bulk.zig").Bulk = null,
     /// The real rank a split process is, meeting the other over NCCL; none runs both virtual ranks.
     peer: ?Peer = null,
+    l2: ?l2pf.L2pf = null,
     /// The DSA layers' latent rows on a pool's pages (page); none: each stream's own buffer.
     paging: ?Paging = null,
-    /// A drafter's taps (tap); none: no call writes them.
+    /// A drafter's taps (tap); none: no call writes them. The other rank writes a split chunk's rows alone.
     taps: ?Taps = null,
     sk: forward.SplitKernels = undefined,
     sb: forward.SplitBufs = undefined,
@@ -88,15 +101,16 @@ pub const Model = struct {
     dr: [2]forward.DsaRankBufs = undefined,
     fr: [2]forward.DenseRankBufs = undefined,
     mb: forward.MoeBufs = undefined, // set when a layer is MoE
-    moe_host: []i32 = &.{}, // mb's host room for the picks
     row: u64 = 0, // the rows folded, then normed
     rown: u64 = 0,
     logits: u64 = 0, // fp32 [heads][vocab]: the last row's MultiMax logits, or a window's rows'
-    tok_host: []i32 = &.{},
-    cnt_host: []i32 = &.{},
+    halves: ?[2]cuda.qmmf.Weight = null, // the vocabulary views also used by DSpark
+    sampled_parts: u64 = 0, // gathered FP32 logits in rank order, only when both peers split verify heads
+    hp: u64 = 0, // u32 [2][halves.words][window_rows]: the halves' tops, picks and faults, gathered
+    prompt: ?*const @import("prompt_rows.zig").Pass = null, // rank 0's prompt_logprobs pass while its rows feed
     buffers: std.ArrayList(DeviceBuffer) = .empty,
 
-    fn buf(m: *Model, len: usize) !u64 {
+    pub fn buf(m: *Model, len: usize) !u64 {
         const b = try DeviceBuffer.alloc(m.d, @max(len, 4));
         errdefer {
             var x = b;
@@ -128,13 +142,6 @@ pub const Model = struct {
         if (w.tfq6Layers() > 0 and (k.tfq == null or k.tfq.?.moe_batch_slots < rows * c.moe.topk)) return error.Tfq6Kernels;
         const hidden: usize = c.hidden;
         const wide = hidden * c.hc.streams;
-        const a = c.hca;
-        const ml = c.mla;
-        const ix = c.index;
-        const hd: usize = a.head_dim;
-        const g_wide: usize = @as(usize, a.o_groups) * a.o_lora;
-        const mrow: usize = @as(usize, ml.kv_lora) + ml.rope;
-        const list = window.topk + window.window;
         // the lane's partials for its widest call
         var most: usize = 0;
         for (w.layers) |l| {
@@ -172,106 +179,16 @@ pub const Model = struct {
         for (&m.res) |*r| r.* = try m.buf(rows * wide * 2);
         m.h = try m.buf(rows * hidden * 2);
         m.x = try m.buf(rows * hidden * 2);
-        m.mix = .{ .post = try m.buf(rows * c.hc.streams * 4), .comb = try m.buf(rows * c.hc.streams * c.hc.streams * 4) };
-        const width = m.store.width();
-        const hca_nch = (width + hca_cuda.hca.chunk - 1) / hca_cuda.hca.chunk;
-        const hca_part = hca_nch * rows * a.heads;
-        m.hb = .{
-            .store = 0,
-            .st = 0,
-            .pos = 0,
-            .block_pos = 0,
-            .tok = try m.buf(rows * width * 4),
-            .cnt = try m.buf(rows * 4),
-            .freq = m.freq,
-            .qr = try m.buf(rows * a.q_lora * 2),
-            .kv = try m.buf(rows * hd * 2),
-            .qrn = try m.buf(rows * a.q_lora * 2),
-            .kvn = try m.buf(rows * hd * 2),
-            .q = try m.buf(rows * a.heads * hd * 2),
-            .qn = try m.buf(rows * a.heads * hd * 2),
-            .o = try m.buf(rows * a.heads * hd * 2),
-            .ov = try m.buf(rows * a.heads * hd * 2),
-            .oi = try m.buf(rows * a.heads * hd * 2),
-            .zt = try m.buf(rows * a.o_lora * 2),
-            .z = try m.buf(rows * g_wide * 2),
-            .g = try m.buf(rows * g_wide * 2),
-            .y = try m.buf(rows * g_wide * 2),
-            .halves = try m.buf(2 * rows * hidden * 4),
-            .parts = .{ .po = try m.buf(hca_part * hd * 4), .pm = try m.buf(hca_part * 4), .pl = try m.buf(hca_part * 4) },
-            .st_wrap = if (m.store.stRing() < positions) try m.buf(rows * 2 * hd * 4) else 0,
-        };
-        const dsa_part = (list + 511) / 512 * rows * ml.heads;
-        m.db = .{
-            .cache = 0,
-            .ixk = 0,
-            .pos = 0,
-            .icnt = 0,
-            .inv = m.inv,
-            .qr = try m.buf(rows * ml.q_lora * 2),
-            .qrn = try m.buf(rows * ml.q_lora * 2),
-            .kv = try m.buf(rows * mrow * 2),
-            .kvc = try m.buf(rows * ml.kv_lora * 2),
-            .kvn = try m.buf(rows * ml.kv_lora * 2),
-            .q = try m.buf(rows * ml.heads * (@as(usize, ml.nope) + ml.rope) * 2),
-            .qa = try m.buf(rows * ml.heads * mrow * 2),
-            .ixk_raw = try m.buf(rows * ix.dim * 2),
-            .qi_raw = try m.buf(rows * @as(usize, ix.heads) * ix.dim * 2),
-            .qi = try m.buf(rows * @as(usize, ix.heads) * ix.dim * 2),
-            .wts = try m.buf(rows * @as(usize, ix.heads) * 4),
-            .scores = try m.buf(rows * positions * 4),
-            .picks = try m.buf(rows * window.topk * 4),
-            .picked = try m.buf(rows * 4),
-            .tok = try m.buf(rows * list * 4),
-            .cnt = try m.buf(rows * 4),
-            .ol = try m.buf(rows * ml.heads * ml.kv_lora * 2),
-            .o = try m.buf(rows * ml.heads * ml.value * 2),
-            .ov = try m.buf(rows * ml.heads * ml.value * 2),
-            .g = try m.buf(rows * ml.heads * ml.value * 2),
-            .y = try m.buf(rows * ml.heads * ml.value * 2),
-            .halves = try m.buf(2 * rows * hidden * 4),
-            .parts = .{ .po = try m.buf(dsa_part * ml.kv_lora * 4), .pm = try m.buf(dsa_part * 4), .pl = try m.buf(dsa_part * 4) },
-        };
-        const inter: usize = c.moe.dense_inter;
-        m.fb = .{ .g = try m.buf(rows * inter * 2), .u = try m.buf(rows * inter * 2), .a = try m.buf(rows * inter * 2), .halves = try m.buf(2 * rows * hidden * 4) };
+        m.mix = .{ .post = try m.buf(rows * c.hc.streams * 4), .comb = try m.buf(rows * c.hc.streams * c.hc.streams * 4), .mix_rows = m.heads(), .mixes = try m.buf(m.heads() * @import("cuda_mhc.zig").mix_words * 4) };
+        try @import("work_rows.zig").init(&m);
         if (split) {
             m.sk = try forward.splitKernels(&k.hca);
-            const z: usize = rows * @max(hd, ml.value) * hca_cuda.hca.vha_rank * 4;
-            m.sb = .{ .zparts = try m.buf(2 * z), .zsum = try m.buf(z), .halves = try m.buf(2 * rows * hidden * 4) };
-            const rh: usize = a.heads / 2;
-            const hp = hca_nch * rows * rh;
-            for (&m.hr) |*r| r.* = .{
-                .q = try m.buf(rows * rh * hd * 2),
-                .qn = try m.buf(rows * rh * hd * 2),
-                .o = try m.buf(rows * rh * hd * 2),
-                .ov = try m.buf(rows * rh * hd * 2),
-                .oi = try m.buf(rows * rh * hd * 2),
-                .zt = try m.buf(rows * a.o_lora * 2),
-                .z = try m.buf(rows * g_wide / 2 * 2),
-                .g = try m.buf(rows * g_wide / 2 * 2),
-                .y = try m.buf(rows * g_wide / 2 * 2),
-                .parts = .{ .po = try m.buf(hp * hd * 4), .pm = try m.buf(hp * 4), .pl = try m.buf(hp * 4) },
-            };
-            const mh: usize = ml.heads / 2;
-            const dp = (list + 511) / 512 * rows * mh;
-            for (&m.dr) |*r| r.* = .{
-                .q = try m.buf(rows * mh * (@as(usize, ml.nope) + ml.rope) * 2),
-                .qa = try m.buf(rows * mh * mrow * 2),
-                .ol = try m.buf(rows * mh * ml.kv_lora * 2),
-                .o = try m.buf(rows * mh * ml.value * 2),
-                .ov = try m.buf(rows * mh * ml.value * 2),
-                .g = try m.buf(rows * mh * ml.value * 2),
-                .y = try m.buf(rows * mh * ml.value * 2),
-                .parts = .{ .po = try m.buf(dp * ml.kv_lora * 4), .pm = try m.buf(dp * 4), .pl = try m.buf(dp * 4) },
-            };
-            for (&m.fr) |*r| r.* = .{ .g = try m.buf(rows * inter / 2 * 2), .u = try m.buf(rows * inter / 2 * 2), .a = try m.buf(rows * inter / 2 * 2) };
         }
         if (c.layers > c.moe.dense_layers) try m.moeBufs(c, rows);
         m.row = try m.buf(m.heads() * hidden * 2);
         m.rown = try m.buf(m.heads() * hidden * 2);
         m.logits = try m.buf(m.heads() * @as(usize, c.vocab) * 4);
-        m.tok_host = try gpa.alloc(i32, rows * width);
-        m.cnt_host = try gpa.alloc(i32, rows);
+        if (split) try halves.init(&m);
         return m;
     }
 
@@ -281,14 +198,27 @@ pub const Model = struct {
     }
 
     /// Whether this process runs rank i's half: both without a peer.
-    fn mine(m: *const Model, i: usize) bool {
+    pub fn mine(m: *const Model, i: usize) bool {
         return if (m.peer) |p| p.rank == i else true;
     }
 
     /// The other rank's partial into its slot of `parts` (fp32 [2][count]): an in-place all-gather; none alone.
-    fn gather(m: *const Model, parts: u64, count: usize) !void {
+    pub fn gather(m: *const Model, parts: u64, count: usize) !void {
         const p = m.peer orelse return;
         try p.comm.allGather(parts + p.rank * count * 4, parts, count, .f32, m.s.handle);
+    }
+
+    /// Keep the separate sum for decode and verify; the rank backs of a longer call read the gathered slots.
+    fn prepareZ(m: *const Model, k: forward.Kernels, n: usize, count: usize) !hca_cuda.Mixed {
+        if (n > m.heads()) return .slots;
+        try forward.sumZ(k, m.s, m.sb, count);
+        return .{ .sum = m.sb.zsum };
+    }
+
+    /// The other rank's i32 words into its slot of `words` (i32 [2][count]): an in-place all-gather; none alone.
+    pub fn gatherInts(m: *const Model, words: u64, count: usize) !void {
+        const p = m.peer orelse return;
+        try p.comm.allGather(words + p.rank * count * 4, words, count, .i32, m.s.handle);
     }
 
     /// After a synchronize: a failure of the peer's collectives so far (the transport's, not the stream's), none alone.
@@ -324,12 +254,10 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
+        if (m.l2) |*p| p.deinit();
         if (m.paging) |*p| p.deinit();
         for (m.buffers.items) |*b| b.free();
         m.buffers.deinit(m.gpa);
-        m.gpa.free(m.tok_host);
-        m.gpa.free(m.cnt_host);
-        m.gpa.free(m.moe_host);
         m.* = undefined;
     }
 
@@ -340,9 +268,6 @@ pub const Model = struct {
         const pairs = rows * mo.topk;
         const items = cuda.grouped.maxItems(pairs, mo.experts, cuda.experts.promptTile(.mxfp4));
         const ones = [2]f32{ 1, 1 };
-        m.moe_host = try m.gpa.alloc(i32, 4 * pairs);
-        const host = m.moe_host;
-        const f: [*]f32 = @ptrCast(host.ptr);
         m.mb = .{
             .logits = try m.buf(rows * 2 * @as(usize, mo.experts) * 4),
             .ids = try m.buf(pairs * 4),
@@ -350,7 +275,7 @@ pub const Model = struct {
             .own = try m.buf(pairs * 4),
             .wm = try m.buf(2 * pairs * 4),
             .lat = try m.buf(rows * @as(usize, mo.latent) * 2),
-            .up = try m.buf(pairs * @as(usize, mo.inter) * 2),
+            .up = try m.buf(pairs * @as(usize, mo.inter) * (if (forward.routed_act_fp32) 4 else 2)),
             .y = try m.buf(pairs * @as(usize, mo.latent) * 4),
             .halves = try m.buf(2 * rows * @as(usize, mo.latent) * 4),
             .rsum = try m.buf(rows * @as(usize, mo.latent) * 2),
@@ -362,9 +287,6 @@ pub const Model = struct {
             .shalves = try m.buf(2 * rows * hidden * 4),
             .ones = try m.put(std.mem.sliceAsBytes(&ones)),
             .plan = .{ .members = try m.buf(pairs * 4), .items = try m.buf(items * 12), .counts = try m.buf(8), .rank = try m.buf(pairs * 4), .hist = try m.buf((pairs + 1023) / 1024 * mo.experts * 4) },
-            .ids_host = host[0..pairs],
-            .wts_host = f[pairs .. 2 * pairs],
-            .wm_host = f[2 * pairs .. 4 * pairs],
         };
     }
 
@@ -373,7 +295,7 @@ pub const Model = struct {
         return m.openFor(m.store.positions);
     }
 
-    /// A stream of up to `cap` positions (at most the model's): its DSA rows, on a pool that many positions' pages.
+    /// A stream of up to `cap` positions (at most the model's): DSA rows on pool pages, the HCA ring rows it reaches.
     pub fn openFor(m: *Model, cap: usize) !Stream {
         const c = &m.w.config;
         if (cap == 0 or cap > m.store.positions) return error.StoreFull;
@@ -387,7 +309,7 @@ pub const Model = struct {
         var j: usize = 0; // DSA layers so far
         for (st.layers, m.plan.layers[0..c.layers]) |*l, kind| {
             l.* = switch (kind.attention) {
-                .hca => .{ .hca = .{ .store = try streamBuf(m, &st, m.store.rows() * @as(usize, c.hca.head_dim) * 2), .st = try streamBuf(m, &st, m.store.stRing() * 2 * @as(usize, c.hca.head_dim) * 4) } },
+                .hca => .{ .hca = .{ .store = try streamBuf(m, &st, (m.store.compressed() + m.store.windowRows(p)) * @as(usize, c.hca.head_dim) * 2), .st = try streamBuf(m, &st, m.store.stRows(p) * 2 * @as(usize, c.hca.head_dim) * 4) } },
                 .dsa => blk: {
                     const cache = if (m.paging) |*pg| pg.base(j) else try streamBuf(m, &st, p * (@as(usize, c.mla.kv_lora) + c.mla.rope) * 2);
                     j += 1;
@@ -437,17 +359,21 @@ pub const Model = struct {
         var at: usize = 0;
         while (at < ids.len) {
             const n = @min(m.rows, ids.len - at);
-            try m.chunk(st, ids[at..][0..n], @intFromBool(n == ids.len - at));
+            try m.chunk(st, ids[at..][0..n], @intFromBool(n == ids.len - at), .prompt);
             at += n;
         }
     }
 
     /// A verify window's `ids` (at most `heads()`) in one call at the stream's next positions: each row's logits.
     pub fn feedWindow(m: *Model, st: *Stream, ids: []const u32) !void {
+        return m.verifyRows(st, ids, false);
+    }
+
+    pub fn verifyRows(m: *Model, st: *Stream, ids: []const u32, half: bool) !void {
         if (ids.len == 0) return error.NoRows;
         if (ids.len > m.heads()) return error.WindowRows;
         if (st.len + ids.len > st.cap) return error.StoreFull;
-        try m.chunk(st, ids, ids.len);
+        try m.chunk(st, ids, ids.len, halves.window(st, half));
     }
 
     /// The stream back to its first `len` positions: the next feed writes every row past them again.
@@ -456,124 +382,211 @@ pub const Model = struct {
         st.len = len;
     }
 
-    /// A call's rows; the last `logit_rows` of them folded, normed, through the head and MultiMax (0: none).
-    fn chunk(m: *Model, st: *Stream, ids: []const u32, logit_rows: usize) !void {
-        const c = &m.w.config;
-        const k = m.kernels();
-        const s = m.s;
-        const n = ids.len;
+    const Span = struct { st: *Stream, ids: []const u32, offset: usize = 0 };
+
+    fn chunk(m: *Model, st: *Stream, ids: []const u32, logit_rows: usize, call: hca_local.Call) !void {
         const p0 = st.len;
+        const local = try hca_local.choose(&m.w.config, ids.len, m.rows, m.store.width(), call, m.split, if (m.peer) |p| p.rank else null);
+        try m.body(&.{.{ .st = st, .ids = ids }}, ids.len, local);
+        if (m.prompt) |p| try p.rows(m, m.res[0], p0, ids.len);
+        if (logit_rows != 0) try m.headFor(ids.len - logit_rows, logit_rows, call);
+    }
+
+    /// Both ranks check the complete set before either changes a stream or enters a layer.
+    pub fn accepts(m: *const Model, group: *const Batch, streams: []const *Stream) bool {
+        if (!m.batch_ffn or !m.split or m.prompt != null or group.len < 2 or group.len != streams.len or group.rows > m.rows) return false;
+        for (group.parts(), streams) |p, st| {
+            if (p.pos != st.len or p.n > m.heads() or p.n > st.cap -| st.len or (p.half and m.halves == null)) return false;
+            for (group.tokens(p)) |id| if (id >= m.w.config.vocab) return false;
+        }
+        return true;
+    }
+
+    /// Run the layers together, leaving each window's residual rows for its own head.
+    pub fn batchBody(m: *Model, group: *const Batch, streams: []const *Stream) !void {
+        var spans: [Batch.max_windows]Span = undefined;
+        for (group.parts(), streams, 0..) |p, st, i| spans[i] = .{ .st = st, .ids = group.tokens(p), .offset = p.offset };
+        // Row splits belong to prompts. Each window keeps its own attention and head.
+        try m.body(spans[0..group.len], group.rows, null);
+    }
+
+    fn body(m: *Model, spans: []const Span, n: usize, local: ?HcaPlan) !void {
+        const c = &m.w.config;
+        var k = m.kernels();
+        if (m.split and n >= cuda.qmmf.prompt_rows) {
+            if (m.bf16_prompt) |*lane| k.bf16_prompt = lane;
+            if (m.bulk) |*b| k.bulk = b;
+        }
+        const s = m.s;
         const hidden: usize = c.hidden;
         const wide = hidden * c.hc.streams;
         if (m.w.half) |r| if (m.peer == null or m.peer.?.rank != r) return error.HalfExperts;
-        // cc-defer: the embedding copied a row at a time (layer 0's broadcast fills the streams); a gather kernel later
-        for (ids, 0..) |id, r| {
-            if (id >= c.vocab) return error.TokenOutOfVocab;
-            try copy(k, s, m.w.embed + id * hidden * 2, m.e + r * hidden * 2, hidden * 2);
-        }
-        // cc-defer: HCA lists built on the host (one for every HCA layer), so the last call's kernels finish first
-        try s.synchronize();
         try m.checkPeer();
-        const width = m.store.width();
-        try m.store.lists(p0, n, width, m.tok_host, m.cnt_host);
-        const hb_tok = DeviceBuffer{ .d = m.d, .ptr = m.hb.tok, .len = n * width * 4, .borrowed = true };
-        try hb_tok.upload(0, std.mem.sliceAsBytes(m.tok_host[0 .. n * width]));
-        const hb_cnt = DeviceBuffer{ .d = m.d, .ptr = m.hb.cnt, .len = n * 4, .borrowed = true };
-        try hb_cnt.upload(0, std.mem.sliceAsBytes(m.cnt_host[0..n]));
-        const nch = (width + hca_cuda.hca.chunk - 1) / hca_cuda.hca.chunk;
-        var cur: usize = 0;
-        for (m.w.layers, st.layers, 0..) |*wl, ls, li| {
-            if (li == 0) {
-                try forward.mhcBroadcast(k, s, c, wl.hyper[0], m.mix, m.e, m.res[cur], m.h, n);
-            } else {
-                try forward.mhcPre(k, s, c, wl.hyper[0], m.mix, m.res[cur], m.h, n);
+        const ahead = if (m.l2 != null and l2pf.rowsPrefetch(n, m.heads())) &m.l2.? else null;
+        const stride = hidden * 2;
+        for (spans) |v| {
+            for (v.ids, 0..) |id, r| {
+                if (id >= c.vocab) return error.TokenOutOfVocab;
+                try k.copy2d(s, m.w.embed + id * stride, stride, m.e + (v.offset + r) * stride, stride, stride, 1);
             }
-            switch (ls) {
-                .hca => |h| {
-                    var b = m.hb;
-                    b.store = h.store;
-                    b.st = h.st;
-                    b.pos = m.posv + p0 * 4;
-                    b.block_pos = m.posv + state.blocks(p0, n).first * hca_cuda.hca.ratio * 4;
-                    const l: forward.Lists = .{ .w = width, .nch = nch };
-                    if (!m.split) {
-                        try forward.hcaAttention(k, s, c, &wl.attention.hca, m.store, b, m.h, m.x, p0, n, l);
-                    } else {
-                        try forward.hcaShared(k, s, c, &wl.attention.hca, m.store, b, m.h, p0, n);
-                        const zc = n * @as(usize, c.hca.head_dim) * hca_cuda.hca.vha_rank;
-                        for (m.hr, 0..) |r, i| if (m.mine(i)) try forward.hcaRankFront(k, m.sk, s, c, &wl.attention.hca, b, r, m.sb, i, n, l);
-                        try m.gather(m.sb.zparts, zc);
-                        try forward.sumZ(k, s, m.sb, zc);
-                        for (m.hr, 0..) |r, i| if (m.mine(i)) try forward.hcaRankBack(k, m.sk, s, c, &wl.attention.hca, b, r, m.sb, m.sb.zsum, i, n);
-                        try m.gather(m.sb.halves, n * @as(usize, c.hidden));
-                        try forward.addRanks(k, s, c, m.sb, m.x, n);
-                    }
-                },
-                .dsa => |x| {
-                    var b = m.db;
-                    b.cache = x.cache;
-                    b.ixk = x.ixk;
-                    if (st.table != 0) { // a stream opened on the pool
-                        const pg = &m.paging.?;
-                        b.pages = .{ .pt = st.table, .rows = Paging.rows, .step = pg.step() };
-                        b.ids = st.lease.ids.items;
-                        b.pool_pages = pg.pool.total();
-                    }
-                    b.pos = m.posv + p0 * 4;
-                    b.icnt = m.icnt + p0 * 4;
-                    const kx: forward.DsaKernels = .{ .qk = &m.k.qk, .si = &m.k.si, .topk = &m.k.topk, .index = &m.k.index };
-                    if (!m.split) {
-                        try forward.dsaAttention(k, kx, s, c, &wl.attention.dsa, m.store.positions, b, m.h, m.x, p0, n);
-                    } else {
-                        try forward.dsaShared(k, kx, s, c, &wl.attention.dsa, m.store.positions, b, m.h, p0, n);
-                        const zc = n * @as(usize, c.mla.value) * hca_cuda.hca.vha_rank;
-                        for (m.dr, 0..) |r, i| if (m.mine(i)) try forward.dsaRankFront(k, m.sk, s, c, &wl.attention.dsa, b, r, m.sb, i, n);
-                        try m.gather(m.sb.zparts, zc);
-                        try forward.sumZ(k, s, m.sb, zc);
-                        for (m.dr, 0..) |r, i| if (m.mine(i)) try forward.dsaRankBack(k, m.sk, s, c, &wl.attention.dsa, b, r, m.sb, m.sb.zsum, i, n);
-                        try m.gather(m.sb.halves, n * @as(usize, c.hidden));
-                        try forward.addRanks(k, s, c, m.sb, m.x, n);
-                    }
-                },
-            }
-            try forward.mhcPost(k, s, m.mix, m.x, m.res[cur], m.res[1 - cur], n);
-            cur = 1 - cur;
-            try forward.mhcPre(k, s, c, wl.hyper[1], m.mix, m.res[cur], m.h, n);
-            switch (wl.ffn) {
-                .dense => |*f| if (!m.split) {
-                    try forward.denseFfn(k, s, c, f, m.fb, m.h, m.x, n);
-                } else {
-                    for (m.fr, 0..) |r, i| if (m.mine(i)) try forward.denseRank(k, s, c, f, r, m.sb, m.h, i, n);
-                    try m.gather(m.sb.halves, n * @as(usize, c.hidden));
-                    try forward.addRanks(k, s, c, m.sb, m.x, n);
-                },
-                .moe => |*f| if (!m.split) {
-                    try forward.moeFfn(k, m.moeKernels(), s, c, f, m.mb, m.h, m.x, n);
-                } else {
-                    try forward.moeShared(k, m.moeKernels(), s, c, f, m.mb, m.h, n);
-                    for (0..2) |i| if (m.mine(i)) try forward.moeRank(k, m.moeKernels(), s, c, f, m.mb, i, n);
-                    try m.gather(m.mb.halves, n * @as(usize, c.moe.latent));
-                    try forward.moeBack(k, s, c, f, m.mb, n);
-                    for (0..2) |i| if (m.mine(i)) try forward.moeSharedRank(k, s, c, f, m.mb, m.h, i, n);
-                    try m.gather(m.mb.shalves, n * @as(usize, c.hidden));
-                    try forward.moeFinish(k, m.moeKernels(), s, c, m.mb, m.x, n);
-                },
-            }
-            try forward.mhcPost(k, s, m.mix, m.x, m.res[cur], m.res[1 - cur], n);
-            cur = 1 - cur;
-            if (m.taps) |t| if (t.slot(li)) |j| try m.k.dsp.tap(s, m.res[cur], wide * 2, t.buf + j * hidden * 2, t.rowBytes(), n, hidden, c.hc.streams);
+            try m.k.index.hcaLists(s, m.store, v.st.len, v.ids.len, m.hb.tok + v.offset * m.store.width() * 4, m.hb.cnt + v.offset * 4);
         }
+        for (0..m.w.layers.len) |li| {
+            // Prefetch each site once per call, even when several windows fit in eight rows.
+            for (spans) |v| try m.attend(k, v, li, local, if (v.offset == 0) ahead else null);
+            try m.ffn(k, li, n, local, ahead);
+            for (spans) |v| try m.leave(k, m.res[1], m.res[0], v, local);
+            if (local != null or m.mine(0)) if (m.taps) |t| if (t.slot(li)) |j| {
+                const r = hca_local.side(0, n, local);
+                try m.k.dsp.tap(s, m.res[0] + r.first * wide * 2, wide * 2, t.buf + r.first * t.rowBytes() + j * hidden * 2, t.rowBytes(), r.count, hidden, c.hc.streams);
+            };
+        }
+        if (local) |p| {
+            // Rank 0 alone knows whether prompt_logprobs or its drafter reads them: both ranks always share every row.
+            const comm = m.peer.?.comm;
+            try hca_local.gather(comm, s.handle, m.res[0], wide * 2, p);
+            if (m.taps) |t| try hca_local.gather(comm, s.handle, t.buf, t.rowBytes(), p);
+        }
+        if (ahead) |p| try p.join(s);
         if (m.taps) |*t| {
-            t.start, t.rows = .{ p0, n };
+            // For a batch the caller distributes the taps by row offset, not by absolute position.
+            t.start, t.rows = .{ if (spans.len == 1) spans[0].st.len else 0, n };
         }
-        st.len += n;
-        if (logit_rows == 0) return;
+        for (spans) |v| v.st.len += v.ids.len;
+    }
+
+    /// A sublayer's input rows from the streams `res`: the span's, with the other rank's gathered.
+    fn enter(m: *Model, k: forward.Kernels, hy: weights.Hyper, res: u64, v: Span, local: ?HcaPlan) !void {
+        const c = &m.w.config;
+        const row = @as(usize, c.hidden) * 2;
+        const r = hca_local.side(v.offset, v.ids.len, local);
+        const at = r.first * row;
+        try forward.mhcPre(k, m.s, c, hy, m.mixAt(r.first), res + at * c.hc.streams, m.h + at, r.count);
+        if (local) |p| try hca_local.gather(m.peer.?.comm, m.s.handle, m.h, row, p);
+    }
+
+    /// The streams `res` after a sublayer's output, into `out`.
+    fn leave(m: *Model, k: forward.Kernels, res: u64, out: u64, v: Span, local: ?HcaPlan) !void {
+        const streams: usize = m.w.config.hc.streams;
+        const r = hca_local.side(v.offset, v.ids.len, local);
+        const at = r.first * m.w.config.hidden * 2;
+        try forward.mhcPost(k, m.s, m.mixAt(r.first), m.x + at, res + at * streams, out + at * streams, r.count);
+    }
+
+    fn mixAt(m: *Model, offset: usize) forward.MhcBufs {
+        var mix = m.mix;
+        const streams: usize = m.w.config.hc.streams;
+        mix.post += offset * streams * 4;
+        mix.comb += offset * streams * streams * 4;
+        return mix;
+    }
+
+    fn attend(m: *Model, k: forward.Kernels, v: Span, li: usize, local: ?HcaPlan, ahead: ?*const l2pf.L2pf) !void {
+        const wl = &m.w.layers[li];
+        const st = v.st;
+        const ls = st.layers[li];
+        const p0 = st.len;
+        const n = v.ids.len;
+        const offset = v.offset;
+        const c = &m.w.config;
+        const s = m.s;
+        const hidden: usize = c.hidden;
+        const start = offset * hidden * 2;
+        const input = m.h + start;
+        const output = m.x + start;
+        const width = m.store.width();
+        if (li == 0) {
+            try forward.mhcBroadcast(k, s, c, wl.hyper[0], m.mixAt(offset), m.e + start, m.res[0] + start * c.hc.streams, input, n);
+        } else {
+            try m.enter(k, wl.hyper[0], m.res[0], v, local);
+        }
+        switch (ls) {
+            .hca => |h| {
+                var b = m.hb;
+                b.tok += offset * width * 4;
+                b.cnt += offset * 4;
+                b.store = h.store;
+                b.st = h.st;
+                b.pos = m.posv + p0 * 4;
+                b.block_pos = m.posv + state.blocks(p0, n).first * hca_cuda.hca.ratio * 4;
+                const l: forward.Lists = .{ .w = width, .nch = hca_cuda.hca.chunks(@min(width, hca_cuda.hca.keys(p0 + n - 1))) };
+                if (!m.split) {
+                    try forward.hcaAttention(k, s, c, &wl.attention.hca, m.store, b, input, output, p0, n, l);
+                } else split_hca: {
+                    try forward.hcaShared(k, s, c, &wl.attention.hca, m.store, b, input, p0, n);
+                    if (local) |p| {
+                        try hca_local.finish(k, m.sk, s, c, &wl.attention.hca, b, m.hr[m.peer.?.rank], m.sb, output, l, p, null);
+                        break :split_hca;
+                    }
+                    const zc = n * @as(usize, c.hca.head_dim) * hca_cuda.hca.vha_rank;
+                    for (m.hr, 0..) |r, i| if (m.mine(i)) try forward.hcaRankFront(k, m.sk, s, c, &wl.attention.hca, b, r, m.sb, i, n, l);
+                    if (ahead) |p| try p.fork(s, li, .a);
+                    try m.gather(m.sb.zparts, zc);
+                    const z = try m.prepareZ(k, n, zc);
+                    for (m.hr, 0..) |r, i| if (m.mine(i)) try forward.hcaRankBack(k, m.sk, s, c, &wl.attention.hca, b, r, m.sb, z, i, n);
+                    if (ahead) |p| try p.fork(s, li, .b);
+                    try m.gather(m.sb.halves, n * @as(usize, c.hidden));
+                    try forward.addRanks(k, s, c, m.sb, output, n);
+                }
+            },
+            .dsa => |x| {
+                var b = m.db;
+                b.cache = x.cache;
+                b.ixk = x.ixk;
+                if (st.table != 0) { // a stream opened on the pool
+                    const pg = &m.paging.?;
+                    b.pages = .{ .pt = st.table, .rows = Paging.rows, .step = pg.step() };
+                    b.ids = st.lease.ids.items;
+                    b.pool_pages = pg.pool.total();
+                }
+                b.pos = m.posv + p0 * 4;
+                b.icnt = m.icnt + p0 * 4;
+                const kx: forward.DsaKernels = .{ .qk = &m.k.qk, .si = &m.k.si, .topk = &m.k.topk, .index = &m.k.index };
+                if (!m.split) {
+                    try forward.dsaAttention(k, kx, s, c, &wl.attention.dsa, m.store.positions, b, input, output, p0, n);
+                } else split_dsa: {
+                    const own = forward.indexRows(n, if (m.peer) |p| p.rank else null, m.heads());
+                    try forward.dsaShared(k, kx, s, c, &wl.attention.dsa, m.store.positions, b, input, p0, n, own);
+                    if (dsa_local.choose(local, p0)) |p| {
+                        try dsa_local.finish(k, kx, m.sk, s, c, &wl.attention.dsa, b, m.dr[m.peer.?.rank], m.sb, output, p);
+                        break :split_dsa;
+                    }
+                    if (own.count < n) try m.gatherInts(b.picks, (n + 1) / 2 * window.topk);
+                    if (own.count < n) try m.gatherInts(b.picked, (n + 1) / 2);
+                    try forward.dsaLists(kx, s, b, n);
+                    const zc = n * @as(usize, c.mla.value) * hca_cuda.hca.vha_rank;
+                    for (m.dr, 0..) |r, i| if (m.mine(i)) try forward.dsaRankFront(k, m.sk, s, c, &wl.attention.dsa, b, r, m.sb, i, n);
+                    if (ahead) |p| try p.fork(s, li, .a);
+                    try m.gather(m.sb.zparts, zc);
+                    const z = try m.prepareZ(k, n, zc);
+                    for (m.dr, 0..) |r, i| if (m.mine(i)) try forward.dsaRankBack(k, m.sk, s, c, &wl.attention.dsa, b, r, m.sb, z, i, n);
+                    if (ahead) |p| try p.fork(s, li, .b);
+                    try m.gather(m.sb.halves, n * @as(usize, c.hidden));
+                    try forward.addRanks(k, s, c, m.sb, output, n);
+                }
+            },
+        }
+        try m.leave(k, m.res[0], m.res[1], v, local);
+        try m.enter(k, wl.hyper[1], m.res[1], v, local);
+    }
+
+    pub const ffn = @import("ffn.zig").run;
+
+    /// The head buffers hold one window. Consume its logits or halves before the next head.
+    pub fn head(m: *Model, st: *const Stream, offset: usize, logit_rows: usize, half: bool) !void {
+        try m.headFor(offset, logit_rows, halves.window(st, half));
+    }
+
+    fn headFor(m: *Model, offset: usize, logit_rows: usize, call: hca_local.Call) !void {
+        const c = &m.w.config;
+        const s = m.s;
+        const hidden: usize = c.hidden;
+        const wide = hidden * c.hc.streams;
         // the rows' streams folded, normed, the head's fp32 logits, MultiMax in place
         const eps: f32 = @floatCast(c.eps);
-        try m.k.mhc.head(s, m.res[cur] + (n - logit_rows) * wide * 2, m.w.fold_fnw, m.fold_scale, m.w.fold_base, m.row, .{ .rows = logit_rows }, eps, @floatCast(c.hc.eps));
+        try m.k.mhc.head(s, m.res[0] + offset * wide * 2, m.w.fold_fnw, m.fold_scale, m.w.fold_base, m.row, .{ .rows = logit_rows }, eps, @floatCast(c.hc.eps));
         try m.k.norms.rms(s, m.row, .bf16, m.w.norm, m.rown, .bf16, logit_rows, hidden, eps);
-        try m.k.lane.matmulOut(s, m.rown, hidden, logit_rows, m.w.head, m.logits, .f32, m.part);
-        try m.k.head.apply(s, m.logits, logit_rows * c.vocab, head_cuda.multimax.Coeffs.fromBf16(m.w.ranges, m.w.ts));
+        try halves.run(m, logit_rows, call);
     }
 
     /// The last fed row's MultiMax logits (a window's: its rows'), after the stream's work.
@@ -584,8 +597,3 @@ pub const Model = struct {
         try v.download(0, std.mem.sliceAsBytes(out));
     }
 };
-
-/// `len` bytes from src to dst on s.
-fn copy(k: forward.Kernels, s: cuda.Stream, src: u64, dst: u64, len: usize) !void {
-    try k.copy2d(s, src, len, dst, len, len, 1);
-}

@@ -9,7 +9,19 @@ const exclusions = [_]Exclusion{
     .{ .path = "kernel_sources.drama3", .reason = "the engine loads prebuilt Drama3 metallibs; these texts are for kernel contracts" },
     .{ .path = "kernel_sources.zonos3", .reason = "the engine loads prebuilt ZONOS3 metallibs; these texts are for kernel contracts" },
     .{ .path = "kernel_sources.qwen3_asr", .reason = "the binding embeds a prebuilt Qwen3-ASR metallib; this text is for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_exl3_fuse", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_ops", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_dflash2", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_dflash2_q8", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_tree", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_attn_gqa16", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_tree_attn_nax", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_tree_sample", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
+    .{ .path = "kernel_sources.muse_glimmer_attn", .reason = "the engine loads prebuilt muse_glimmer metallibs; these texts are for kernel contracts" },
     .{ .path = "kernel_sources.packed_metallib", .reason = "prebuilt binary bytes, not a runtime source export" },
+    .{ .path = "kernel_sources.rms_row", .reason = "include-only fragment inlined into ops/embed_norm and glm_glue; never compiled alone" },
+    .{ .path = "kernel_sources.core_w4a8_nax", .reason = "isolated W4A8/W8A8 NAX operators with no engine loader yet; register them once one serves them" },
+    .{ .path = "kernel_sources.core_sioq_hi6_lut64", .reason = "SiOQ v0.9.8 kernels consumed by PRs #11011, #11012, #11013, and #11017; register once a consumer lands" },
     .{ .path = "kernel_sources.nemotron_paged.glue_names", .reason = "pipeline symbols, not Metal source" },
     .{ .path = "kernel_sources.nemotron_paged.partial_names", .reason = "pipeline symbols, not Metal source" },
     .{ .path = "kernel_sources.nemotron_paged.tree_name", .reason = "pipeline symbol, not Metal source" },
@@ -37,12 +49,19 @@ const Checker = struct {
         "h3_image_encoder_kernels.source",
         "inkling2_metal.affine4",
         "inkling2_metal.inkling2_dflash2",
+        "inkling2_metal.inkling2_semiar",
         "kernel_sources.inkling2.affine4",
         "kernel_sources.inkling2.inkling2_dflash2",
+        "kernel_sources.inkling2.inkling2_semiar",
         "kernel_sources.core_affine_embed",
         "kernel_sources.core_shared_attention",
         "kernel_sources.dory_glue",
         "kernel_sources.flint_glue",
+        "kernel_sources.glm32_draw",
+        "kernel_sources.glm32_hc",
+        "kernel_sources.glm32_kda",
+        "kernel_sources.glm32_linear",
+        "kernel_sources.glm32_mla",
         "kernel_sources.glm_draft_attention",
         "kernel_sources.llama_glue",
         "kernel_sources.minimax_m3_dflash2",
@@ -79,6 +98,16 @@ const Checker = struct {
     }
 
     fn registered(self: *const Checker, path: []const u8, text: []const u8) bool {
+        if (std.mem.startsWith(u8, path, "kernel_sources.core_fitq_") or std.mem.startsWith(u8, path, "kernel_sources.core_fitq2_")) {
+            const m32 = @import("metal").CompileOptions{
+                .language = @import("metal").types.languageVersion(3, 2),
+                .math_functions = .precise,
+            };
+            for (self.sets) |set| for (set.origins.items) |origin| {
+                if (std.mem.eql(u8, origin.text, text) and std.meta.eql(origin.options, m32)) return true;
+            };
+            return false;
+        }
         const rule = requiredOptions(path);
         for (self.sets) |set| for (set.origins.items) |origin| {
             if (!std.mem.eql(u8, origin.text, text)) continue;
@@ -281,6 +310,61 @@ test "Metal runtime source coverage: simulated macOS 26 and 27 gate tensor-unit 
     }
 }
 
+test "Metal runtime source coverage: Qwen4 NAX q8 HC is emitted whole with its loader's options only for tensor units" {
+    const nax = @import("../src/families/qwen4/metal_nax_q8.zig");
+    const mtl = @import("metal");
+    for ([_]u32{ 13, 14, 15, 16, 17 }) |generation| for ([_]bool{ false, true }) |units| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const device = mtl.Device{ .units = units, .gen = generation };
+        const set = try inventory.generate(arena.allocator(), units, generation);
+        const options = nax.compileOptions(mtl);
+        try std.testing.expectEqual(mtl.types.languageVersion(4, 0), options.language);
+        try std.testing.expect(options.math_functions == .precise);
+        var entries: usize = 0;
+        for (set.entries.items) |entry| if (std.mem.eql(u8, entry.name, "nax-q8-hc")) {
+            entries += 1;
+            try std.testing.expectEqualStrings("qwen4", entry.family);
+            try std.testing.expectEqualStrings(nax.source, entry.text);
+            try std.testing.expect(std.meta.eql(entry.options, options));
+            try std.testing.expectEqual(nax.pipe_names.len, std.mem.count(u8, entry.text, "[[kernel]] void "));
+            for (nax.pipe_names) |name| {
+                const head = try std.fmt.allocPrint(arena.allocator(), "[[kernel]] void {s}(", .{name});
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, entry.text, head));
+            }
+        };
+        var origins: usize = 0;
+        for (set.origins.items) |origin| if (std.mem.eql(u8, origin.text, nax.source) and std.meta.eql(origin.options, options)) {
+            origins += 1;
+        };
+        try std.testing.expectEqual(@as(usize, @intFromBool(nax.available(device))), entries);
+        try std.testing.expectEqual(entries, origins);
+    };
+}
+
 test "Metal runtime source emitter argument contracts" {
     _ = inventory.emit_args;
+}
+
+test "Metal runtime source coverage: DeepSeek V4.1 tensor-unit decode and prefill libraries match their loaders' text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ks = sources.dsv41;
+    const set = try inventory.generateForOs(arena.allocator(), true, 17, 26);
+    const want = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "fp8_mma_nax", .text = "#define TF_DSV41_NAX_QUALIFIED 1\n" ++ ks.fp8_mma },
+        .{ .name = "fp8_nax_dec", .text = ks.fp8_nax_dec },
+        .{ .name = "fp8_dec_turbo", .text = ks.fp8_dec_turbo },
+        .{ .name = "decode_turbo", .text = ks.decode_turbo },
+        .{ .name = "decode_fused", .text = ks.decode_fused },
+        .{ .name = "prefill_fused", .text = ks.prefill_fused },
+    };
+    for (want) |w| {
+        var found: usize = 0;
+        for (set.entries.items) |entry| if (std.mem.eql(u8, entry.family, "deepseek-v41") and std.mem.eql(u8, entry.name, w.name)) {
+            found += 1;
+            try std.testing.expectEqualStrings(w.text, entry.text);
+        };
+        try std.testing.expectEqual(@as(usize, 1), found);
+    }
 }

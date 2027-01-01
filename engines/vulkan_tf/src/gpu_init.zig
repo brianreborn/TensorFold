@@ -6,6 +6,7 @@ const Error = owner_mod.Error;
 const amd_vendor_id = owner_mod.amd_vendor_id;
 const builtin = owner_mod.builtin;
 const chainPNext = owner_mod.chainPNext;
+const coopmat_gate = @import("coopmat_gate.zig");
 const deviceLocalHeapBytes = owner_mod.deviceLocalHeapBytes;
 const hasExtension = owner_mod.hasExtension;
 const os = owner_mod.os;
@@ -190,6 +191,10 @@ pub const Methods = struct {
         caps.subgroup_size = if (vk11_props.subgroupSize > 0) vk11_props.subgroupSize else 32;
         caps.min_subgroup_size = caps.subgroup_size;
         caps.max_subgroup_size = caps.subgroup_size;
+        caps.has_compute_subgroup_arithmetic = owner_mod.supportsComputeSubgroupArithmetic(
+            vk11_props.subgroupSupportedStages,
+            vk11_props.subgroupSupportedOperations,
+        );
 
         if (is_vk13) {
             if (vk13_feats.subgroupSizeControl != 0 and
@@ -261,6 +266,11 @@ pub const Methods = struct {
                 }
             }
         }
+        if (!coopmat_gate.trusted(.{ .vendor_id = caps.vendor_id, .device_type = props2.properties.deviceType, .has_subgroup_size_ctrl = caps.has_subgroup_size_ctrl, .min_subgroup_size = caps.min_subgroup_size }, os.getEnv(coopmat_gate.env_name))) {
+            if (caps.has_wmma_fp16_f32 or caps.has_wmma_fp16_f16 or caps.has_wmma_bf16_f32 or caps.has_wmma_i8_i32)
+                std.log.info("Intel integrated GPU: reported cooperative matrices left off; {s}=1 keeps them", .{coopmat_gate.env_name});
+            coopmat_gate.clear(&caps);
+        }
 
         caps.has_bf16 = ext_bf16 and bf16_feats.shaderBFloat16Type != 0;
         caps.has_memory_budget = hasExtension(exts, "VK_EXT_memory_budget") and inst.getPhysicalDeviceMemoryProperties2 != null;
@@ -279,20 +289,10 @@ pub const Methods = struct {
         inst.getPhysicalDeviceMemoryProperties(phys, &mem_props);
         caps.device_local_bytes = deviceLocalHeapBytes(&mem_props);
 
-        var max_hv_local: u64 = 0;
-        var max_host_cached: u64 = 0;
-        for (0..mem_props.memoryTypeCount) |i| {
-            const mt = mem_props.memoryTypes[i];
-            if (mt.heapIndex >= mem_props.memoryHeapCount) continue;
-            const h_size = mem_props.memoryHeaps[mt.heapIndex].size;
-            const is_dl = (mt.propertyFlags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-            const is_hv = (mt.propertyFlags & vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-            const is_hc = (mt.propertyFlags & vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
-            if (is_dl and is_hv and h_size > max_hv_local) max_hv_local = h_size;
-            if (is_hv and is_hc and h_size > max_host_cached) max_host_cached = h_size;
-        }
+        const host_heaps = owner_mod.hostHeapBytes(&mem_props);
+        const max_hv_local = host_heaps.visible_local;
         caps.host_visible_local_bytes = max_hv_local;
-        caps.host_cached_bytes = max_host_cached;
+        caps.host_cached_bytes = host_heaps.cached;
         caps.is_uma = (props2.properties.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) and (max_hv_local > 0);
         caps.has_rebar = (!caps.is_uma) and (max_hv_local > 512 * 1024 * 1024);
         caps.max_alloc_bytes = if (vk11_props.maxMemoryAllocationSize > 0) vk11_props.maxMemoryAllocationSize else caps.device_local_bytes;

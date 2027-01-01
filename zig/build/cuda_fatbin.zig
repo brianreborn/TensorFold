@@ -53,14 +53,32 @@ pub fn fatbinGuarded(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPat
     _ = run.addDepFileOutputArg2(b.fmt("{s}.d", .{k.name}), .{});
     run.addArg("-o");
     const out = run.addOutputFileArg(b.fmt("{s}.fatbin", .{k.name}));
-    if (std.mem.eql(u8, k.name, "qwen4_gdn")) {
+    if (std.mem.eql(u8, k.name, "qwen4_prompt_state")) {
+        const text = @import("../src/families/qwen4/cuda_prompt_state.zig").cuda(b.allocator) catch @panic("Qwen4 prompt GDN source changed");
+        run.addFileArg(b.addWriteFiles().add("qwen4_prompt_state.cu", text));
+    } else if (std.mem.eql(u8, k.name, "qwen4_gdn")) {
         const text = @import("../src/families/flashnext/hybrid_sources.zig").Gdn.cuda(b.allocator, @embedFile("../kernels/cuda/flashnext_gdn.cu")) catch @panic("Flash Next GDN source changed; a stale CRLF checkout can read as changed; regenerate Qwen4 specialization");
         const controlled = @import("../src/families/qwen4/gdn_control_source.zig").cuda(b.allocator, text) catch @panic("Qwen4 GDN control boundaries changed; a stale CRLF checkout can read as changed");
-        run.addFileArg(b.addWriteFiles().add("qwen4_gdn.cu", controlled));
+        const appended = b.fmt("{s}\n#include \"qwen4_gdn_m1.cuh\"\n#include \"qwen4_gdn_wide.cuh\"\n", .{controlled});
+        run.addFileArg(b.addWriteFiles().add("qwen4_gdn.cu", appended));
     } else if (std.mem.eql(u8, k.name, "qwen4_ple")) {
         const text = @import("../src/families/flashnext/hybrid_ple_source.zig").cuda(b.allocator) catch @panic("Flash Next PLE source changed; a stale CRLF checkout can read as changed; update Qwen4 geometry adapter");
         const controlled = @import("../src/families/qwen4/ple_control_source.zig").cuda(b.allocator, text) catch @panic("Qwen4 PLE controls changed; a stale CRLF checkout can read as changed");
         run.addFileArg(b.addWriteFiles().add("qwen4_ple.cu", controlled));
     } else run.addFileArg(b.path(b.fmt("zig/kernels/cuda/{s}.cu", .{k.src orelse k.name})));
     return out;
+}
+
+/// Validate the named dist fatbin set, including unused images, and each file's release profiles.
+pub fn checkDistFatbins(b: *std.Build, dir: []const u8, privacy_tool: *std.Build.Step.Compile, release_sms: []const u8) *std.Build.Step {
+    const tool = b.addExecutable(.{ .name = "check-fatbins", .root_module = b.createModule(.{ .root_source_file = b.path("zig/build/check_fatbins.zig"), .target = b.graph.host }) });
+    const check = b.addRunArtifact(tool);
+    check.addArgs(&.{ "--profiles", release_sms });
+    for (catalog.kernels) |k| if (catalog.requiredProfiles(b.allocator, k, release_sms) catch @panic("OOM")) |want| {
+        check.addArg(want);
+        check.addFileArg(b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.fatbin", .{k.name}) })));
+    };
+    const privacy = @import("cuda_release_paths.zig").directory(b, privacy_tool, b.graph.cwdRelativePath(dir));
+    privacy.dependOn(&check.step);
+    return privacy;
 }

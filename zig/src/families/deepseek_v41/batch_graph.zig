@@ -9,6 +9,7 @@ const block = @import("block.zig");
 const run = @import("run.zig");
 const fwd = @import("forward.zig");
 const graphs = @import("graphs.zig");
+const ssd_graph = @import("ssd_expert_graph.zig");
 const rowtab = @import("rowtab.zig");
 const rowmode = @import("rowmode.zig");
 const batch = @import("batch.zig");
@@ -18,7 +19,15 @@ const rowOptions = batch.rowOptions;
 pub fn body(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
     const b: *Batch = @ptrCast(@alignCast(ctx));
     _ = stream; // the runner's stream: the one the cache captures
-    try b.f.runner.window(b.current[b.span[0]..b.span[1]]);
+    const r = b.f.runner;
+    r.mark_base = @intCast(b.span[0]); // the marks are planned over the window: a split graph continues its plan
+    // the mark cursor, per body from its span: a mark on the split is the head's closing one, not the tail's
+    if (r.marks) |m| {
+        const first = if (r.mark_base == 0) 0 else r.mark_base + 1;
+        m.next = 0;
+        while (m.next < m.p.n and m.p.at[m.next] < first) m.next += 1;
+    }
+    try r.window(b.current[b.span[0]..b.span[1]]);
 }
 
 /// The key's program: block.emit at R rows ending at the context bucket's end, in row mode.
@@ -118,6 +127,8 @@ pub fn fingerprint(b: *const Batch) u64 {
     if (f.kv) |k| for (k.dev.tensors) |t| h.update(std.mem.asBytes(&t.ptr));
     // the taps mark's event: a graph captured without it (or with another) records no mark, so it is dropped
     if (r.taps_mark) |m| h.update(std.mem.asBytes(&m.ev.handle));
+    // TF_DSV41_GRAPH_MARKS' events: likewise, a graph captured with one ring is never replayed with another
+    if (r.marks) |m| for (m.all) |e| h.update(std.mem.asBytes(&e.handle));
     return h.final();
 }
 
@@ -161,14 +172,20 @@ pub fn outcomeLog(out: graphs.gc.Outcome, g: *const Graphs) bool {
 /// Row graphs' state: the cache over the runner's stream, keyed (bucket rows, context bucket), every rank agreeing.
 pub const Graphs = struct {
     engine: graphs.gc.CudaEngine,
+    piecewise: ssd_graph.CudaPiecewiseEngine,
     agreement: graphs.Agreement,
     cache: graphs.Cache,
 
     /// `split`: a window's two graphs (head, tail) held in one cache of twice the cap (a head is ~1/43 of a window)
     pub fn init(g: *Graphs, f: *fwd.Forward, s: graphs.Settings, split: bool) !void {
         const r = f.runner;
-        g.* = .{ .engine = .{ .d = r.d }, .agreement = try graphs.Agreement.init(r.d, f.comm, r.stream), .cache = undefined };
-        g.cache = graphs.Cache.init(f.gpa, g.engine.engine(), .{ .on = true, .max = if (split) 2 * s.max else s.max, .hold = s.floor_hold });
+        g.* = .{
+            .engine = .{ .d = r.d },
+            .piecewise = ssd_graph.CudaPiecewiseEngine.init(f.gpa, .{ .d = r.d, .r = r }),
+            .agreement = try graphs.Agreement.init(r.d, f.comm, r.stream),
+            .cache = undefined,
+        };
+        g.cache = graphs.Cache.init(f.gpa, if (f.ssd_experts != null) g.piecewise.engine() else g.engine.engine(), .{ .on = true, .max = if (split) 2 * s.max else s.max, .hold = s.floor_hold });
         g.cache.agree = g.agreement.agree();
         g.cache.room = graphs.room;
         g.cache.meter = graphs.meter;
@@ -178,7 +195,7 @@ pub const Graphs = struct {
 
     pub fn deinit(g: *Graphs) void {
         const cs = g.cache.stats;
-        std.log.scoped(.dsv41).info("row graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after a failed capture)" else "" });
+        std.log.scoped(.dsv41).info("row graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after repeated failed captures)" else "" });
         g.cache.deinit();
         g.agreement.deinit();
     }

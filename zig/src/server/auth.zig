@@ -8,6 +8,7 @@ const meta = @import("file_meta.zig").meta;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const scope = @import("auth_scope.zig");
+pub const loopback_policy = @import("loopback_auth.zig");
 
 const Key = struct { digest: [32]u8, label: []const u8, scopes: scope.Scopes = scope.full };
 /// A verified key: the request's own copy of its label, its digest (admission's principal) and its scopes.
@@ -36,6 +37,8 @@ pub const Store = struct {
     valid: bool = true,
     stamp: [5]i128 = .{ 0, 0, 0, 0, 0 },
     checked_ns: ?i96 = null,
+    /// The digest of the key a router relays under (router_caller.zig): only its requests may name their caller.
+    router_key: ?[32]u8 = null,
 
     /// ``keys`` from --api-key, ``environment`` from TENSORFOLD_API_KEY; errors carry Python's message.
     pub fn init(gpa: Allocator, keys: []const []const u8, environment: []const u8, path: ?[]const u8, metrics_open: bool, problem: *[]const u8) !Store {
@@ -78,6 +81,17 @@ pub const Store = struct {
     fn fail(problem: *[]const u8, message: []const u8) error{KeyFile} {
         problem.* = message;
         return error.KeyFile;
+    }
+
+    /// Trusts ``key``, the one the router started this child with, to name the client it relays for; blank trusts none.
+    pub fn trustRouterKey(s: *Store, key: []const u8) void {
+        s.router_key = digest(std.mem.trim(u8, key, " \t\r\n\x0b\x0c"));
+    }
+
+    /// Whether ``d`` is the router's key, compared in constant time.
+    pub fn isRouterKey(s: *const Store, d: [32]u8) bool {
+        const mine = s.router_key orelse return false;
+        return std.crypto.timing_safe.eql([32]u8, mine, d);
     }
 
     pub fn enabled(s: *const Store) bool {
@@ -294,16 +308,11 @@ pub fn routePath(raw: []const u8) []const u8 {
 
 /// Whether ``host`` is a loopback address (a server without keys warns otherwise).
 pub fn loopback(host: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
-    const ip = std.Io.net.IpAddress.parse(host, 0) catch return false;
-    return loopbackAddress(ip);
+    return loopback_policy.isLoopbackHost(host);
 }
 
 pub fn loopbackAddress(ip: std.Io.net.IpAddress) bool {
-    return switch (ip) {
-        .ip4 => |v4| v4.bytes[0] == 127,
-        .ip6 => |v6| std.mem.eql(u8, &v6.bytes, &[16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }) or (std.mem.eql(u8, v6.bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 }) and v6.bytes[12] == 127),
-    };
+    return loopback_policy.isLoopbackIp(ip);
 }
 
 test "gates and digests" {
@@ -314,7 +323,7 @@ test "gates and digests" {
     try std.testing.expect(!gated("/metrics/", true));
     try std.testing.expect(gated("/alternative/chat/completions", false));
     try std.testing.expect(digest("has space") == null);
-    try std.testing.expect(loopback("127.0.0.1") and loopback("::1") and !loopback("0.0.0.0"));
+    try std.testing.expect(loopback("127.0.0.1") and loopback("::1") and loopback("[::1]") and !loopback("0.0.0.0") and !loopback("127.0.0.1.evil.com"));
 }
 
 test "the delete route sits behind the server's key, as every /v1 route and the --slide start do" {
@@ -344,6 +353,7 @@ test "auth cleanup on every initialization allocation failure" {
     const path = try std.fmt.allocPrintSentinel(gpa, ".zig-cache/tmp/{s}/keys", .{tmp.sub_path}, 0);
     defer gpa.free(path);
     try std.testing.expectEqual(@as(c_int, 0), platform.c.fchmodat(posix.AT.FDCWD, path, 0o600, 0));
+    try @import("file_acl.zig").restrictToOwner(path); // Windows: the folder's inherited ACL lets its users read it
     const Case = struct {
         fn run(a: Allocator, file: ?[]const u8) !void {
             var problem: []const u8 = "";
@@ -475,6 +485,8 @@ test "a request's key label outlives a reload of the key file" {
 
 test {
     _ = @import("auth_routes_test.zig");
+    _ = @import("loopback_auth_test.zig");
+    _ = @import("loopback_auth_wiring_test.zig");
 }
 
 pub fn gatedRequest(method: []const u8, raw_path: []const u8, metrics_open: bool) bool {

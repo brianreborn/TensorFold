@@ -1,6 +1,14 @@
-# Kolibri-1
+# Bienenelfe-1 (formerly Kolibri-1)
 
-This page describes the native engine. `kolibri1` serves Aleph Alpha's Kolibri-1, a research checkpoint, on one
+Aleph Alpha renamed its Kolibri releases to Bienenelfe
+([Bienenelfe 1.1](https://aleph-alpha.com/en/blog/bienenelfe-1-1/)). The Hub ids `Aleph-Alpha/Kolibri-1` and
+`Aleph-Alpha/Kolibri-1.1` redirect to [`Aleph-Alpha/Bienenelfe-1`](https://huggingface.co/Aleph-Alpha/Bienenelfe-1) and
+[`Aleph-Alpha/Bienenelfe-1.1`](https://huggingface.co/Aleph-Alpha/Bienenelfe-1.1), same revisions. The configs still
+declare `model_type` `kolibri1` and `kolibri1_1`, so the family, its flags and its device checks keep the old name. The
+commands below keep the old id: the catalog, the quality receipt and the published drafters name it, and a model
+already pulled under it is found again.
+
+This page describes the native engine. `kolibri1` serves Aleph Alpha's Bienenelfe-1, a research checkpoint, on one
 NVIDIA GPU through the lane host. It is a draft family: plain decoding and copy drafts from the prompt's own text are
 in, and `--drafter` loads the published EAGLE-3 drafter (off unless asked).
 
@@ -44,6 +52,16 @@ rounds run eager. Both give a row the same bits.
   stream: at a 32k window 1.29 GiB a stream, at 64k 1.92 GiB. Each sliding layer's ring holds a pass and its window
   (8,768 keys).
 - The prompt cache keeps a stream's state at any row: full layers' keys up to it and each sliding layer's last 512.
+  With `TF_KV_SHARE=n` for positive n, the store shares complete 512-row pages. At a saved cut it copies the remaining
+  full-layer rows with the sliding rings. A later matching prompt restores these into private storage and resumes at
+  the saved row. On Bienenelfe-1 each state needs at most five 10 MiB pages for those copies. The store reserves room
+  for n such states within the admitted cache and uses the remaining whole pages for prefixes. Startup reports
+  `TF_KV_SHARE exact tails` when at least one prefix page fits after that reservation. Otherwise it reports
+  `TF_KV_SHARE whole pages (cache budget too small for exact tails)` and keeps the existing page-edge behavior.
+  Zero keeps the copy store. Unset shares by default on a paged load with an enabled cache: the store takes the
+  copy budget, reserves a worst-case tail for each of up to 64 states (`--checkpoint-slots` caps it) and reports
+  `TF_KV_SHARE share by default with exact tails (P prefix pages, S states)`, or names why it keeps copies.
+  `--prompt-cache-gib 0` and plain `--confidential` retain nothing. Kolibri 1.1 keeps its existing cache policy.
 - Drafts: the lane core's copy drafts verify in windows of up to 16 rows. `--drafter DIR` adds the EAGLE-3 drafter
   (below); a request for the model's own draft head is refused by name, as it has none.
 - Refused at load: other quantizations, `norm_topk_prob`, other layer kinds, a config with a vision tower, shapes the
@@ -64,7 +82,7 @@ zig-out/bin/tf-cuda-test kolibri-logits MODEL IDS OUT  # teacher-forced logits o
 flat logits and say nothing about quality.
 
 The native rows are not byte-equal to the Python engine's: its glue was Triton, these are the shared CUDA operators,
-and their fp32 roundings differ by an ulp here and there. Kolibri-1's top-6-of-384 routing turns such differences into
+and their fp32 roundings differ by an ulp here and there. Bienenelfe-1's top-6-of-384 routing turns such differences into
 different experts on near-tied rows, so greedy replies part where two tokens are nearly tied. On 2,048 rows of real
 text, teacher-forced: next-token top-1 agrees on 92.3% of rows, KL 0.06; NLL 3.574 here against 3.578 for the
 Python engine, top-1 35.96% against 35.47%, mean entropy 2.354 against 2.358.
@@ -88,7 +106,7 @@ Cold prompts (`bench_cache.py --require-cold --repeats 3`, `--prompt-cache-gib 0
 (`model.safetensors` sha256 `5f1f38bf3d303faa119e7348f1a6ba4128db9d4febfc23eaaf9310e7a3c7187e`). Its model card
 releases the weights under Apache-2.0 and notes that part of its German training text (`mayflowergmbh/alpaca-gpt4_de`)
 states no licence and derives from CC BY-NC 4.0 data; TensorFold's licence does not cover the weights. It is one
-decoder layer over Kolibri's layers 45, 48 and 50, a 32,768-token draft vocabulary, bf16. It runs on the shared CUDA
+decoder layer over Bienenelfe-1's layers 45, 48 and 50, a 32,768-token draft vocabulary, bf16. It runs on the shared CUDA
 operators (no kernels of its own) through the lane core's drafter interface, two drafts a round. Every draft is
 verified by the target, so replies are the same tokens as without it, greedy and seeded, at any stream count.
 `--drafter-bits` takes 0 or 4 (the default); both serve the release as published.

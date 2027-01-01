@@ -1,5 +1,4 @@
 //! DeepSeek-V4.1's other CUDA kernels (attention, top-k, mHC, router, prefill GEMM, glue): args and launches.
-
 const std = @import("std");
 const cuda = @import("cuda");
 const shapes = @import("kernels_shapes.zig");
@@ -17,10 +16,8 @@ pub const mhc = shapes.mhc;
 pub const mhc_pf = shapes.mhc_pf;
 pub const rg = shapes.rg;
 pub const pfd = shapes.pfd;
-
-// -- Loaded functions and launches ------------------------------------------------------------------------------
-
 pub const Functions = struct {
+    non_bos_guard: ?@import("kernels_non_bos_guard.zig").Set = null,
     attn: [8]cuda.Function,
     attn_split: [2][8]cuda.Function, // [P 1, P 4][instance]
     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
@@ -54,6 +51,7 @@ pub const Functions = struct {
     glue: [10]cuda.Function, // glue.syms order
     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
     ds_cands: ?cuda.Function = null,
+    plain_linear: ?cuda.Function = null,
     /// glue.cu's device pick (TF_DSV41_GREEDY_GPU); null in a fatbin built before it (the pairs merged on the host)
     pick_pack: ?cuda.Function = null,
     pick_merge: ?cuda.Function = null,
@@ -64,11 +62,13 @@ pub const Functions = struct {
     ds_stage_rows: ?cuda.Function = null,
     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
     vs_choose: ?cuda.Function = null,
+    engram_fuse_dec: ?cuda.Function = null,
+    ds_markov_full: ?cuda.Function = null,
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
-
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
         var f: Functions = undefined;
+        f.non_bos_guard = null;
         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
         inline for (f.attn, 0..) |fun, i| {
             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
@@ -121,17 +121,19 @@ pub const Functions = struct {
         f.kv_hist = kvsplit.histFns(m_kv) catch null;
         inline for (glue.syms, 0..) |name, i| f.glue[i] = try m_glue.function(name);
         f.ds_cands = m_glue.function(glue.ds_cands_sym) catch null;
+        f.plain_linear = m_glue.function("dsv41_plain_linear_wmma") catch null;
         f.pick_pack = m_glue.function(glue.pick_pack_sym) catch null;
         f.pick_merge = m_glue.function(glue.pick_merge_sym) catch null;
         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+        f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
+        f.ds_markov_full = m_glue.function("dsv41_ds_markov_top1_part") catch null;
         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
         return f;
     }
 };
-
 /// kvsplit.cu: split KV's exchange copies (kv/split.zig's DenseArgs, the same layout; HostKernels the reference).
 pub const kvsplit = struct {
     pub const DenseArgs = extern struct {
@@ -255,7 +257,6 @@ pub const glue = struct {
     pub const pick_merge_sym: [:0]const u8 = "_ZN10dsv41_glue17pick_merge_kernelEPKdiiPKxxPx";
     /// the most rows pick_merge takes (one block)
     pub const pick_max_rows = 1024;
-
     pub fn grid(n: u64) usize {
         return @intCast(@max(1, @min((n + 255) / 256, 4096)));
     }
@@ -542,9 +543,11 @@ pub const Ops = struct {
     pub const embedSum = glue_ops.embedSum;
     pub const castBf16 = glue_ops.castBf16;
     pub const kitWeights = glue_ops.kitWeights;
+    pub const plainLinear = glue_ops.plainLinear;
     pub const kitLogits = glue_ops.kitLogits;
     pub const positions = glue_ops.positions;
     pub const dsCandidates = glue_ops.dsCandidates;
+    pub const dsMarkovTop1Part = glue_ops.dsMarkovTop1Part;
     pub const dsStage = glue_ops.dsStage;
     pub const dsAcceptRows = glue_ops.dsAcceptRows;
     pub const dsStageRows = glue_ops.dsStageRows;
@@ -564,7 +567,6 @@ pub const Ops = struct {
     pub const pickPack = glue_ops.pickPack;
     pub const pickMerge = glue_ops.pickMerge;
     pub const carry = glue_ops.carry;
-
     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
     pub fn l2Segments(o: Ops, table: u64, n: usize, grid: usize, threads: usize, chunk: u32, bulk: bool) !void {
         if (threads == 0 or threads > 256) return error.Unsupported;

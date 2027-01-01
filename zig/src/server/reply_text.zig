@@ -9,11 +9,12 @@ pub const Markers = struct { open: []const u8, close: []const u8, optional: bool
 pub const think_markers: Markers = .{ .open = "", .close = "</think>" };
 /// MiniMax-M3's adaptive thinking: the reply writes `<mm:think>...</mm:think>` itself, or `</mm:think>` alone.
 pub const mm_markers: Markers = .{ .open = "", .close = "</mm:think>" };
-/// The opener a reply writes itself when its template leaves the think block to it (Kolibri 1's and MiniMax-M3's do).
+/// Mistral 5 Tekken v15 thinking: the reply writes `[THINK]...[/THINK]` itself.
+pub const mistral_markers: Markers = .{ .open = "", .close = "[/THINK]" };
+/// Opener written by a reply when its template leaves thinking open (Kolibri 1, MiniMax-M3, Mistral 5).
 const think_open = "<think>";
-
-fn openerOf(m: Markers) []const u8 {
-    return if (std.mem.eql(u8, m.close, mm_markers.close)) "<mm:think>" else think_open;
+pub fn openMarker(m: Markers) []const u8 {
+    return if (m.open.len > 0) m.open else if (std.mem.eql(u8, m.close, mm_markers.close)) "<mm:think>" else if (std.mem.eql(u8, m.close, mistral_markers.close)) "[THINK]" else think_open;
 }
 pub const channel_markers: Markers = .{ .open = "<|channel>thought", .close = "<channel|>" };
 /// (opener, closer) of a tool call's markup: Qwen's, Gemma 4's, DeepSeek-V4's DSML block, LFM2's, V4.1's spaced DSML.
@@ -33,18 +34,22 @@ pub const Openers = struct { calls: []const [2][]const u8, leads: []const []cons
 pub const shared_openers: Openers = .{ .calls = &calls, .leads = &leads };
 /// MiniMax-M3's servers also watch for its own block, which tool_minimax.zig rewrites as DSML once it closes.
 const mm_calls = calls ++ [_][2][]const u8{.{ "]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>" }};
-const mm_leads = leads ++ [_][]const []const u8{&.{}};
+/// Its lead is the invoke tool_minimax.zig reads first: an opener without one is prose, which that rewrite keeps.
+const mm_leads = leads ++ [_][]const []const u8{&.{"]<]minimax[>[<invoke name=\""}};
 const mm_openers: Openers = .{ .calls = &mm_calls, .leads = &mm_leads };
-
-/// The openers for a server's markers: MiniMax-M3's block only where the markers are MiniMax-M3's.
+/// Mistral 5 servers also watch `[TOOL_CALLS]`, rewritten to `<tool_call>` by tool_mistral.zig.
+const mistral_calls = calls ++ [_][2][]const u8{.{ "[TOOL_CALLS]", "\x00" }};
+const bare_leads = leads ++ [_][]const []const u8{&.{}};
+const mistral_openers: Openers = .{ .calls = &mistral_calls, .leads = &bare_leads };
+/// The openers for a server's markers: family-specific blocks only where those markers are active.
 pub fn openersOf(m: Markers) Openers {
-    return if (std.mem.eql(u8, m.close, mm_markers.close)) mm_openers else shared_openers;
+    return if (std.mem.eql(u8, m.close, mm_markers.close)) mm_openers else if (std.mem.eql(u8, m.close, mistral_markers.close)) mistral_openers else shared_openers;
 }
 
 /// Whether the text after an opener is a call's payload, may still become one, or is prose that names the opener.
 pub fn payloadOf(rest: []const u8, o: Openers, which: usize, finished: bool) enum { call, wait, prose } {
     if (o.leads[which].len == 0) return .call;
-    const body = std.mem.trimStart(u8, rest, " \t\r\n");
+    const body = pyLstrip(rest);
     for (o.leads[which]) |lead| if (std.mem.startsWith(u8, body, lead)) return .call;
     if (!finished) for (o.leads[which]) |lead| if (std.mem.startsWith(u8, lead, body)) return .wait;
     return .prose;
@@ -55,7 +60,10 @@ pub fn findTag(text: []const u8, from: usize, tag: []const u8) ?usize {
     if (tag.len == 0) return if (from <= text.len) from else null;
     var at = from;
     while (at < text.len) {
-        const i = std.mem.indexOfScalarPos(u8, text, at, tag[0]) orelse return null;
+        const found = std.mem.indexOfScalarPos(u8, text, at, tag[0]);
+        if (@import("builtin").is_test) @import("tool_scan_work.zig").add(if (found) |i| i - at + 1 else text.len - at);
+        const i = found orelse return null;
+        if (@import("builtin").is_test) @import("tool_scan_work.zig").add(@min(tag.len, text.len - i));
         if (std.mem.startsWith(u8, text[i..], tag)) return i;
         at = i + 1;
     }
@@ -72,9 +80,13 @@ pub fn isChannel(m: Markers) bool {
 
 /// How many bytes at the end of ``text`` could begin ``tag``.
 pub fn partialTag(text: []const u8, tag: []const u8) usize {
-    if (tag.len == 0) return 0;
-    var k = @min(tag.len - 1, text.len);
-    while (k > 0) : (k -= 1) if (std.mem.endsWith(u8, text, tag[0..k])) return k;
+    if (tag.len <= 1) return 0;
+    // The earliest matching start in the last tag.len - 1 bytes gives the longest proper prefix.
+    var from = text.len -| (tag.len - 1);
+    while (std.mem.findScalarPos(u8, text, from, tag[0])) |at| {
+        if (std.mem.startsWith(u8, tag, text[at..])) return text.len - at;
+        from = at + 1;
+    }
     return 0;
 }
 
@@ -82,7 +94,7 @@ fn trimNewlines(s: []const u8) []const u8 {
     return std.mem.trimStart(u8, s, "\n");
 }
 
-pub const Split = struct { reasoning: []const u8, answer: []const u8 };
+pub const Split = struct { reasoning: []const u8, answer: []const u8, unclosed_tools: bool = false };
 
 /// Where a reply's reasoning ends: the model's own close token, or the text's first spelling of the marker.
 pub const Close = union(enum) {
@@ -124,8 +136,14 @@ pub const SplitScan = struct {
     scanned: usize = 0, // the stripped text to here held no close or call opener start
 };
 
+/// Return true when Mistral v15 starts with [TOOL_CALLS] after optional whitespace, without [THINK].
+pub fn directMistralCall(m: Markers, text: []const u8) bool {
+    return std.mem.eql(u8, m.close, mistral_markers.close) and std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \t\r\n"), "[TOOL_CALLS]");
+}
 /// As `splitThinking`, but the close marker is the model's own close token: the reasoning ends at that token's bytes.
 pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close, scan: ?*SplitScan) Allocator.Error!Split {
+    if (directMistralCall(m, full)) return .{ .reasoning = "", .answer = std.mem.trimStart(u8, full, " \t\r\n") };
+    if (!finished and std.mem.eql(u8, m.close, mistral_markers.close) and std.mem.startsWith(u8, "[TOOL_CALLS]", std.mem.trimStart(u8, full, " \t\r\n"))) return .{ .reasoning = "", .answer = "" };
     const o = openersOf(m);
     var text = full;
     var at: ?usize = switch (close) {
@@ -140,7 +158,7 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
                 .spelled, .pending => close,
                 .token => |v| .{ .token = if (v >= start) v - start else 0 },
             }, null);
-            return .{ .reasoning = inner.reasoning, .answer = try std.mem.concat(a, u8, &.{ prefix, inner.answer }) };
+            return .{ .reasoning = inner.reasoning, .answer = try std.mem.concat(a, u8, &.{ prefix, inner.answer }), .unclosed_tools = inner.unclosed_tools };
         };
         if (!finished) {
             var held = @max(partialTag(text, m.open), partialTag(text, m.close));
@@ -155,12 +173,12 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
         const trimmed = trimNewlines(rest);
         shift = m.open.len + (rest.len - trimmed.len);
         text = trimmed;
-    } else if (std.mem.startsWith(u8, text, openerOf(m))) {
-        const rest = text[openerOf(m).len..];
+    } else if (std.mem.startsWith(u8, text, openMarker(m))) {
+        const rest = text[openMarker(m).len..];
         const trimmed = trimNewlines(rest);
-        shift = openerOf(m).len + (rest.len - trimmed.len);
+        shift = openMarker(m).len + (rest.len - trimmed.len);
         text = trimmed;
-    } else if (!finished and std.mem.startsWith(u8, openerOf(m), text)) {
+    } else if (!finished and std.mem.startsWith(u8, openMarker(m), text)) {
         return .{ .reasoning = "", .answer = "" }; // held while the reply may still be writing that opener
     } else if (m.optional) {
         var held: usize = 0; // a reply without the opener answers: only a partial call opener is held while it streams
@@ -211,7 +229,7 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
         // a call written before the block closes: held while the block may still close, the answer if the reply ends
         if (!finished) return .{ .reasoning = text[0..at_call], .answer = "" };
         for (o.calls) |c| if (std.mem.startsWith(u8, text[at_call..], c[0]) and find(text[at_call..], c[1]) != null)
-            return .{ .reasoning = text[0..at_call], .answer = text[at_call..] };
+            return .{ .reasoning = text[0..at_call], .answer = text[at_call..], .unclosed_tools = true };
         return .{ .reasoning = text, .answer = "" };
     }
     var held: usize = 0;
@@ -223,10 +241,7 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
 }
 
 /// Hides tool-call blocks and partial opening tags while streaming, so calls arrive as deltas instead.
-pub fn hideToolCalls(a: Allocator, text: []const u8, finished: bool) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    return hideInto(a, &out, text, finished, false, shared_openers);
-}
+pub const hideToolCalls = @import("reply_thinking_tools.zig").hide;
 
 /// ``hideToolCalls`` into ``out`` (cleared first) for openers ``o``; text without a call block is a slice of ``text``.
 pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: bool, defer_closed: bool, o: Openers) Allocator.Error![]const u8 {
@@ -276,12 +291,17 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
                 continue;
             },
         }
-        try out.appendSlice(a, text[pos..start.?]);
         const end = findTag(text, after, o.calls[which][1]) orelse {
-            // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
+            // a finished reply's unclosed envelope is text, as tool_parse.parse keeps it; DSML's holds the rest
+            if (finished and std.mem.indexOf(u8, o.calls[which][0], "\u{ff5c}DSML\u{ff5c}") == null) {
+                search = after;
+                continue;
+            }
+            try out.appendSlice(a, text[pos..start.?]);
             if (finished) try out.appendSlice(a, text[start.?..]);
             return out.items;
         };
+        try out.appendSlice(a, text[pos..start.?]);
         // Final parsing may retain this envelope, so later prose must not overtake it.
         if (defer_closed) return out.items;
         pos = end + o.calls[which][1].len;
@@ -454,41 +474,8 @@ pub const Shown = struct {
     }
 };
 
-/// Decodes only new tokens with the previous chunk as context, so characters split across tokens stay whole.
-pub const Incremental = struct {
-    tokens: std.ArrayList(u32) = .empty,
-    text: std.ArrayList(u8) = .empty,
-    prefix: usize = 0,
-    read: usize = 0,
-    close: ?Close = null, // where the reasoning ends, once the close token has arrived
-    scanned: usize = 0, // tokens already searched for the close token: a pending close searches only newer ones
-
-    /// Where the reply's reasoning ends: the close token's bytes once it has arrived, or the text's spelling of it.
-    pub fn closeOf(inc: *Incremental, a: Allocator, decode: anytype, ctx: anytype, close_id: ?u32) !Close {
-        if (inc.close) |c| return c;
-        const c = try closeWhere(a, decode, ctx, inc.tokens.items, close_id, inc.scanned);
-        if (c != .pending) inc.close = c else inc.scanned = inc.tokens.items.len; // the token may still arrive
-        return c;
-    }
-
-    pub fn extend(inc: *Incremental, a: Allocator, ctx: anytype, decode: anytype, more: []const u32) ![]const u8 {
-        try inc.tokens.appendSlice(a, more);
-        const before = try decode(ctx, a, inc.tokens.items[inc.prefix..inc.read]);
-        const after = try decode(ctx, a, inc.tokens.items[inc.prefix..]);
-        const nb = charCount(before);
-        if (charCount(after) > nb and !std.mem.endsWith(u8, after, "\u{fffd}")) {
-            try inc.text.appendSlice(a, afterChars(after, nb));
-            inc.prefix = inc.read;
-            inc.read = inc.tokens.items.len;
-        }
-        return inc.text.items;
-    }
-
-    /// A character is still split across tokens, so streaming waits for the rest.
-    pub fn pending(inc: *const Incremental) bool {
-        return inc.tokens.items.len > 0 and inc.read < inc.tokens.items.len;
-    }
-};
+/// The reply so far as text: only whole characters, from each chunk's new tokens (fast_sse/detok.zig).
+pub const Incremental = @import("fast_sse/detok.zig").Incremental;
 
 /// The decode callback `Incremental.extend` takes: any tokenizer's text decode, as `decode(ctx, a, tokens)`.
 pub fn decodeText(t: anytype, a: Allocator, tokens: []const u32) ![]u8 {
@@ -578,8 +565,10 @@ test "reply text: MiniMax-M3's call opener is watched for only under MiniMax-M3'
     const mm = openersOf(mm_markers);
     try std.testing.expectEqualStrings("x = a[i", try hideInto(a, &out, "x = a[i]", false, false, mm));
     try std.testing.expectEqualStrings("Checking. ", try hideInto(a, &out, "Checking. ]<]minimax[>[<tool_call>]<]minimax[>[<invoke", false, false, mm));
+    // an opener with no invoke after it is prose, shown with what follows it; one an invoke may still follow waits
+    try std.testing.expectEqualStrings("Say ]<]minimax[>[<tool_call> hi", try hideInto(a, &out, "Say ]<]minimax[>[<tool_call> hi", false, false, mm));
+    try std.testing.expectEqualStrings("Say ", try hideInto(a, &out, "Say ]<]minimax[>[<tool_call>\n]<]minimax[>[<inv", false, false, mm));
 }
-
 /// ``{key: text}``: a streamed delta (role, content or reasoning_content).
 pub fn deltaOf(a: Allocator, key: []const u8, text: []const u8) Allocator.Error!Value {
     const o = try json.newObject(a);

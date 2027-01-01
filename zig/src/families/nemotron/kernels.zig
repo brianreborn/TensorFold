@@ -51,10 +51,10 @@ fn generated(comptime key: []const u8) sources.nemotron.Kernel {
 /// The generated expert source with explicit instantiations at each geometry (template args after RPS, SG).
 fn geoSource(comptime key: []const u8, comptime which: []const u8, comptime head: []const u8, comptime tail: []const u8) []const u8 {
     const k = comptime generated(key);
-    var text: []const u8 = k.source ++ @import("geo_source.zig").body(k.source, k.function);
+    var text: []const u8 = k.source ++ @import("geo_source.zig").body(k.source, "nemotron_rows_expert");
     for (geometries) |g| {
         const args = std.fmt.comptimePrint("<{s}, {d}, {d}{s}>", .{ head, g[0], g[1], tail });
-        const function = if (g[0] == 2) "tf_geo_experts" else k.function;
+        const function = if (g[0] == 2) "tf_geo_experts" else "nemotron_rows_expert";
         text = text ++ "\ntemplate [[host_name(\"" ++ geoName(which, g) ++ "\")]] [[kernel]] decltype(" ++ function ++ args ++ ") " ++ function ++ args ++ ";";
     }
     return text ++ "\n";
@@ -191,7 +191,7 @@ fn compile(job: *Job) void {
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const owned = job.prebuilt == null;
-    const lib = job.prebuilt orelse (mtl.Library.fromSource(job.device, job.source, mtl.CompileOptions.mlx()) catch {
+    const lib = job.prebuilt orelse ((if (job.optional) mtl.Library.fromSourceNoLog(job.device, job.source, mtl.CompileOptions.mlx()) else mtl.Library.fromSource(job.device, job.source, mtl.CompileOptions.mlx())) catch {
         job.failed = true;
         return;
     });
@@ -210,9 +210,15 @@ pub fn load(allocator: std.mem.Allocator, device: mtl.Device) !Kernels {
     var prebuilt: ?mtl.Library = null;
     defer if (prebuilt) |*l| l.deinit();
     if (!tensorInlineOk(device)) {
-        if (sources.packed_metallib.len == 0) return error.PrebuiltMetallibMissing;
-        prebuilt = mtl.Library.fromBytes(device, sources.packed_metallib) catch |e| return e;
-        std.log.info("packed kernels from the prebuilt metallib: this runtime compiler refuses uint4b_format", .{});
+        if (sources.packed_metallib.len == 0) {
+            if (device.tensorUnits()) return error.PrebuiltMetallibMissing;
+        } else if (mtl.Library.fromBytes(device, sources.packed_metallib)) |lib| {
+            prebuilt = lib;
+            std.log.info("packed kernels from the prebuilt metallib: this runtime compiler refuses uint4b_format", .{});
+        } else |e| {
+            if (device.tensorUnits()) return e;
+            std.log.warn("prebuilt packed metallib unavailable on this OS; this chip takes the row projections instead", .{});
+        }
     }
     return loadWith(allocator, device, prebuilt);
 }

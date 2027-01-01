@@ -23,6 +23,11 @@ pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down2", "fn_hcn_down3", "fn_
 pub const hcn_down_mt = [_]usize{ 2, 3, 4 };
 pub const hcn_up_name: [:0]const u8 = "fn_hcn_up3";
 pub const hcn_up_mt: usize = 3;
+/// Small-M (M <= 16) MXFP8 HC decode kernels (flashnext_hcn_dec_small.cuh) and max N/16 counter slots.
+pub const hcn_down_act_2w_sk8_name: [:0]const u8 = "fn_hcn_mxfp8_down_act_2w_sk8";
+pub const hcn_up_mix_dec16_k4_name: [:0]const u8 = "fn_hcn_mxfp8_up_mix_dec16_k4";
+pub const hcn_up_mix_dec16_k4_n16_name: [:0]const u8 = "fn_hcn_mxfp8_up_mix_dec16_k4_n16";
+pub const hcn_down_act_max_tiles: usize = 256;
 
 /// hcn::DnShape's shared bytes: three stages of 16 * mt rows of 64 columns, and the rows' scales.
 pub fn hcnDownSmem(mt: usize) u32 {
@@ -44,6 +49,10 @@ pub const TileKernels = struct {
     hcn_mod: cuda.Module,
     hcn_down: [hcn_down_names.len]cuda.Function,
     hcn_up: cuda.Function,
+    hcn_down_act_2w_sk8: cuda.Function,
+    hcn_up_mix_dec16_k4: cuda.Function,
+    hcn_up_mix_dec16_k4_n16: cuda.Function,
+    hc_cnt: cuda.DeviceBuffer,
     /// The device's SMs, over which the fused read-out picks its down tile.
     sms: usize,
     fexp_mod: cuda.Module,
@@ -52,31 +61,52 @@ pub const TileKernels = struct {
     fexp_idx_up: cuda.Function,
     fexp_idx_down: cuda.Function,
 
-    pub fn load(d: *const cuda.Driver) !TileKernels {
+    /// `qwen4`: the 256-wide low-rank build of the read-out tiles (Qwen4-35B-A3B), else Flash Next's 320.
+    pub fn load(d: *const cuda.Driver, qwen4: bool) !TileKernels {
         var k: TileKernels = undefined;
-        k.fact_mod = try cuda.Module.load(d, cuda.kernels.flashnext_fact);
-        errdefer k.fact_mod.unload();
-        k.fact = try k.fact_mod.function(cubin_fact);
-        try k.fact.allowDynamicShared(fact_smem);
-        k.fact_fold = try k.fact_mod.function(cubin_fact_fold);
-        try k.fact_fold.allowDynamicShared(fact_smem);
-        k.fexp_mod = try cuda.Module.load(d, cuda.kernels.flashnext_fexp);
-        errdefer k.fexp_mod.unload();
-        k.fexp_up = try k.fexp_mod.function(cubin_fexp_up);
-        try k.fexp_up.allowDynamicShared(fexp_smem);
-        k.fexp_down = try k.fexp_mod.function(cubin_fexp_down);
-        try k.fexp_down.allowDynamicShared(fexp_smem);
-        k.fexp_idx_up = try k.fexp_mod.function(cubin_fexp_idx_up);
-        try k.fexp_idx_up.allowDynamicShared(fexp_idx_smem);
-        k.fexp_idx_down = try k.fexp_mod.function(cubin_fexp_idx_down);
-        try k.fexp_idx_down.allowDynamicShared(fexp_idx_smem);
-        k.hcf_mod = try cuda.Module.load(d, cuda.kernels.flashnext_hcf);
-        errdefer k.hcf_mod.unload();
-        k.hcf_down = try k.hcf_mod.function(cubin_hcf_down);
-        try k.hcf_down.allowDynamicShared(hcf_down_smem);
-        k.hcf_up = try k.hcf_mod.function(cubin_hcf_up);
-        try k.hcf_up.allowDynamicShared(hcf_up_smem);
-        k.hcn_mod = try cuda.Module.load(d, cuda.kernels.flashnext_hcn);
+        const none_mod: cuda.Module = .{ .d = d, .handle = null };
+        const none_fn: cuda.Function = .{ .d = d, .handle = null };
+        const cap = try d.currentCapability();
+        k.fact_mod = if (cap >= 80 and cuda.kernels.flashnext_fact.len > 0) try cuda.Module.load(d, cuda.kernels.flashnext_fact) else none_mod;
+        errdefer if (k.fact_mod.handle != null) k.fact_mod.unload();
+        if (k.fact_mod.handle != null) {
+            k.fact = try k.fact_mod.function(cubin_fact);
+            try k.fact.allowDynamicShared(fact_smem);
+            k.fact_fold = try k.fact_mod.function(cubin_fact_fold);
+            try k.fact_fold.allowDynamicShared(fact_smem);
+        } else {
+            k.fact = none_fn;
+            k.fact_fold = none_fn;
+        }
+        k.fexp_mod = if (cap >= 80 and cuda.kernels.flashnext_fexp.len > 0) try cuda.Module.load(d, cuda.kernels.flashnext_fexp) else none_mod;
+        errdefer if (k.fexp_mod.handle != null) k.fexp_mod.unload();
+        if (k.fexp_mod.handle != null) {
+            k.fexp_up = try k.fexp_mod.function(cubin_fexp_up);
+            try k.fexp_up.allowDynamicShared(fexp_smem);
+            k.fexp_down = try k.fexp_mod.function(cubin_fexp_down);
+            try k.fexp_down.allowDynamicShared(fexp_smem);
+            k.fexp_idx_up = try k.fexp_mod.function(cubin_fexp_idx_up);
+            try k.fexp_idx_up.allowDynamicShared(fexp_idx_smem);
+            k.fexp_idx_down = try k.fexp_mod.function(cubin_fexp_idx_down);
+            try k.fexp_idx_down.allowDynamicShared(fexp_idx_smem);
+        } else {
+            k.fexp_up = none_fn;
+            k.fexp_down = none_fn;
+            k.fexp_idx_up = none_fn;
+            k.fexp_idx_down = none_fn;
+        }
+        k.hcf_mod = if (cap >= 80 and cuda.kernels.flashnext_hcf.len > 0) try cuda.Module.load(d, cuda.kernels.flashnext_hcf) else none_mod;
+        errdefer if (k.hcf_mod.handle != null) k.hcf_mod.unload();
+        if (k.hcf_mod.handle != null) {
+            k.hcf_down = try k.hcf_mod.function(cubin_hcf_down);
+            try k.hcf_down.allowDynamicShared(hcf_down_smem);
+            k.hcf_up = try k.hcf_mod.function(cubin_hcf_up);
+            try k.hcf_up.allowDynamicShared(hcf_up_smem);
+        } else {
+            k.hcf_down = none_fn;
+            k.hcf_up = none_fn;
+        }
+        k.hcn_mod = try cuda.Module.load(d, if (qwen4) cuda.kernels.flashnext_hcn_qwen4 else cuda.kernels.flashnext_hcn);
         errdefer k.hcn_mod.unload();
         for (&k.hcn_down, hcn_down_names, hcn_down_mt) |*f, sym, mt| {
             f.* = try k.hcn_mod.function(sym);
@@ -84,6 +114,12 @@ pub const TileKernels = struct {
         }
         k.hcn_up = try k.hcn_mod.function(hcn_up_name);
         try k.hcn_up.allowDynamicShared(hcnUpSmem(hcn_up_mt));
+        k.hcn_down_act_2w_sk8 = try k.hcn_mod.function(hcn_down_act_2w_sk8_name);
+        k.hcn_up_mix_dec16_k4 = try k.hcn_mod.function(hcn_up_mix_dec16_k4_name);
+        k.hcn_up_mix_dec16_k4_n16 = try k.hcn_mod.function(hcn_up_mix_dec16_k4_n16_name);
+        k.hc_cnt = try cuda.DeviceBuffer.alloc(d, hcn_down_act_max_tiles * 4);
+        errdefer k.hc_cnt.free();
+        try k.hc_cnt.fill8(0, null);
         var dev: c_int = 0;
         var sms: c_int = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
@@ -93,9 +129,10 @@ pub const TileKernels = struct {
     }
 
     pub fn unload(k: *TileKernels) void {
+        k.hc_cnt.free();
         k.hcn_mod.unload();
-        k.hcf_mod.unload();
-        k.fexp_mod.unload();
-        k.fact_mod.unload();
+        if (k.hcf_mod.handle != null) k.hcf_mod.unload();
+        if (k.fexp_mod.handle != null) k.fexp_mod.unload();
+        if (k.fact_mod.handle != null) k.fact_mod.unload();
     }
 };

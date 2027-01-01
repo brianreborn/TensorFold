@@ -20,6 +20,9 @@ pub const PreparedImage = struct {
 /// An image's pixel size.
 pub const Size = struct { width: u32, height: u32 };
 
+/// Default decoded side and pixel ceilings for a vision offer when server flags are unset.
+pub const PictureLimits = struct { side: u64 = 8192, pixels: u64 = 16 << 20 };
+
 /// One tower input of an image, and the tokens the placeholder expands to around its rows.
 pub const Piece = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, before: []const u32 = &.{}, after: []const u32 = &.{} };
 
@@ -47,6 +50,8 @@ pub const Vision = struct {
     video: ?VideoOffer = null,
     /// The engine's words for a prepare error the server cannot word (a decoder library it lacks); null: the server's.
     explain: ?*const fn (err: anyerror) ?[]const u8 = null,
+    /// Family default decoded side and pixel ceilings when server flags are unset (GLM-OCR: 32 MiP).
+    default_picture_limits: PictureLimits = .{},
 };
 
 /// A video's facts as the server's decoder reads them, and its frames on request.
@@ -54,6 +59,8 @@ pub const VideoSource = struct {
     frames: u64, // the stream's frame count
     rate_num: u64, // its average frame rate, num / den
     rate_den: u64,
+    /// When available, borrowed presentation times in seconds from the first frame, indexed by frame number.
+    times: []const f64 = &.{},
     width: u32,
     height: u32,
     ctx: *anyopaque,
@@ -74,13 +81,17 @@ pub const PreparedVideo = struct { groups: []PreparedImage, times: []f64, labels
 pub const VideoOffer = struct {
     /// ``src`` at most ``max_tokens`` tokens and ``max_frames`` sampled frames; allocated in ``a``.
     prepare: *const fn (ctx: *anyopaque, a: Allocator, src: VideoSource, max_tokens: u32, max_frames: u32) anyerror!PreparedVideo,
-    /// The token the chat template writes once per video, expanded to its groups.
+    /// Inline video represented by one image placeholder, expanded to labelled ordinary images in part order.
+    as_images: bool = false,
+    /// The token the chat template writes once per video, expanded to its groups (the image token for as_images).
     video_token: u32,
     /// The text the template writes for a video, swapped for ``video_token``'s text before encoding (Omni's `<video>`).
     video_text: []const u8 = "",
-    /// The tokens around each group's image tokens; the group's time follows as text.
+    /// The tokens around each group's image tokens; unused for as_images.
     group_open: u32,
     group_close: u32,
+    /// When set, `group_open`/`group_close` wrap the video with `group_separator` between groups.
+    group_separator: ?u32 = null,
     time_first: ?u32 = null, // Qwen video groups place the timestamp before the rows marked by this token
     /// The groups take the place of the template's own group_open and group_close around the video token.
     groups_replace_markers: bool = false,
@@ -90,6 +101,12 @@ pub const VideoOffer = struct {
     video_tokens: u32,
     max_videos: u32,
     max_frames: u32,
+
+    /// A separate video placeholder, when the template does not reuse the image token.
+    pub fn separateToken(offer: ?VideoOffer) ?u32 {
+        const o = offer orelse return null;
+        return if (o.as_images) null else o.video_token;
+    }
 };
 
 /// An audio clip prepared for the engine's encoder (``AudioOffer.prepare``): samples, rows and a content hash.

@@ -8,6 +8,7 @@ const recipient_reply = @import("recipient_reply.zig");
 const tool_stream = @import("tool_stream.zig");
 const tool_parse = @import("tool_parse.zig");
 const tool_lfm2 = @import("tool_lfm2.zig");
+const tool_mistral = @import("tool_mistral.zig");
 const tool_ernie = @import("tool_ernie.zig");
 const log = @import("log.zig");
 const cached_tokens = @import("cached_tokens.zig");
@@ -24,19 +25,7 @@ const nowNs = clock.nowNs;
 const seconds = clock.seconds;
 const deltaOf = reply_text.deltaOf;
 
-/// One chunk's logprobs: ``content`` always, as OpenAI clients read it, and ``key``'s entries.
-fn rowsOf(a: Allocator, key: []const u8, entries: Value) Allocator.Error!Value {
-    const o = try json.newObject(a);
-    try o.put(a, "content", .{ .array = &.{} });
-    try o.put(a, key, entries);
-    return .{ .object = o };
-}
-
-/// `d`'s logprobs: the `key` entries `settled` holds and, for a token stream, their raw token positions.
-fn putRows(a: Allocator, d: Value, settled: Value, key: []const u8) Allocator.Error!void {
-    try d.object.put(a, "logprobs", try rowsOf(a, key, settled.get(key).?));
-    if (settled.get("positions")) |at| try d.object.put(a, "logprob_positions", try rowsOf(a, key, at.get(key).?));
-}
+const putRows = @import("chat_logprob_rows.zig").putRows;
 
 pub const Generation = struct {
     srv: *Server,
@@ -57,6 +46,7 @@ pub const Generation = struct {
     ends: []const u32, // the request's end tokens: the model's, and a FIM reply's FIM end tokens (completion_fim.zig)
     max_tokens: u32,
     single: bool, // parallel_tool_calls: false: a cut call is no call, so its prose ends as the whole reply's does
+    loop_guard: bool = false,
     required: bool = false, // tool_choice "required" or a named function: the reply must call a tool
     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
@@ -65,6 +55,7 @@ pub const Generation = struct {
     progress_done: u32 = 0, // the rows of the last progress shown
     tools: []const Value,
     calls: ?tool_stream.Streamer = null,
+    incremental: ?@import("stream_tool_bridge.zig").Stream = null,
     recipient: ?recipient_reply.Reading = null, // a chat whose reply is messages to recipients (Muse Spark's)
     collected: std.ArrayList(u32) = .empty,
     visible: reply_text.Incremental = .{},
@@ -73,12 +64,14 @@ pub const Generation = struct {
     rewrite_close: ?reply_text.Close = null, // the found close token's rewritten offset: the text before it is final
     mini_open: ?usize = null, // where a MiniMax call block first opened in the visible text, if one did
     mini_scanned: usize = 0, // the visible text searched for one, to here
+    mini_rewrite: @import("tool_minimax.zig").Rewriter = .{}, // its blocks as DSML, read on as the text grows
     kimi: ?@import("kimi_reply.zig").Stream = null,
     inkling2: ?@import("inkling2_reply.zig").Stream = null,
     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
     streamed: reply_text.Shown = .{}, // what content streamed, kept apart from the decode buffer that grows under slices
     streamed_reasoning: reply_text.Shown = .{},
     streaming_done: bool = false,
+    received: i96 = 0, // the request's arrival, which --trace-boot measures the first token from
     wrote_ns: ?i96 = null,
     first_ns: ?i96 = null,
     last_ns: ?i96 = null,
@@ -92,15 +85,16 @@ pub const Generation = struct {
     deadline_ns: ?i96 = null, // "deadline_s": when the server ends the reply itself
     deadline_hit: bool = false, // it did: the engine was cancelled there; what it gave before its end still lands
     message_starts: []const u32 = &.{}, // exact rendered offsets, independent of stepped prefill
+    budget: ?@import("think_recut.zig").Budget = null, // the request's thinking budget, which forces a close
 
     fn eos(g: *const Generation, t: u32) bool {
         return g.grammar.ends(g.ignore_eos, g.ends, t);
     }
 
-    /// Whether the route's own tool parser would find a call, or a refused envelope, in `text` taken as the answer.
+    /// Whether the route's parser finds a call or refused envelope in `text` taken as the answer.
     fn callIn(g: *const Generation, text: []const u8) Allocator.Error!bool {
         if (g.tools.len == 0) return false;
-        const parsed = try tool_parse.parse(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, text, g.tools, true), g.tools, true), g.tools, null);
+        const parsed = try tool_parse.parseWithOptions(g.a, try tool_mistral.rewrite(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, text, g.tools, true), g.tools, true), g.tools, true), g.tools, null, .{ .pass_unoffered = g.srv.config.pass_unoffered_tools });
         return parsed.calls != null or parsed.rejected_envelopes > 0;
     }
 
@@ -114,7 +108,7 @@ pub const Generation = struct {
     fn closeCall(g: *const Generation, text: []const u8) Allocator.Error![]const u8 {
         const t = g.collected.items;
         if (g.tools.len == 0 or t.len == 0 or !g.eos(t[t.len - 1])) return "";
-        return tool_parse.closeCall(g.a, text, g.tools);
+        return tool_parse.closeCallWithOptions(g.a, text, g.tools, g.srv.config.pass_unoffered_tools);
     }
 
     /// The engine's stop check, here: the newest tokens' text holds a stop string.
@@ -145,7 +139,7 @@ pub const Generation = struct {
             } else if (try @import("chat_inkling2.zig").endsBare(g, t)) {
                 g.reason = "stop";
                 g.srv.engine.cancel(g.id); // an Inkling 2 grammar's call or text message ended: the turn ends there
-            } else if (try g.stopHit()) {
+            } else if (if (g.incremental) |*s| try s.token(g, t) else try g.stopHit()) {
                 g.reason = "stop";
                 g.srv.engine.cancel(g.id); // the engine ends EOS and length itself; a stop string is the server's
             } else if (g.collected.items.len >= g.max_tokens) g.reason = "length";
@@ -153,7 +147,7 @@ pub const Generation = struct {
         }
         if (landed == 0) return;
         const arrived = nowNs(g.srv.io);
-        if (g.first_ns == null) g.first_ns = arrived;
+        if (g.first_ns == null) g.first_ns = @import("boot_trace.zig").firstToken(g.received, arrived);
         g.last_ns = arrived;
         const sink = g.sink orelse return;
         if (sink.tokens) |tokens| {
@@ -162,6 +156,10 @@ pub const Generation = struct {
                 return error.Cancelled;
             };
             g.wrote_ns = nowNs(g.srv.io);
+        }
+        if (g.incremental) |*s| {
+            if (try s.flush(g)) g.wrote_ns = nowNs(g.srv.io);
+            return;
         }
         if (g.streaming_done) return;
         const fresh = @import("eos_phase.zig").streamed(before, g.ignore_eos, g.ends, chunk[0..landed]);
@@ -180,7 +178,7 @@ pub const Generation = struct {
                 if (g.mini_open == null) g.mini_scanned = raw_visible.len;
             }
             // a reply holding no MiniMax block gets its decode buffer back untouched
-            break :text if (g.mini_open == null) raw_visible else try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools);
+            break :text if (g.mini_open == null) raw_visible else try g.mini_rewrite.dsml(g.a, raw_visible, g.tools);
         };
         var answer = text;
         var thought: []const u8 = "";
@@ -200,8 +198,8 @@ pub const Generation = struct {
             answer = split.answer;
         }
         // the answer only, so a call the reasoning mentions is not made
-        answer = try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false);
-        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
+        answer = try tool_mistral.rewrite(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false), g.tools, false);
+        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer[0..@import("tool_mistral_bare.zig").pendingStart(answer, g.tools)], false, true, reply_text.openersOf(g.srv.markers)) else answer;
         const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
         const delta = g.streamed.after(vis, !copied);
@@ -280,6 +278,7 @@ pub const Generation = struct {
             m.mutex.lockUncancelable(m.io);
             var chunk: ?[]u32 = null;
             var ended = false;
+            try m.sound(g.chunk_index, g.lp != null); // never a reply cut short, nor rows read past their end
             if (g.chunk_index < m.chunks.items.len) {
                 const end = m.chunks.items[g.chunk_index];
                 chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch |e| {
@@ -324,8 +323,8 @@ pub const Generation = struct {
                     g.srv.engine.cancel(g.id); // the engine ends the stream: its tokens and usage stay whole
                 }
             };
-            if (chunk == null and @hasDecl(Gone, "beat")) {
-                // queueing and a long prefill send nothing: a client that times out a silent stream would leave
+            if (@hasDecl(Gone, "beat")) {
+                // queueing, a long prefill and a hidden think write nothing, chunks or not: the client would leave
                 const now = nowNs(g.srv.io);
                 const since = g.wrote_ns orelse now;
                 if (g.wrote_ns == null) g.wrote_ns = now;
@@ -351,39 +350,41 @@ pub const Generation = struct {
             .cancelled => "cancelled",
             .failed => {
                 const said = if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed";
-                // #2349: a scope known here whose store isn't (dropped while the request waited) is a 409, not a 400
+                // A known scope whose store was dropped while waiting returns status 409.
                 if (m.failure_code == .handover_not_loaded) return cx.handover(409, "handover_not_loaded", said);
                 return cx.other(said);
             },
         };
+        if (g.incremental) |*s| try s.finish(g);
         // the server ended the reply at its deadline: a late token's EOS, stop string or cap never hides that
-        const ended = if (g.deadline_hit) "deadline" else natural;
+        const ended = if (g.deadline_hit) "deadline" else if (g.incremental) |s| s.reason(natural) else natural;
         const stopped: ?u32 = if (g.loop_stop) m.stats.loop_period else null;
-        const reason = if (stopped != null) @import("loop_stop.zig").finish_reason else ended;
         const finished_ns = nowNs(g.srv.io);
         const content_tokens = if (g.grammar.keepsTrailing(g.ignore_eos)) g.collected.items else reply_text.stripTrailing(g.collected.items, g.ends);
-        const raw = try g.srv.text.decode(a, content_tokens);
+        const raw = if (g.incremental != null) "" else try g.srv.text.decode(a, content_tokens);
+        const deferred = if (g.incremental == null) try @import("stream_tool_bridge.zig").deferredReason(g, raw, ended) else ended;
+        const reason = if (stopped != null) @import("loop_stop.zig").finish_reason else deferred;
         const inkling = @import("chat_inkling2.zig").enabled(g.srv);
         const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
         const raw_visible = g.stops.visible(raw, false);
         const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.tools);
-        const close_at: ?reply_text.Close = if (native == null and g.thinking)
-            try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.tools, try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id, 0))
-        else
-            null;
+        const recut, const close_at = try @import("think_recut.zig").closeAt(g, a, native == null, content_tokens, raw_visible);
         const call_tail = answerTail(visible, g.srv.markers, close_at);
         // closed before the think split, so a call ending an unclosed think block is the answer
         const close = if (native != null) "" else try g.closeCall(call_tail);
         const text = if (close.len > 0) try std.mem.concat(a, u8, &.{ visible, close }) else visible;
         var content: []const u8 = text;
         var reasoning: ?[]const u8 = null;
+        var unclosed_tools = false;
         const read = g.thinking or g.recipient != null; // the reply's split text is its content
         if (native) |n| {
             const r = if (inkling) n.reasoning else reply_text.pyStrip(n.reasoning);
             reasoning = if (r.len > 0) r else null;
         } else if (read) {
             const split = if (g.recipient) |*r| try r.split(a, text, if (std.mem.eql(u8, reason, "length")) .cut else if (g.stops.matched(raw) != null) .stopped else .ended) else try reply_text.splitThinkingAt(a, text, true, g.srv.markers, close_at.?, null);
-            const r = reply_text.pyStrip(split.reasoning);
+            unclosed_tools = split.unclosed_tools;
+            const thought = if (recut) |c| try c.reasoning(a, text, split.reasoning, g.srv.markers.close) else split.reasoning;
+            const r = if (unclosed_tools) thought else reply_text.pyStrip(thought);
             reasoning = if (r.len > 0) r else null;
             content = split.answer;
         } else if (g.srv.info.capability(.reasoning)) {
@@ -391,8 +392,15 @@ pub const Generation = struct {
             content = h.content;
             reasoning = h.reasoning;
         }
-        if (native == null) content = try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true);
-        // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
+        if (native == null) content = try tool_mistral.rewrite(a, try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true), g.tools, true);
+        if (unclosed_tools) {
+            const split = try @import("reply_thinking_tools.zig").split(a, .{ .reasoning = reasoning orelse "", .answer = content }, g.tools);
+            const r = reply_text.pyStrip(split.reasoning);
+            reasoning = if (r.len > 0) r else null;
+            content = split.answer;
+        }
+        if (native == null and g.tools.len > 0 and std.mem.eql(u8, reason, "length") and @import("tool_dsml.zig").bareOpener(content)) content = "";
+        // Recover unclosed-think EOS text as content only with requested reasoning, no tools and no grammar.
         const recovered = g.recover and g.thinking and reasons and reasoning != null and
             reply_text.pyStrip(content).len == 0 and
             g.endedOnEos(reason, raw, stopped) and
@@ -404,18 +412,19 @@ pub const Generation = struct {
             log.line("warning: a reply ended inside an unclosed think block on its own end-of-sequence, so its text is returned as the answer too", .{});
             content = reasoning.?;
         }
-        if (g.sink) |sink| {
+        if (g.sink != null and g.incremental == null) {
+            const sink = g.sink.?;
             const thought = g.streamed_reasoning.text.items;
             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
-            const shown = if (g.calls != null) try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single) else content;
+            const shown = if (g.calls != null) try tool_stream.endProseWithOptions(a, content, if (read) content else text, g.tools, reason, g.single, g.srv.config.pass_unoffered_tools) else content;
             const sent = g.streamed.text.items;
             const rest = if (std.mem.startsWith(u8, shown, sent) and shown.len > sent.len) shown[sent.len..] else "";
             if (rest.len > 0) try g.emit(sink, .{ .string = rest });
             if (g.calls) |*c| {
                 // the streamer reads the closers as markup the model wrote, so the call ends with the same deltas
                 var out: std.ArrayList(Value) = .empty;
-                const final_text = if (read) content else text;
+                const final_text = if (read or c.streamed) content else text;
                 if (std.mem.eql(u8, reason, "length")) {
                     try c.finishCut(final_text, &out);
                 } else if (close.len > 0 or c.streamed or g.recipient != null) {
@@ -435,14 +444,14 @@ pub const Generation = struct {
         try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
         try runtime.put(a, "seconds", .{ .float = @max(0, decode_s) }); // the reply's decode seconds, as tokens_per_second divides them
         try @import("grammar_metrics.zig").put(a, runtime, m.stats.grammar);
-        if (m.stats.gpu_seconds) |gpu| try runtime.put(a, "gpu_seconds", .{ .float = gpu }); // TF_Q27_PROFILE only
+        if (m.stats.gpu_seconds) |gpu| try runtime.put(a, "gpu_seconds", .{ .float = gpu }); // timed backends only
         if (m.stats.memory_version) |v| try runtime.put(a, "memory_version", try json.intValue(a, v)); // --slide only
         // Inkling 2's refused calls are dropped, never shown: say how many, as kept calls are counted
         if (inkling) if (native) |n| if (n.rejected_calls > 0) {
             log.line("warning: dropped {d} malformed, unoffered or unfinished Inkling 2 tool calls", .{n.rejected_calls});
             try runtime.put(a, "rejected_tool_calls", try json.intValue(a, n.rejected_calls));
         };
-        // a bare Inkling 2 reply's envelopes kept as content, reported and counted as the shared route reports them
+        // Count and report a bare Inkling 2 reply's kept envelopes as the shared route does.
         if (inkling) if (native) |n| if (n.kept) |kept| {
             log.line("warning: kept {d} malformed or unoffered tool envelopes as content", .{kept.rejected_envelopes});
             g.srv.metrics.keptToolCalls(g.srv.io, kept.kept_unoffered, kept.kept_malformed);
@@ -464,7 +473,7 @@ pub const Generation = struct {
         try runtime.put(a, "token_sha", .{ .string = try a.dupe(u8, &sha) });
         const sha256 = @import("tokens.zig").tokenSha256(g.collected.items);
         try runtime.put(a, "token_sha256", .{ .string = try a.dupe(u8, &sha256) });
-        // "return_token_ids": the reply's tokens, the same slice the shas above hash, so ids and sha cannot disagree
+        // "return_token_ids" uses the same reply token slice as the hashes above.
         if (g.token_ids) {
             const reply_ids = try a.alloc(Value, g.collected.items.len);
             for (g.collected.items, reply_ids) |t, *slot| slot.* = try json.intValue(a, t);
@@ -493,6 +502,17 @@ pub const Generation = struct {
         try spec.put(a, "accepted", try json.intValue(a, s.accepted));
         try spec.put(a, "acceptance_rate", .{ .float = if (s.drafted > 0) @as(f64, @floatFromInt(s.accepted)) / @as(f64, @floatFromInt(s.drafted)) else 0 });
         try spec.put(a, "tokens_per_round", .{ .float = if (s.rounds > 0) @as(f64, @floatFromInt(g.collected.items.len)) / @as(f64, @floatFromInt(s.rounds)) else 0 });
+        try @import("replay_tokens.zig").counters(a, spec, s);
+        if (s.adaptive) |counts| {
+            const adaptive = try json.newObject(a);
+            try adaptive.put(a, "edit_cache", .{ .bool = counts.edit_cache });
+            try adaptive.put(a, "suffix_vote", .{ .bool = counts.suffix_vote });
+            try adaptive.put(a, "adaptive_depth", .{ .bool = counts.adaptive_depth });
+            try adaptive.put(a, "voted_tokens", try json.intValue(a, counts.voted_tokens));
+            try adaptive.put(a, "voted_accepted", try json.intValue(a, counts.voted_accepted));
+            try adaptive.put(a, "adjusted_estimates", try json.intValue(a, counts.adjusted_estimates));
+            try spec.put(a, "adaptive", .{ .object = adaptive });
+        }
         const counters = try a.dupe(u8, m.telemetry); // parsed strings point into it: it outlives the box
         if (counters.len > 0) switch (try json.parse(a, counters)) {
             .ok => |v| try spec.put(a, "proposer", v),
@@ -501,9 +521,11 @@ pub const Generation = struct {
         const think_end: ?u32 = if (reasons) g.srv.text.tokenId(g.srv.markers.close) else null;
         var reply: Reply = .{
             .content = content,
-            .stop_sequence = g.stops.matched(raw),
+            .stop_sequence = if (g.incremental) |streaming| streaming.matched(g.stops.strings, reason) else g.stops.matched(raw),
             .reasoning = reasoning,
-            .tool_calls_streamed = g.calls != null and g.calls.?.streamed,
+            .tool_calls_streamed = g.incremental != null or (g.calls != null and g.calls.?.streamed),
+            .incremental_tools = g.incremental != null,
+            .incremental_complete = if (g.incremental) |streaming| streaming.complete else 0,
             .native_tool_format = native != null,
             .native_calls = if (native) |n| n.calls else null,
             .native_cut_calls = if (native) |n| n.cut_calls else false,
@@ -511,14 +533,15 @@ pub const Generation = struct {
             .finish_reason = reason,
             .prompt_tokens = prompt_len,
             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
+            .cache_ticket = m.cache_ticket,
             .completion_tokens = g.collected.items.len,
-            .reasoning_tokens = if (native) |n| n.reasoning_tokens else reply_text.reasoningCount(g.collected.items, think_end),
+            .reasoning_tokens = if (native) |n| n.reasoning_tokens else if (g.recipient) |*r| try r.reasoningCount(a, g.srv.text, content_tokens) else if (reply_text.directMistralCall(g.srv.markers, visible)) 0 else if (recut) |r| r.own + 1 else reply_text.reasoningCount(g.collected.items, think_end),
             .remote_prefix = m.stats.remote_prefix > 0,
             .runtime = .{ .object = runtime },
             .speculative = .{ .object = spec },
             .thinking = thinking,
             .effort = effort,
-            .probability_rows = if (g.lp) |l| .{ .tokens = content_tokens, .rows = l.rows.items, .thinking = g.thinking, .stops = g.stops, .closer = close, .sent = l.sent, .positions = l.positions, .opts = l.opts } else null,
+            .probability_rows = if (g.lp) |l| .{ .tokens = content_tokens, .rows = l.rows.items, .thinking = g.thinking, .stops = g.stops, .closer = close, .sent = l.sent, .positions = l.positions, .opts = l.opts, .recipient = g.recipient } else null,
             .prompt_rows = if (m.prompt_rows) |r| try a.dupe(api.LogprobRow, r) else null,
             .loop_stop = stopped,
             .reasoning_recovered = recovered,

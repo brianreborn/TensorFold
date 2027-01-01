@@ -3,8 +3,11 @@ const std = @import("std");
 const sys = @import("sys");
 const lanes = @import("lanes");
 const json = @import("json");
+const tokenizer = @import("tokenizer");
 const built = @import("grammar_library");
 const tool_grammar = @import("tool_grammar.zig");
+const hy4 = @import("tool_grammar_hy4.zig");
+const hy4_fx = @import("hy4_xgrammar_fixture.zig");
 const offered = @import("tool_grammar_auto_test.zig").offered;
 
 const ascii = blk: {
@@ -33,13 +36,18 @@ pub const Lib = struct {
     f: lanes.grammar.Library,
     h: *anyopaque,
 
-    pub fn open(a: std.mem.Allocator) !Lib {
+    pub fn loadLibrary() !lanes.grammar.Library {
         var dl = try sys.DynLib.open(built.library);
         var f: lanes.grammar.Library = undefined;
         const info = @typeInfo(lanes.grammar.Library).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
             @field(f, name) = if (@typeInfo(T) == .optional) dl.lookup(@typeInfo(T).optional.child, "tfg_" ++ name) else dl.lookup(T, "tfg_" ++ name) orelse return error.MissingSymbol;
         }
+        return f;
+    }
+
+    pub fn open(a: std.mem.Allocator) !Lib {
+        const f = try loadLibrary();
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(a, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
         for (vocab, 0..) |v, i| {
@@ -74,7 +82,7 @@ pub const Lib = struct {
         return l.mayStop(m);
     }
 
-    fn step(l: Lib, m: *anyopaque, token: []const u8) !bool {
+    pub fn step(l: Lib, m: *anyopaque, token: []const u8) !bool {
         const id = for (vocab[1..], 1..) |v, t| {
             if (std.mem.eql(u8, v, token)) break t;
         } else return error.NotInVocab;
@@ -86,9 +94,14 @@ pub const Lib = struct {
     }
 
     fn mayStop(l: Lib, m: *anyopaque) !bool {
+        return (try l.mask(m))[0] & 1 != 0;
+    }
+
+    /// The tokens the grammar allows next, a bit each.
+    pub fn mask(l: Lib, m: *anyopaque) ![words]u32 {
         var bits: [words]u32 = @splat(0);
         if (l.f.fill(m, @ptrCast(&bits), words) != 0) return error.Fill;
-        return bits[0] & 1 != 0;
+        return bits;
     }
 };
 
@@ -117,6 +130,10 @@ fn qp(comptime key: []const u8, comptime v: []const u8) []const u8 {
 const nested = "{\"a\":[1,{\"b\":null}]}";
 
 const cases = [_]Case{
+    .{ .style = .mistral, .ok = true, .what = "native lookup", .reply = "[TOOL_CALLS]lookup[ARGS]{\"q\":\"hi\",\"n\":2}" },
+    .{ .style = .mistral, .ok = false, .what = "native missing comma", .reply = "[TOOL_CALLS]lookup[ARGS]{\"q\":\"hi\" \"n\":2}" },
+    .{ .style = .mistral, .ok = true, .what = "canonical lookup", .reply = hermes("lookup", "{\"q\":\"hi\",\"n\":2}") },
+    .{ .style = .mistral, .ok = false, .what = "canonical missing comma", .reply = hermes("lookup", "{\"q\":\"hi\" \"n\":2}") },
     .{ .style = .deepseek, .ok = true, .what = "now tz", .reply = dsml("now", param("tz", true, "UTC")) },
     .{ .style = .deepseek, .ok = true, .what = "now after text", .reply = "Let me check.\n\n" ++ dsml("now", param("tz", true, "UTC")) },
     .{ .style = .deepseek, .ok = true, .what = "now nested", .reply = dsml("now", param("tz", true, "UTC") ++ param("opts", false, nested)) },
@@ -140,7 +157,16 @@ const cases = [_]Case{
     .{ .style = .minimax, .ok = true, .what = "minimax after text", .reply = "Let me check.\n" ++ mm("lookup", mp("q", "hi") ++ mp("n", "2")) },
     .{ .style = .minimax, .ok = true, .what = "minimax free names", .reply = mm("now", mp("tz", "UTC") ++ mp("extra", "1")) },
     .{ .style = .minimax, .ok = false, .what = "minimax missing n", .reply = mm("lookup", mp("q", "hi")) },
+    .{ .style = .mistral, .ok = true, .what = "mistral now tz", .reply = mistral("now", "{\"tz\": \"UTC\"}") },
+    .{ .style = .mistral, .ok = true, .what = "mistral after text", .reply = "Let me check.\n" ++ mistral("lookup", "{\"q\": \"hi\", \"n\": 2}") },
+    .{ .style = .mistral, .ok = true, .what = "mistral nested", .reply = mistral("now", "{\"tz\": \"UTC\", \"opts\": " ++ nested ++ "}") },
+    .{ .style = .mistral, .ok = false, .what = "mistral n as text", .reply = mistral("lookup", "{\"q\": \"hi\", \"n\": \"two\"}") },
+    .{ .style = .mistral, .ok = false, .what = "mistral extra", .reply = mistral("lookup", "{\"q\": \"hi\", \"n\": 2, \"x\": 1}") },
+    .{ .style = .mistral, .ok = false, .what = "mistral no n", .reply = mistral("lookup", "{\"q\": \"hi\"}") },
 };
+fn mistral(comptime name: []const u8, comptime args: []const u8) []const u8 {
+    return "[TOOL_CALLS]" ++ name ++ "[ARGS]" ++ args;
+}
 fn mm(comptime name: []const u8, comptime params: []const u8) []const u8 {
     return "]<]minimax[>[<tool_call>\n" ++ "]<]minimax[>[<invoke name=\"" ++ name ++ "\">" ++ params ++ "]<]minimax[>[</invoke>\n" ++ "]<]minimax[>[</tool_call>";
 }
@@ -253,6 +279,200 @@ test "grammar compile through xgrammar: 8,000 optional properties are refused at
     try std.testing.expect(try l.admits(g, "{}"));
 }
 
+test "Hy4-flash compiled libtfgrammar: real marker token IDs agree across whole and SSE responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tok_json = try hy4_fx.tokenizerJson(a);
+    var tok = try tokenizer.parse(a, tok_json);
+    defer tok.deinit();
+    const f = try Lib.loadLibrary();
+    var err: [512]u8 = @splat(0);
+    const stops = [_]i32{0};
+    const h = f.open(tok_json.ptr, tok_json.len, hy4_fx.vocab_len, &stops, 1, &err, err.len) orelse return error.GrammarSetup;
+    defer f.close(h);
+    var compiler: lanes.grammar.Compiler = .{ .f = f, .h = h, .words = hy4_fx.words };
+
+    const tools_spec =
+        \\[{"type":"function","function":{"name":"book_flight","strict":true,"parameters":{"type":"object","additionalProperties":false,"properties":{"from":{"type":"string"},"cabin":{"type":"string","enum":["economy","business","first"]},"count":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"required":["from","cabin","count","tags"]}}},
+        \\{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}]
+    ;
+    const book_call = hy4.call_open ++ "book_flight" ++
+        hy4.key_open ++ "from" ++ hy4.key_close ++ hy4.val_open ++ "SFO" ++ hy4.val_close ++
+        hy4.key_open ++ "cabin" ++ hy4.key_close ++ hy4.val_open ++ "business" ++ hy4.val_close ++
+        hy4.key_open ++ "count" ++ hy4.key_close ++ hy4.val_open ++ "2" ++ hy4.val_close ++
+        hy4.key_open ++ "tags" ++ hy4.key_close ++ hy4.val_open ++ "[\"vip\"]" ++ hy4.val_close ++
+        hy4.call_close;
+    const weather_call = hy4.call_open ++ "get_weather" ++
+        hy4.key_open ++ "city" ++ hy4.key_close ++ hy4.val_open ++ "Oslo" ++ hy4.val_close ++
+        hy4.key_open ++ "days" ++ hy4.key_close ++ hy4.val_open ++ "3" ++ hy4.val_close ++
+        hy4.call_close;
+    const book_args = "{\"from\":\"SFO\",\"cabin\":\"business\",\"count\":2,\"tags\":[\"vip\"]}";
+    const weather_args = "{\"city\":\"Oslo\",\"days\":3}";
+    const bad_enum = hy4.calls_open ++ hy4.call_open ++ "book_flight" ++
+        hy4.key_open ++ "from" ++ hy4.key_close ++ hy4.val_open ++ "SFO" ++ hy4.val_close ++
+        hy4.key_open ++ "cabin" ++ hy4.key_close ++ hy4.val_open ++ "coach" ++ hy4.val_close ++
+        hy4.key_open ++ "count" ++ hy4.key_close ++ hy4.val_open ++ "2" ++ hy4.val_close ++
+        hy4.key_open ++ "tags" ++ hy4.key_close ++ hy4.val_open ++ "[\"vip\"]" ++ hy4.val_close ++
+        hy4.call_close ++ hy4.calls_close;
+    const bad_int = hy4.calls_open ++ hy4.call_open ++ "book_flight" ++
+        hy4.key_open ++ "from" ++ hy4.key_close ++ hy4.val_open ++ "SFO" ++ hy4.val_close ++
+        hy4.key_open ++ "cabin" ++ hy4.key_close ++ hy4.val_open ++ "business" ++ hy4.val_close ++
+        hy4.key_open ++ "count" ++ hy4.key_close ++ hy4.val_open ++ "two" ++ hy4.val_close ++
+        hy4.key_open ++ "tags" ++ hy4.key_close ++ hy4.val_open ++ "[\"vip\"]" ++ hy4.val_close ++
+        hy4.call_close ++ hy4.calls_close;
+    const missing_req = hy4.calls_open ++ hy4.call_open ++ "book_flight" ++
+        hy4.key_open ++ "from" ++ hy4.key_close ++ hy4.val_open ++ "SFO" ++ hy4.val_close ++
+        hy4.key_open ++ "cabin" ++ hy4.key_close ++ hy4.val_open ++ "business" ++ hy4.val_close ++
+        hy4.key_open ++ "tags" ++ hy4.key_close ++ hy4.val_open ++ "[\"vip\"]" ++ hy4.val_close ++
+        hy4.call_close ++ hy4.calls_close;
+    const extra_prop = hy4.calls_open ++ hy4.call_open ++ "book_flight" ++
+        hy4.key_open ++ "from" ++ hy4.key_close ++ hy4.val_open ++ "SFO" ++ hy4.val_close ++
+        hy4.key_open ++ "cabin" ++ hy4.key_close ++ hy4.val_open ++ "business" ++ hy4.val_close ++
+        hy4.key_open ++ "count" ++ hy4.key_close ++ hy4.val_open ++ "2" ++ hy4.val_close ++
+        hy4.key_open ++ "tags" ++ hy4.key_close ++ hy4.val_open ++ "[\"vip\"]" ++ hy4.val_close ++
+        hy4.key_open ++ "extra" ++ hy4.key_close ++ hy4.val_open ++ "1" ++ hy4.val_close ++
+        hy4.call_close ++ hy4.calls_close;
+    const two_calls = hy4.calls_open ++ book_call ++ weather_call ++ hy4.calls_close;
+
+    // 1. Named tool_choice: single call to book_flight; rejects other tools and parallel second calls.
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ tools_spec ++ ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"book_flight\"}}}",
+        hy4.calls_open ++ book_call ++ hy4.calls_close,
+        &.{ hy4.calls_open ++ weather_call ++ hy4.calls_close, two_calls, bad_enum, bad_int, missing_req, extra_prop },
+        true,
+        "tool_calls",
+        "",
+        &.{.{ .name = "book_flight", .args = book_args }},
+    );
+
+    // 2. Required tool_choice (parallel_tool_calls: false): rejects prose and second calls.
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ tools_spec ++ ",\"tool_choice\":\"required\",\"parallel_tool_calls\":false}",
+        hy4.calls_open ++ weather_call ++ hy4.calls_close,
+        &.{ "No tool needed.", two_calls, bad_int },
+        true,
+        "tool_calls",
+        "",
+        &.{.{ .name = "get_weather", .args = weather_args }},
+    );
+
+    // 3. Strict auto (parallel_tool_calls: false): plain prose, strict call, and non-strict call.
+    const auto_single = "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ tools_spec ++ ",\"tool_choice\":\"auto\",\"parallel_tool_calls\":false}";
+    try hy4_fx.expectParity(a, &compiler, &tok, auto_single, "No tool needed.", &.{ bad_enum, bad_int, missing_req, extra_prop, two_calls }, true, "stop", "No tool needed.", &.{});
+    try hy4_fx.expectParity(a, &compiler, &tok, auto_single, "Checking.\n" ++ hy4.calls_open ++ book_call ++ hy4.calls_close, &.{ bad_enum, bad_int, missing_req, extra_prop, two_calls }, true, "tool_calls", "Checking.", &.{.{ .name = "book_flight", .args = book_args }});
+    try hy4_fx.expectParity(a, &compiler, &tok, auto_single, hy4.calls_open ++ weather_call ++ hy4.calls_close, &.{two_calls}, true, "tool_calls", "", &.{.{ .name = "get_weather", .args = weather_args }});
+
+    // 4. Parallel calls under both required and strict auto.
+    const want_both = [_]hy4_fx.WantCall{ .{ .name = "book_flight", .args = book_args }, .{ .name = "get_weather", .args = weather_args } };
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ tools_spec ++ ",\"tool_choice\":\"required\",\"parallel_tool_calls\":true}",
+        two_calls,
+        &.{ "Plain prose", bad_enum },
+        true,
+        "tool_calls",
+        "",
+        &want_both,
+    );
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ tools_spec ++ ",\"tool_choice\":\"auto\",\"parallel_tool_calls\":true}",
+        "Running both.\n" ++ two_calls,
+        &.{ bad_int, missing_req },
+        true,
+        "tool_calls",
+        "Running both.",
+        &want_both,
+    );
+
+    // 5. Fallback parity: property "count " falls back to canonical JSON and keeps exact key + integer type.
+    const padded_req = "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"tally\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"count \":{\"type\":\"integer\"}},\"required\":[\"count \"]}}}],\"tool_choice\":\"required\"}";
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        padded_req,
+        "<tool_call>{\"name\":\"tally\",\"arguments\":{\"count \":42}}</tool_call>",
+        &.{"<tool_call>{\"name\":\"tally\",\"arguments\":{\"count\":42}}</tool_call>"},
+        false,
+        "tool_calls",
+        "",
+        &.{.{ .name = "tally", .args = "{\"count \":42}" }},
+    );
+
+    // 6. Case-colliding offered tools fall back to canonical JSON; named Count alone stays native.
+    const colliding_tools = "[{\"type\":\"function\",\"function\":{\"name\":\"Count\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"count\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"n\":{\"type\":\"string\"}},\"required\":[\"n\"]}}}]";
+    const native_count_call = hy4.calls_open ++ hy4.call_open ++ "Count" ++ hy4.key_open ++ "n" ++ hy4.key_close ++ hy4.val_open ++ "7" ++ hy4.val_close ++ hy4.call_close ++ hy4.calls_close;
+    const colliding_req = "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ colliding_tools ++ ",\"tool_choice\":\"required\"}";
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        colliding_req,
+        "<tool_call>{\"name\":\"Count\",\"arguments\":{\"n\":7}}</tool_call>",
+        &.{ native_count_call, "<tool_call>{\"name\":\"Count\",\"arguments\":{\"n\":\"7\"}}</tool_call>" },
+        false,
+        "tool_calls",
+        "",
+        &.{.{ .name = "count", .args = "{\"n\":7}" }},
+    );
+    const named_count_req = "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":256,\"tools\":" ++ colliding_tools ++ ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"Count\"}}}";
+    try hy4_fx.expectParity(
+        a,
+        &compiler,
+        &tok,
+        named_count_req,
+        native_count_call,
+        &.{hy4.calls_open ++ hy4.call_open ++ "Count" ++ hy4.key_open ++ "n" ++ hy4.key_close ++ hy4.val_open ++ "seven" ++ hy4.val_close ++ hy4.call_close ++ hy4.calls_close},
+        true,
+        "tool_calls",
+        "",
+        &.{.{ .name = "Count", .args = "{\"n\":7}" }},
+    );
+}
+
+test "xgrammar: XML string parameters with minLength, maxLength, or unknown format stay bounded by their closing tag" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try Lib.open(a);
+    defer l.f.close(l.h);
+    const prop_schemas = [_][]const u8{
+        "{\"type\":\"string\"}",
+        "{\"type\":\"string\",\"minLength\":1}",
+        "{\"type\":\"string\",\"maxLength\":200}",
+        "{\"type\":\"string\",\"format\":\"custom-id\"}",
+        "{\"anyOf\":[{\"type\":\"string\",\"minLength\":1},{\"type\":\"null\"}]}",
+    };
+    const xml_cases = [_]struct { style: tool_grammar.Style, ok: []const u8, past: []const u8 }{
+        .{ .style = .deepseek, .ok = dsml("f", param("x", true, "a<b")), .past = comptime dsml("f", param("x", true, "a")) ++ " extra" },
+        .{ .style = .xml, .ok = "<tool_call>\n<function=f>\n<parameter=x>\na<b\n</parameter>\n</function>\n</tool_call>", .past = "<tool_call>\n<function=f>\n<parameter=x>\na\n</parameter>\n</function>\n</tool_call> extra" },
+        .{ .style = .glm, .ok = "<tool_call>f<arg_key>x</arg_key><arg_value>a<b</arg_value></tool_call>", .past = "<tool_call>f<arg_key>x</arg_key><arg_value>a</arg_value></tool_call> extra" },
+    };
+    for (xml_cases) |c| for (prop_schemas) |ps| {
+        const raw = try std.fmt.allocPrint(a, "[{{\"type\":\"function\",\"function\":{{\"name\":\"f\",\"strict\":true,\"parameters\":{{\"type\":\"object\",\"properties\":{{\"x\":{s}}},\"required\":[\"x\"]}}}}}}]", .{ps});
+        const tools = (try json.parse(a, raw)).ok.array;
+        const text = try tool_grammar.build(a, c.style, tools, false);
+        var err: [512]u8 = undefined;
+        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse return error.Compile;
+        defer l.f.free(g);
+        try std.testing.expect(try l.admits(g, c.ok));
+        try std.testing.expect(!try l.admits(g, c.past));
+    };
+}
+
 test {
+    _ = @import("recipient_grammar_xgrammar_test.zig");
     _ = @import("structural_tag_xgrammar_test.zig");
 }

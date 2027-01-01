@@ -5,10 +5,12 @@ pub const gguf = @import("src/core/gguf.zig");
 pub const dflash_checkpoint = @import("src/core/dflash_checkpoint.zig");
 pub const dflash_affine = @import("src/core/dflash_affine.zig");
 pub const dflash_projection = @import("src/core/dflash_projection.zig");
+pub const dflash_metrics = @import("metal").pass_metrics;
 pub const checkpoint_metal = @import("src/core/checkpoint_metal.zig");
 pub const safetensors = @import("src/core/safetensors.zig");
 /// The shard file cache checkpoint_metal.zig reaches through `core`, as the engine's own core exports it.
 pub const checkpoint_file_cache = @import("src/core/checkpoint_file_cache.zig");
+pub const entropy_weight_load = @import("src/core/entropy_weight_load.zig");
 /// The hand-off's checkpoint binding (stamped before the load, named after it), as the model's bound load takes it.
 pub const checkpoint_identity = @import("src/core/checkpoint_identity.zig");
 pub const Checkpoint = checkpoint.Checkpoint;

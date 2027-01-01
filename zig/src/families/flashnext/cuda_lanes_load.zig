@@ -12,6 +12,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const config = @import("cuda_config.zig").NS(S);
         const Glue = @import("cuda_glue.zig").NS(S).Glue;
         const images = @import("cuda_images.zig").NS(S);
+        const lane_bytes = @import("cuda_lanes_bytes.zig").NS(S);
         pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) !F.Loaded {
             try @import("env_validate.zig").startup();
             if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
@@ -24,17 +25,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             if (o.context > prompt.max_tokens) return error.ContextOverWindow;
             if (o.segments != 1) return error.UnsupportedOption;
-            if (o.tp != 1 and o.tp != 2) return error.FlashNextRanksOverTwo;
+            if (!@import("cuda_tp_plan.zig").NS(S).isSupportedWorld(o.tp)) return error.FlashNextRanksOverTwo;
             if (o.rank >= o.tp) return error.BadRank;
             const page_tokens = try @import("cuda_kv_lanes.zig").NS(S).paging();
-            const use_dflash = o.drafts and o.drafter != null;
-            // TF_KV_SHARE once: refused on ranks, without pages, with in-pass keeps or a drafter; off without a cache
+            // TF_KV_SHARE, decided once: refused on ranks, without pages or with in-pass keeps; off without a cache
             const in_pass = @import("cuda_lanes_snap.zig").NS(S).keepInPassSet();
-            const decision = try @import("cuda_lanes_share.zig").NS(S).decide(try @import("core").kv_prompts.sharing(), page_tokens, o.tp, o.prompt_cache_gib, in_pass, use_dflash);
+            const decision = try @import("cuda_lanes_share.zig").NS(S).decide(try @import("core").kv_prompts.sharing(), page_tokens, o.tp, o.prompt_cache_gib, in_pass);
             const share = decision == .on;
+            const state_pages = try @import("cuda_kv_lanes.zig").NS(S).statePages();
+            if (state_pages and page_tokens == 0) return error.FlashNextStatePagesNeedKvPages;
+            if (state_pages and share) return error.FlashNextStatePagesWithShare; // a shared lane's states are its own
             // refused before stream, glue or capture loads: largest pass, wider at --parallel 1 on one rank
             const chunk = try @import("cuda_chunk.zig").NS(S).soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
             _ = try @import("cuda_modelopt_threads.zig").NS(S).configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
+            const use_dflash = o.drafts and o.drafter != null;
             if (use_dflash and !flashnext_geom.isQwen4Moe(S)) return error.UnsupportedDFlash2Target;
             if (use_dflash and o.tp != 1) return error.FlashNextDrafterRanksUnsupported;
             if (use_dflash and o.slide) return error.FlashNextDrafterSlideUnsupported;
@@ -45,8 +49,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const checked = try config.read(gpa, io, dir);
             const mode = checked.mode;
             const served = mode == .modelopt or mode == .exl3 or mode == .tfq3;
-            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(served, o.tp, o.slide, captured != null)) {
-                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4, EXL3 or TFQ on one GPU with our own glue", .{});
+            const on_volta = (try ctx.capability()) == 70;
+            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(served, mode == .modelopt, on_volta, o.tp, o.slide, captured != null)) {
+                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4, EXL3 or TFQ on one GPU (or ModelOpt NVFP4 at --tp 2/4 on sm_70) with our own glue", .{});
                 return error.FlashNextQwen4MoeScope;
             }
             if (captured != null and !@import("cuda_widths.zig").NS(S).capturedServes(checked.widths)) {
@@ -56,7 +61,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (o.tp != 1 and mode != .modelopt and mode != .tfq3 and mode != .exl3) return error.FlashNextRanksNeedModelopt;
             if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
             // decode graph captures each layer collective; dense split adds its own until qualified later
-            if (@import("cuda_round_graph.zig").NS(S).enabled() and try @import("cuda_dense_split.zig").NS(S).appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
+            if (@import("cuda_round_graph.zig").NS(S).enabled() and try @import("cuda_dense_split.zig").NS(S).appliesDirOn(gpa, io, dir, o.tp, on_volta)) return error.DecodeGraphWithDenseSplit;
             if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
             if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
             // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
@@ -82,15 +87,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             // a captured set replaces our glue, for comparison, when it holds every entry point this engine launches
             if (captured) |kernels| own.set = try F.comparison(gpa, io, driver, ctx, kernels, o.drafts);
             errdefer if (own.set) |*x| x.deinit();
-            if (o.tp == 2) {
-                var id = try ranks.identity(gpa, io, dir, o.context, chunk);
+            if (o.tp > 1) {
+                var id = try ranks.identityWorld(gpa, io, dir, o.context, chunk, o.tp, on_volta);
                 id.mtp = @intFromBool(o.drafts);
                 if (o.vision) |v| {
                     try @import("qwen_vision").media.checkLimits(v);
                     id.image_tokens = v.image_tokens;
                     id.max_images = v.max_images;
                 }
-                own.ranks = try ranks.Session.init(gpa, io, o.master orelse "127.0.0.1", o.master_port, o.rank, id, ranks.linkWait());
+                own.ranks = try ranks.Session.initWorld(gpa, io, o.master orelse "127.0.0.1", o.master_port, o.tp, o.rank, id, ranks.linkWait());
             }
             errdefer if (own.ranks) |r| {
                 r.poison();
@@ -121,7 +126,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (use_dflash) {
                 if (o.drafter_bits != 0) std.log.info("flashnext CUDA DFlash2: loading published BF16 weights (--drafter-bits {d}; quantized drafter weights not wired)", .{o.drafter_bits});
                 own.dflash = try dflash2.Drafter.init(gpa, io, driver, own.engine, o.drafter.?);
-            } else if (o.drafts and (o.tp == 1 or o.rank == 0)) {
+            } else if (lane_bytes.ownsHead(o.drafts, o.tp, o.rank)) {
                 own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
                 const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
                 own.depth = @max(1, @min(mtp.max_chain, drafts));
@@ -168,16 +173,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (own.dflash != null) {
                 stream_bytes += mtp.Draft.verifyOnlyBytes(own.engine.heads) + dflash2.laneBytes(own.engine.chunk);
             } else if (own.head) |h| {
-                stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+                stream_bytes += lane_bytes.draftStreamBytes(o.drafts, o.tp, h.ids.len, window, own.engine.chunk, own.engine.heads);
                 stream_bytes += @import("cuda_loop_draft.zig").NS(S).Extra.bytes(own.engine.loop, mtp.Draft.Layout.of(own.engine.heads), mtp.Draft.late());
-            } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
+            } else stream_bytes += lane_bytes.draftStreamBytes(o.drafts, o.tp, null, window, own.engine.chunk, own.engine.heads);
             if (o.vision) |v| stream_bytes += images.maxRows(v) * @import("cuda_prompt_wt.zig").NS(S).dims * 2 + 16 * o.context;
             if (page_tokens > 0) {
                 // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
                 own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
                 const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else 0;
                 const kvl = @import("cuda_kv_lanes.zig").NS(S);
-                const l = kvl.layout(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
+                const extra = stream_bytes - own_seq_bytes - head_bytes;
+                const l = if (state_pages) try kvl.layoutPieces(o.context, page_tokens, own.kv.head, extra) else kvl.layout(o.context, page_tokens, own.kv.head, extra);
                 // TF_KV_SHARE: each lane's states its own, none in the pool
                 own.kv.layout = if (share) kvl.ownStates(l) else l;
                 own.kv.share = share;

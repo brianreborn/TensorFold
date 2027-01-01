@@ -9,11 +9,15 @@ pub const host_pages = @import("host_pages.zig");
 pub const model = @import("hip/model.zig");
 pub const load = @import("hip/load.zig");
 pub const cache = @import("hip/cache.zig");
+pub const kv_host = @import("hip/kv_host.zig");
+pub const kv_pages = @import("hip/kv_pages.zig");
 pub const tables = @import("hip/tables.zig");
+pub const ple_pipe = @import("hip/ple_pipe.zig");
 pub const forward = @import("hip/forward.zig");
 pub const mixers = @import("hip/mixers.zig");
 pub const engine = @import("hip/engine.zig");
 pub const head = @import("hip/head.zig");
+pub const head_screen = @import("hip/head_screen.zig");
 pub const lanes = @import("hip/lanes.zig");
 pub const worker = @import("hip/worker.zig");
 pub const snapshot = @import("hip/snapshot.zig");
@@ -21,6 +25,7 @@ pub const snapshot = @import("hip/snapshot.zig");
 pub const native = @import("hip/native.zig");
 
 test {
+    _ = @import("hip/head_screen_graph_test.zig");
     _ = config;
     _ = index;
     _ = plan;
@@ -28,6 +33,9 @@ test {
     _ = host_pages;
     _ = model;
     _ = cache;
+    _ = kv_host;
+    _ = @import("hip/kv_host_test.zig");
+    _ = kv_pages;
     @import("std").testing.refAllDecls(engine.Engine);
     @import("std").testing.refAllDecls(load);
     @import("std").testing.refAllDecls(forward);
@@ -35,11 +43,16 @@ test {
     @import("std").testing.refAllDecls(tables.Tables);
     _ = tables;
     _ = @import("hip/tables_fp8.zig");
+    _ = @import("hip/tables_bf16.zig");
+    _ = @import("hip/exl3_admit.zig");
+    _ = @import("hip/exl3_load.zig");
+    _ = @import("hip/draft_head.zig");
     _ = @import("hip/tfq6_pack.zig");
     _ = @import("hip/load_nvfp4.zig");
     _ = @import("hip/tensors.zig");
     @import("std").testing.refAllDecls(lanes.Fx);
     @import("std").testing.refAllDecls(head);
+    _ = head_screen;
     @import("std").testing.refAllDecls(worker);
     @import("std").testing.refAllDecls(snapshot);
     _ = native;
@@ -50,6 +63,14 @@ test {
     _ = @import("hip/mtp_drafts_test.zig");
     _ = @import("hip/staging_test.zig");
     _ = @import("hip/lanes_taps.zig");
+    _ = @import("hip/tree.zig");
     _ = @import("hip/facts.zig");
     _ = @import("hip/costs.zig");
+    _ = @import("hip/anchor.zig");
+    _ = @import("hip/graph_key.zig");
+    _ = @import("hip/gdn_batch.zig");
+    _ = @import("hip/qsa_batch.zig");
+    _ = @import("hip/ple_layer.zig");
+    _ = ple_pipe;
+    _ = @import("hip/ple_pipe_test.zig");
 }

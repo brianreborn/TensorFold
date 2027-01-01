@@ -48,6 +48,7 @@ test "execution witness: each flag outside the first path names itself, and the 
         .{ .flag = "--learn", .argv = &.{ "--learn-dir", "/tmp/kept" } },
         .{ .flag = "--compact-at", .argv = &.{ "--compact-at", "auto" } },
         .{ .flag = "--compact-memory", .argv = &.{ "--compact-memory", "/tmp/notes" } },
+        .{ .flag = "--precog-dir", .argv = &.{ "--precog-dir", "/tmp/pckv" } },
         .{ .flag = "--cortheon", .argv = &.{"--cortheon"} },
         .{ .flag = "--recall", .argv = &.{"--recall"} },
         .{ .flag = "--drafter", .argv = &.{ "--drafter", "/tmp/drafter" } },
@@ -175,6 +176,20 @@ test "execution witness: preparation follows the serving defaults, environment t
     var confidential = base;
     confidential.confidential = true;
     try t.expect(!std.mem.eql(u8, &first, &try parts.preparation(a, confidential, text)));
+    // DeepSeek's start-up flags bind each its own value, and the same value under another flag differs
+    var assets = base;
+    assets.dsv41_assets = "/srv/dsv41";
+    const with_assets = try parts.preparation(a, assets, text);
+    try t.expect(!std.mem.eql(u8, &first, &with_assets));
+    var moved = base;
+    moved.dsv41_assets = "/srv/other";
+    try t.expect(!std.mem.eql(u8, &with_assets, &try parts.preparation(a, moved, text)));
+    var engram = base;
+    engram.dsv41_engram_dir = "/srv/dsv41";
+    try t.expect(!std.mem.eql(u8, &with_assets, &try parts.preparation(a, engram, text)));
+    var opted = base;
+    opted.experimental = "deepseek";
+    try t.expect(!std.mem.eql(u8, &first, &try parts.preparation(a, opted, text)));
     var env: std.process.Environ.Map = .init(a);
     try env.put("PATH", "/bin");
     try env.put("TF_QWEN_KV_PAGES", "1");

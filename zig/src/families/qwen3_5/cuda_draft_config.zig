@@ -51,7 +51,7 @@ pub const Config = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, target: engine.Geometry) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         return parse(gpa, bytes, target);
     }
@@ -73,7 +73,7 @@ pub const Config = struct {
             .kv_heads = try int(o, "num_key_value_heads"),
             .head_dim = try int(o, "head_dim"),
             .block = try int(d.object, "block_size"),
-            .mask = @intCast(try whole(d.object, "mask_token_id")),
+            .mask = std.math.cast(u32, try whole(d.object, "mask_token_id")) orelse return error.BadDraftConfig,
             .window = try int(o, "sliding_window"),
             .group = try int(d.object, "conv_group_size"),
             .rank = try int(d.object, "selector_rank"),
@@ -88,7 +88,7 @@ pub const Config = struct {
         if (taps != .array or taps.array.items.len == 0 or taps.array.items.len > c.taps.len) return error.BadDraftConfig;
         for (taps.array.items, 0..) |t, i| {
             if (t != .integer or t.integer < 0 or t.integer >= target.layers) return error.BadDraftConfig;
-            c.taps[i] = @intCast(t.integer);
+            c.taps[i] = std.math.cast(u32, t.integer) orelse return error.BadDraftConfig;
             // one layer twice would tap one residual into two ring slots
             if (std.mem.indexOfScalar(u32, c.taps[0..i], c.taps[i]) != null) return error.BadDraftConfig;
         }
@@ -132,7 +132,7 @@ pub fn plainRope(o: std.json.ObjectMap) !std.json.ObjectMap {
 pub fn declared(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     const path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return false;
     defer gpa.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return false;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch return false;
     defer gpa.free(bytes);
     const doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
     defer doc.deinit();

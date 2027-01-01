@@ -17,12 +17,12 @@ pub const Head = struct {
     }
 };
 
-/// The release's bf16 head quantized for the drafter's rows; null when a dimension is not a whole number of 32s.
+/// The release's bf16 head quantized for the drafter; null without a bf16 head.weight (EXL3 keeps a trellis).
 pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !?Head {
     const n: usize = c.vocab;
     const k: usize = c.hidden;
     if (n % 32 != 0 or k % 32 != 0) return null;
-    const info = try pack.need("head.weight");
+    const info = pack.get("head.weight") orelse return null;
     if (!info.is(.bf16, &.{ n, k })) return error.BadNativeTensor;
     const src = try a.alloc(u16, n * k);
     defer a.free(src);
@@ -65,9 +65,7 @@ fn blockRows(w: []const u16, k: usize, codes: []u8, scales: []u8, first: usize, 
     };
 }
 
-fn bf16(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
+const bf16 = @import("bf16_round").value;
 
 /// The least power of two 2^e with amax <= 448 * 2^e, e in [-126, 120] (E8M0 codes 1 to 247; 0 for a zero block).
 fn scaleExp(amax: f32) i32 {

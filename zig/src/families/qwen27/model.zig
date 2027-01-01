@@ -48,6 +48,8 @@ pub const Model = struct {
     exlr8_variant_tag: u64 = 0,
     /// Opt-in prepared extents; checkpoint aliases and task/KV/MTP/ANE storage are intentionally excluded.
     idle_release: ?*IdleRelease = null,
+    /// The head's affine format: a pair rank's drafter re-prepares the whole lm_head from it.
+    head_width: widths.Width = .{ .bits = 4, .group = 64 },
 
     /// Immediate share loading for tools; `share_fits` null keeps their existing unrestricted behavior.
     pub fn load(a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: u32, share_fits: ?*const fn (u64) bool) !*Model {
@@ -121,7 +123,7 @@ pub const Model = struct {
         if (bound) |b| try b.referenced();
         const path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(path);
-        const text = if (bound) |b| try b.readConfig(a) else try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
+        const text = if (bound) |b| try b.readConfig(a) else try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
         defer a.free(text);
         const gen_path = try std.fs.path.join(a, &.{ dir, "generation_config.json" });
         defer a.free(gen_path);
@@ -161,6 +163,7 @@ pub const Model = struct {
         if (ex) |r| if (r.plan.unselected != 0) {
             m.exlr8_variant_tag = r.fingerprint;
         };
+        m.head_width = ws.head;
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
         if (!qualifiedGeneration(m.device.generation())) return error.QwenMetalQualificationRequired;
@@ -173,7 +176,7 @@ pub const Model = struct {
         m.queue = try @import("submission.zig").open(m.device, later and ranks == 1);
         errdefer m.queue.deinit();
         m.metal4 = null;
-        if (@import("submission.zig").separateVerifyQueue(m.queue, try metal4Wanted(m.device))) m.metal4 = m.device.queue4() catch |err| blk: {
+        if (@import("submission.zig").separateVerifyQueue(m.queue, try metal4Wanted())) m.metal4 = m.device.queue4() catch |err| blk: {
             std.log.info("qwen27: verify passes stay on Metal 3: {s}", .{@errorName(err)});
             break :blk null;
         };
@@ -218,7 +221,7 @@ pub const Model = struct {
         packing.end();
         const pipelines = timing.span(.weight_pipelines);
         const inline_sums = m.device.tensorUnits() and try platform.environment.read(bool, "TF_Q27_INLINE_SUMS", false);
-        m.kernels = .{ .inline_sums = inline_sums, .allocator = a, .device = m.device, .raw_tiles = !m.device.tensorUnits(), .stack_rows = try platform.environment.read(bool, "TF_Q27_STACK_ROWS", false), .long_prompt = quant.longPrompt(std.mem.span(m.device.name()), m.device.tensorUnits()), .sn = if (shard.local.looped) core.sensenova_loop.linear_gpu.LinearGpu.init(a, m.device) else null, .sn_xs128_mode = shard.local.looped and ws.head.kind == .awq, .exl3 = if (comptime @hasDecl(core, "exl3_projection")) (if (shard.local.exl3) try @import("exl3.zig").Gpu.init(m.device) else null) else null };
+        m.kernels = .{ .inline_sums = inline_sums, .allocator = a, .device = m.device, .raw_tiles = !m.device.tensorUnits(), .stack_rows = try platform.environment.read(bool, "TF_Q27_STACK_ROWS", @import("quant_runs.zig").share_prompt_rows), .staged = if (ex == null) ws.staged(shard.local, m.device.tensorUnits()) else 0, .long_prompt = quant.longPrompt(std.mem.span(m.device.name()), m.device.tensorUnits()), .sn = if (shard.local.looped) core.sensenova_loop.linear_gpu.LinearGpu.init(a, m.device) else null, .sn_xs128_mode = shard.local.looped and ws.head.kind == .awq, .exl3 = if (comptime @hasDecl(core, "exl3_projection")) (if (shard.local.exl3) try @import("exl3.zig").Gpu.init(m.device, shard.local) else null) else null };
         errdefer m.kernels.deinit();
         if (comptime @hasDecl(core, "exl3_projection")) if (m.kernels.exl3) |*ex3| try ex3.repackWeights(a, m.device, &m.weights);
         if (ex) |r| {
@@ -228,7 +231,7 @@ pub const Model = struct {
         if (m.kernels.sn) |*sn| try sn.reserve(@import("gpu_frame.zig").max_rows, ws.head.kind == .awq);
         m.glue = try glue.Kernels.init(m.device);
         errdefer m.glue.deinit();
-        m.moe = if (c.moe()) try moe_gpu.Kernels.init(a, m.device) else null;
+        m.moe = if (c.moe() and !c.exl3) try moe_gpu.Kernels.init(a, m.device) else null;
         errdefer if (m.moe) |*k| k.deinit();
         m.mhc = if (shard.local.looped and shard.local.mhc_iterations != 0) try core.sensenova_loop.mhc_metal.Pipelines.load(m.device) else null;
         errdefer if (m.mhc) |*p| p.deinit();
@@ -329,9 +332,9 @@ fn idleSnapshotRoot(a: std.mem.Allocator) ![]u8 {
     return std.fs.path.join(a, &.{ home, ".cache", "tensorfold", "qwen27" });
 }
 
-/// Metal 4 on chips with tensor units, where it was measured; TF_Q27_METAL4=0 turns it off and 1 on elsewhere.
-fn metal4Wanted(device: mtl.Device) !bool {
-    return @import("sys").environment.read(bool, "TF_Q27_METAL4", device.tensorUnits());
+/// Metal 4 verify submission stays opt-in: its split queue costs host-side waits on drafted decode (#6537).
+fn metal4Wanted() !bool {
+    return @import("sys").environment.read(bool, "TF_Q27_METAL4", false);
 }
 
 /// Default frame rows follow attention geometry; a validated environment override keeps its width.

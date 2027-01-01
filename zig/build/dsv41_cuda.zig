@@ -40,6 +40,7 @@ pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     m.addImport("dsv41_kernels", dk);
     const tp = @import("tp.zig").module(b, target, optimize, cuda);
     m.addImport("tp", tp);
+    m.addImport("tp_kernel", @import("tp.zig").mailboxModule(b)); // --encrypt-link's RoCE kernels (-Dtp-nvcc)
     m.addImport("fabric", b.createModule(.{
         .root_source_file = b.path("zig/src/fabric/fabric.zig"),
         .target = target,
@@ -52,6 +53,21 @@ pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     return m;
 }
 pub fn steps(b: *std.Build) void {
+    const load_kv = b.step("test-dsv41-load-kv-host", "Boot form equality and KV plan accounting in Debug and ReleaseSafe");
+    const focused = b.step("test-dsv41-load-kv-focused", "Form, pipeline ownership and KV accounting controls without network dependencies");
+    inline for (.{ .debug, .safe }) |mode| {
+        const suite = moduleAt(b, b.graph.host, mode, "load_kv_test.zig", false);
+        const tests = b.addRunArtifact(b.addTest(.{ .root_module = suite }));
+        tests.setCwd(b.path("."));
+        load_kv.dependOn(&tests.step);
+        const controls = b.addRunArtifact(b.addTest(.{ .root_module = suite, .filters = &.{ "parallel forms:", "load pipeline:", "boot plan", "auto KV:", "autoTokens:", "autoDiscreteTokens:" } }));
+        controls.setCwd(b.path("."));
+        focused.dependOn(&controls.step);
+    }
+    const prepared_admission = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "prepared_admission_test.zig", false), .filters = &.{"prepared admission:"} }));
+    prepared_admission.setCwd(b.path("."));
+    b.step("test-dsv41-prepared-admission-host", "Prepared pack ownership through actual CUDA admission refusals").dependOn(&prepared_admission.step);
+    @import("dsv41_latent_q2.zig").steps(b);
     const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"));
     _ = @import("dsv41_images.zig").module(b, b.graph.host, .Debug, runtime(b, b.graph.host, false), null);
     const check_target = b.resolveTargetQuery(.{ .cpu_arch = b.graph.host.result.cpu.arch, .os_tag = .linux, .abi = .gnu });
@@ -63,11 +79,16 @@ pub fn steps(b: *std.Build) void {
     b.step("test-dsv41-prefill-contract-host", "The prefill core contract's registrations and controls without devices").dependOn(&pf_contract_host.step);
     b.step("test-dsv41-serve-line-host", "The DeepSeek start-up line names the resolved serving settings").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve_line.zig"), .target = b.graph.host }) })).step);
     const planner = module(b, b.graph.host, "cuda_test.zig", false);
+    @import("dsv41_sampling_contract.zig").catalog(b, planner);
+    b.top_level_steps.get("test-dsv41-non-bos-guard-host").?.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{"non-BOS CUDA:"} })).step);
     b.step("test-dsv41-bounds-host", "DeepSeek resource bounds and real wrapper controls without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{"DeepSeek bounds:"} })).step);
     const binding_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("dsv41_kernels").? }));
     const common_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("cuda").? }));
     const host = b.addRunArtifact(b.addTest(.{ .root_module = planner }));
     const host_step = b.step("test-dsv41-cuda-host", "DeepSeek launch plans and binding contracts without device calls");
+    const chunk_keys = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/chunk_keys_test.zig"), .target = b.graph.host }) }));
+    b.step("test-dsv41-chunk-keys-host", "DeepSeek prefill rows' cached keys and rings under every chunk split, faults planted").dependOn(&chunk_keys.step);
+    host_step.dependOn(&chunk_keys.step);
     host_step.dependOn(&host.step);
     host_step.dependOn(&binding_tests.step);
     host_step.dependOn(&common_tests.step);
@@ -77,6 +98,13 @@ pub fn steps(b: *std.Build) void {
     b.step("test-dsv41-sm-host", "Check SM refusal before image load with a fake driver and inert images").dependOn(&sm_run.step);
     const forms = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/core/exl3_prepare.zig"), .target = b.graph.host, .optimize = .Debug }) }));
     host_step.dependOn(&forms.step);
+    const coal4 = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/coal4_test.zig"), .target = b.graph.host, .optimize = .Debug }) }));
+    b.step("test-dsv41-coal4-host", "Coal4 opt-in MoE coalescing: off is byte-identical, free-ride rule, grouped scatter exactness").dependOn(&coal4.step);
+    host_step.dependOn(&coal4.step);
+    const drem = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/drem_test.zig"), .target = b.graph.host, .optimize = .Debug }) }));
+    b.step("test-dsv41-drem-host", "DREM opt-in doomed draft-row masking: off is byte-identical, kept rows commit the exact stream").dependOn(&drem.step);
+    host_step.dependOn(&drem.step);
+    @import("dsv41_hotbp.zig").steps(b);
     const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const cross = b.addTest(.{ .root_module = module(b, target, "cuda_test.zig", true) });
     _ = cross.getEmittedBin();
@@ -88,15 +116,21 @@ pub fn steps(b: *std.Build) void {
         .optimize = .Debug,
         .link_libc = true,
     });
-    consumers.addImport("cuda", consumers_base.import_table.get("cuda").?);
+    const cuda_mod = consumers_base.import_table.get("cuda").?;
+    consumers.addImport("cuda", cuda_mod);
     consumers.addImport("core", consumers_base.import_table.get("core").?);
+    consumers.addImport("diffusion_cuda", @import("diffusion_cuda.zig").module(b, target, .Debug, cuda_mod));
     consumers.addImport("gpu_memory", @import("gpu_memory.zig").module(b, target));
     const controls = b.addOptions();
     controls.addOption(bool, "controls", true);
     consumers.addOptions("contract_options", controls);
+    consumers.addAnonymousImport("fatbin_glm_kv_ranks", .{ .root_source_file = b.addWriteFiles().add("compile-glm_kv_ranks", "SYNTHETIC-COMPILE-ONLY") });
+    consumers.addAnonymousImport("fatbin_hy4_fitq2", .{ .root_source_file = b.addWriteFiles().add("compile-hy4_fitq2", "SYNTHETIC-COMPILE-ONLY") });
     consumers.addAnonymousImport("fatbin_h3", .{ .root_source_file = b.addWriteFiles().add("compile-h3", "SYNTHETIC-COMPILE-ONLY") });
-    for ([_][]const u8{ "h3_image_decoder", "h3_image_prompt" }) |n| consumers.addAnonymousImport(b.fmt("fatbin_{s}", .{n}), .{ .root_source_file = b.addWriteFiles().add(b.fmt("compile-{s}", .{n}), "SYNTHETIC-COMPILE-ONLY") });
+    consumers.addAnonymousImport("fatbin_clef_cuda", .{ .root_source_file = b.addWriteFiles().add("compile-clef", "SYNTHETIC-COMPILE-ONLY") });
+    for ([_][]const u8{ "h3_image_decoder", "h3_image_prompt", "thor_union", "thor_vl1_mask", "ling_glue", "ling_act", "nc_exl3_dense", "nc_exl3_moe_dec", "nc_exl3_moe_prefill", "nc_tp", "nc_dsa_topk_par", "nc_head_screen", "nc_vision", "muse_glimmer_vision", "muse_glimmer_dflash2" }) |n| consumers.addAnonymousImport(b.fmt("fatbin_{s}", .{n}), .{ .root_source_file = b.addWriteFiles().add(b.fmt("compile-{s}", .{n}), "SYNTHETIC-COMPILE-ONLY") });
     consumers.addAnonymousImport("fatbin_contract_controls", .{ .root_source_file = b.addWriteFiles().add("compile-controls", "SYNTHETIC-COMPILE-ONLY") });
+    @import("qwen_contract.zig").q4wide(b, consumers, consumers.import_table.get("cuda").?);
     @import("cuda_contract_deepseek.zig").inert(b, consumers);
     const consumer_object = b.addObject(.{ .name = "contract-consumers", .root_module = consumers });
     _ = consumer_object.getEmittedBin();

@@ -26,6 +26,7 @@ pub const Model = struct {
     /// tensor-parallel ranks (1: none)
     world: u32,
     prefill_step: u32,
+    solo_prefill_step: u32 = 0,
     /// the widest forward the depth policy plans (row windows' cap)
     forward_rows: u32,
     /// DSpark's shape at this world, as the backend's model() declares it
@@ -63,6 +64,8 @@ pub const Model = struct {
     calib_id: u64 = 0,
     /// the calibration knobs (null: TF_DSV41_CALIB / _DIR / _FILE and HOME, as read at open)
     calib: ?calib_env.Knobs = null,
+    /// backend-specific default cost table when calibration mode is `default` (null: FP8 defaults)
+    default_costs: ?*const fn (Allocator, usize) anyerror!costs_mod.Costs = null,
     /// the draft trees' knobs (null: TF_DSV41_TREE / _DUP_MS / _ROWS, as read at open)
     trees: ?tree.Settings = null,
     /// prompts a `prefill_step` of rows at a time between the other streams' rounds (the target's pieces; stepsFromEnv)
@@ -73,6 +76,12 @@ pub const Model = struct {
     spec_default: bool = false,
     /// speculative nucleus passes while TF_DSV41_SPEC_NUCLEUS is unset (backends with GPU filtered early picks)
     spec_nucleus_default: bool = false,
+    /// lossless post-MTP suffix-copy hybrid drafting and exact shadow-row tree pricing while unset (Metal default)
+    hybrid_default: bool = false,
+    /// the backend keeps prompt states between requests (LaneHost Info.prompt_cache)
+    prompt_cache: bool = false,
+    /// the backend keeps a state at a rewind cut (LaneHost Info.rewind_cuts): disabled beside no kept state
+    rewind_cuts: api.RewindCuts = .enabled,
 };
 
 /// The replies' share of wall time beside a prompt in steps when neither --decode-share nor the env names one.
@@ -86,13 +95,16 @@ fn applyShare(h: *api.LaneHost, backend: Model) void {
     h.share.p = 1 - steps_decode_share;
 }
 
-/// Prompt steps with `decode_share` (--decode-share, refused outside [0, 1)): above 0, or as `stepsFromEnv` says.
-pub fn stepsFor(decode_share: ?f64) !bool {
+/// Prompt steps for `slots` lanes: --decode-share above 0 or `stepsFromEnv`; unset, any slot beside another steps.
+pub fn stepsFor(decode_share: ?f64, slots: u32) !bool {
     if (decode_share) |x| {
         if (!(x >= 0 and x < 1)) return error.BadDecodeShare;
         if (x > 0) return true;
     }
-    return stepsFromEnv();
+    if (try stepsFromEnv()) return true;
+    // an explicit --decode-share 0 or TF_DSV41_PREFILL_PIECES=0 keeps prompts whole, as before #11854
+    if (decode_share != null or try @import("sys").environment.read(?bool, "TF_DSV41_PREFILL_PIECES", null) != null) return false;
+    return slots > 1; // a second long prompt no longer holds a decoding stream's replies for its whole fill
 }
 
 /// Prompt steps for a target with pieces: TF_DSV41_PREFILL_PIECES=1, or LaneHost's srpt order or a prompt share set.
@@ -132,13 +144,19 @@ pub const Served = struct {
         s.backend = backend;
         s.nd = .{};
         const dspark_on = backend.pass(backend.ptr) != null;
-        const limit: i64 = @intCast(backend.limit);
-        const window: u64 = @intCast(@min(context orelse limit, limit));
+        const limit: i64 = std.math.cast(i64, backend.limit) orelse return error.ContextTooLarge;
+        const window: u64 = @intCast(@max(@min(context orelse limit, limit), 0));
         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
         const knobs = backend.calib orelse calib_env.Knobs.fromEnv();
         const want: calib_env.Shape = .{ .slots = backend.slots, .world = backend.world, .dspark = dspark_on, .context = window, .id = backend.calib_id };
         var cal = try calib_env.load(gpa, io, knobs, want, 64);
         defer if (cal.path) |p| gpa.free(p);
+        if (cal.source == .default) if (backend.default_costs) |def_fn| {
+            errdefer cal.costs.deinit(gpa);
+            const alt = try def_fn(gpa, 64);
+            cal.costs.deinit(gpa);
+            cal.costs = alt;
+        };
         if (cal.source == .measure) {
             errdefer cal.costs.deinit(gpa);
             const got = try backend.calibrate(backend.ptr, gpa, io, dir, knobs, want);
@@ -164,9 +182,22 @@ pub const Served = struct {
         }
         // draft trees (TF_DSV41_TREE / _DUP_MS / _ROWS; off by default): first-position siblings
         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
+        var dset_in = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block);
+        if (dspark_on and backend.hybrid_default and dset_in.mode == .cost) {
+            if (backend.trees == null) dset_in.exact_tree_rows = true;
+            if (calib_env.env("TF_DSV41_SAMPLED_CAL") == null) dset_in.sampled_cal = true;
+            const hr: usize = @min(@as(usize, 16), backend.forward_rows);
+            if (calib_env.env("TF_DSV41_HYBRID_SPARK") == null and hr > backend.shape.block + 1) {
+                dset_in.hybrid = .{ .enabled = true, .max_rows = hr, .concave_copy = false, .copy_logistic = true, .contains = true };
+                if (calib_env.env("TF_DSV41_DRAFT_DEPTH") == null) dset_in.cap = @max(dset_in.cap, hr - 1);
+            } else if (dset_in.hybrid.enabled and dset_in.hybrid.max_rows > hr) {
+                dset_in.hybrid.max_rows = hr;
+                if (dset_in.cap >= hr) dset_in.cap = hr - 1;
+            }
+        }
+        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dset_in, .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step, .solo_step_rows = backend.solo_prefill_step });
         s.arena = std.heap.ArenaAllocator.init(gpa);
-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
+        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), backend.forward_rows, @min(15, backend.forward_rows - 1));
         s.x.policy.depth.forward_rows = backend.forward_rows;
         // drafts sized from cost tables, not the wall clock, so HTTP == CLI replay (TF_DSV41_DRAFT_TIMED=1: measured)
         s.cfg.timed = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
@@ -176,10 +207,13 @@ pub const Served = struct {
         s.clock = .{ .io = io };
         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
         s.x.attach(&s.core);
-        s.host = api.LaneHost.init(gpa, io, &s.core, .{ .name = backend.name, .draft_kv = backend.draft_kv, .lanes = backend.slots, .context_window = @intCast(window), .prefill_step = backend.prefill_step, .vision = backend.vision, .decode_share = backend.decode_share });
+        const context_window: u32 = std.math.cast(u32, window) orelse return error.ContextTooLarge;
+        s.host = api.LaneHost.init(gpa, io, &s.core, .{ .name = backend.name, .draft_kv = backend.draft_kv, .lanes = backend.slots, .context_window = context_window, .prefill_step = backend.prefill_step, .vision = backend.vision, .decode_share = backend.decode_share, .prompt_cache = backend.prompt_cache, .rewind_cuts = backend.rewind_cuts, .structures = tgt.masks() });
         applyShare(&s.host, backend);
         if (backend.steps) std.log.info("dsv41 prompts: {d} rows a step between the other streams' rounds, prompts {d:.2} of wall time beside replies", .{ backend.prefill_step, s.host.share.p });
         s.host.info_.logprobs = tgt.vtable.scored_prompt != null;
+        // prompt rows from whole prompts: steps run one that asks for them whole; planned rounds never score them
+        s.host.info_.prompt_logprobs = s.core.backend.vtable.prompt_rows and backend.rounds == null;
         s.host.info_.draft_sources = draftSources(dspark_on, s.cfg.max_copy > 0);
         // the lanes run on LaneHost's thread: a backend whose state is per thread binds it there
         s.host.on_thread = backend.on_thread;

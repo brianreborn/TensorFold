@@ -21,12 +21,39 @@ export function webFetchHost(args: unknown): string | null {
   }
 }
 
+declare module './types/timeline' {
+  interface TimelineItem {
+    /** Host provenance: set only on user text sent from the local desktop composer; it vets web_fetch hosts. */
+    localComposer?: true
+  }
+}
+
+// Payload objects created by the local composer IPC handler; a parsed remote or connector body is never a member.
+const localComposerPayloads = new WeakSet<object>()
+
+/** Marks a run payload as sent from the local desktop composer and returns it. */
+export function markLocalComposerPayload<T extends object>(payload: T): T {
+  localComposerPayloads.add(payload)
+  return payload
+}
+
+export function isLocalComposerPayload(payload: object): boolean {
+  return localComposerPayloads.has(payload)
+}
+
+/** Texts the local user typed in the composer: connector, handoff, ticket and paired-device user items do not count. */
+export function localComposerTexts(timeline: ReadonlyArray<{ kind: string; text?: string; localComposer?: true }>): string[] {
+  return timeline.filter((entry) => entry.kind === 'user' && entry.localComposer === true).map((entry) => entry.text ?? '')
+}
+
 /** Hosts named in the user's typed messages (links or bare domains), lower-cased. */
 export function userMentionedHosts(userTexts: string[]): Set<string> {
   const hosts = new Set<string>()
   for (const text of userTexts) {
     for (const match of text.match(URL_RE) ?? []) {
-      try { hosts.add(new URL(match).hostname.toLowerCase().replace(/\.$/, '')) } catch { /* not a URL */ }
+      // Sentence punctuation after a link is not part of it: the URL parser would keep `example.de,` as the host.
+      const link = match.replace(/[.,;:!?*]+$/, '')
+      try { hosts.add(new URL(link).hostname.toLowerCase().replace(/\.$/, '')) } catch { /* not a URL */ }
     }
     for (const match of text.match(BARE_HOST_RE) ?? []) {
       const host = match.toLowerCase()

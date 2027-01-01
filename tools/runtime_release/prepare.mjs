@@ -6,10 +6,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findRelease, officialAsset, versionTag, request } from './github.mjs';
 import { verifyNative, trust, hash } from './crypto.mjs';
 import { verifyCatalog } from './contract.mjs';
+import { childEnv } from './secrets.mjs';
 const execFile = promisify(execute);
 export async function archiveOperation(operation, version, directory) {
   await execFile('python3', [fileURLToPath(new URL('./archive.py', import.meta.url)), operation, version, directory],
-    { timeout: 120000, maxBuffer: 1024 * 1024 });
+    { timeout: 120000, maxBuffer: 1024 * 1024, env: childEnv() });
 }
 export async function verifyPrepared(directory, version, publicKey = trust.ed25519PublicKey) {
   const name = `tensorfold-${version}-macos-arm64.tar.gz`;
@@ -61,13 +62,20 @@ async function nativeProbe(directory, pkg) {
   try {
   await execFile('python3', ['-c', 'import sys;from pathlib import Path;from archive import unpack;unpack(Path(sys.argv[1]),Path(sys.argv[2]))',
     path.join(directory, `${pkg.id}.tar.gz`), source],
-  { cwd: fileURLToPath(new URL('.', import.meta.url)), timeout: 120000, maxBuffer: 1024 * 1024 });
+  { cwd: fileURLToPath(new URL('.', import.meta.url)), timeout: 120000, maxBuffer: 1024 * 1024, env: childEnv() });
   const binary = path.join(source, pkg.entrypoint);
   await chmod(binary, 0o755);
   const options = { cwd: source, timeout: 10000, maxBuffer: 4 * 1024 ** 2,
     env: { PATH: '/usr/bin:/bin', HOME: source, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' } };
   const { stdout } = await execFile(binary, ['--version'], options);
   if (stdout.trim() !== `tensorfold-native ${pkg.version}`) throw new Error('Runtime version probe failed.');
+  const dsv41Record = pkg.files.find(file => file.path === 'bin/tensorfold-dsv41');
+  if (dsv41Record) {
+    const dsv41Bin = path.join(source, dsv41Record.path);
+    await chmod(dsv41Bin, 0o755);
+    const { stdout: dsv41Out } = await execFile(dsv41Bin, ['--version'], options);
+    if (dsv41Out.trim() !== `tensorfold-native ${pkg.version}`) throw new Error('Companion tensorfold-dsv41 version probe failed.');
+  }
   const result = JSON.parse((await execFile(binary, ['capabilities', '--json'], options)).stdout);
   if (result.engine !== 'zig' || result.schema !== 1 || result.version !== pkg.version || !result.backends?.includes('metal') ||
     !result.optional_libraries?.some(library => library.name === 'TensorFold grammar' && library.found === true)) {

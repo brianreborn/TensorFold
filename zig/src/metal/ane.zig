@@ -4,6 +4,10 @@ const objc = @import("objc.zig");
 const Device = @import("device.zig").Device;
 const Buffer = @import("device.zig").Buffer;
 const types = @import("types.zig");
+const platform = @import("sys");
+pub const cache = @import("ane_cache.zig");
+/// The private runtime and the std.Io.Threaded paths that support it are macOS-only.
+pub const supported = @import("builtin").os.tag == .macos;
 
 const Id = objc.Id;
 
@@ -23,8 +27,21 @@ pub const Error = error{ NoNeuralEngine, Surface, Compile, Load, Request, Evalua
 
 const qos: u32 = 21;
 
+/// Maximum concurrent `_ANEInMemoryModel` replicas loaded per program (2 dies x 2 pipelined streams on Ultra).
+pub const max_replicas: u32 = 4;
+
+threadlocal var build_replicas: u32 = 1;
+
+/// Sets the replica count loaded by `Program.init` on this thread and returns the previous count.
+pub fn setBuildReplicas(count: u32) u32 {
+    const prev = build_replicas;
+    build_replicas = std.math.clamp(count, 1, max_replicas);
+    return prev;
+}
+
 /// True when the private runtime loads and reports a Neural Engine (checked once).
 pub fn available() bool {
+    if (comptime !supported) return false;
     const Once = struct {
         var checked = false;
         var ok = false;
@@ -35,6 +52,48 @@ pub fn available() bool {
             objc_getClass("_ANEInMemoryModel") != null and objc.msg(bool, objc.class("_ANEDeviceInfo"), "hasANE", .{});
     }
     return Once.ok;
+}
+
+fn queryDeviceU32(comptime selector: [:0]const u8) u32 {
+    if (comptime @import("builtin").os.tag != .macos) return 0;
+    if (!available()) return 0;
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    if (objc_getClass("_ANEDeviceInfo")) |info_cls| {
+        if (objc.msg(bool, info_cls, "respondsToSelector:", .{objc.sel(selector)})) {
+            return objc.msg(u32, info_cls, selector, .{});
+        }
+    }
+    return 0;
+}
+
+/// Number of Neural Engine cores reported by `_ANEDeviceInfo.numANECores` (0 when unavailable).
+pub fn numCores() u32 {
+    if (comptime @import("builtin").os.tag != .macos) return 0;
+    if (!available()) return 0;
+    const Cache = struct {
+        var value: std.atomic.Value(i32) = .init(-1);
+    };
+    const cached = Cache.value.load(.acquire);
+    if (cached >= 0) return @intCast(cached);
+    const cores = queryDeviceU32("numANECores");
+    Cache.value.store(@intCast(@min(cores, std.math.maxInt(i32))), .release);
+    return cores;
+}
+
+/// Number of Neural Engine dies reported by `_ANEDeviceInfo.numANEs` (falls back to `numCores() >= 32`).
+pub fn numEngines() u32 {
+    if (comptime @import("builtin").os.tag != .macos) return 0;
+    if (!available()) return 0;
+    const Cache = struct {
+        var value: std.atomic.Value(i32) = .init(-1);
+    };
+    const cached = Cache.value.load(.acquire);
+    if (cached >= 0) return @intCast(cached);
+    var engines = queryDeviceU32("numANEs");
+    if (engines == 0) engines = if (numCores() >= 32) 2 else 1;
+    Cache.value.store(@intCast(@min(engines, std.math.maxInt(i32))), .release);
+    return engines;
 }
 
 fn number(v: u64) Id {
@@ -56,6 +115,8 @@ pub const Surface = struct {
     buffer: Buffer,
 
     pub fn init(device: Device, bytes: usize) !Surface {
+        if (comptime @import("builtin").os.tag != .macos) return error.NoNeuralEngine;
+        if (!available()) return error.NoNeuralEngine;
         const pool = objc.Pool.push();
         defer pool.pop();
         const len = std.mem.alignForward(usize, bytes, 16384);
@@ -70,6 +131,7 @@ pub const Surface = struct {
     }
 
     pub fn deinit(s: Surface) void {
+        if (comptime @import("builtin").os.tag != .macos) return;
         objc.release(s.object);
         s.buffer.deinit();
         CFRelease(s.ref);
@@ -183,12 +245,126 @@ pub fn gateUpSlice(a: std.mem.Allocator, h: usize, c: usize, s: usize, w1: usize
     , .{ .h = h, .s = s, .c2 = 2 * c, .w1 = w1 });
 }
 
-/// A compiled, loaded program.
+fn readSysctl(name: [*:0]const u8, out: []u8) ?[]const u8 {
+    if (comptime @import("builtin").os.tag != .macos) return null;
+    var len: usize = out.len;
+    if (platform.sysctlByName(name, out.ptr, &len, null, 0) != 0 or len == 0) return null;
+    const end = if (out[len - 1] == 0) len - 1 else len;
+    return if (end > 0) out[0..end] else null;
+}
+
+fn queryAneVersion(out: []u8) []const u8 {
+    if (comptime @import("builtin").os.tag != .macos) return "unknown";
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    if (objc_getClass("_ANEDeviceInfo")) |info_cls| {
+        if (objc.msg(bool, info_cls, "respondsToSelector:", .{objc.sel("buildVersion")})) {
+            if (objc.msg(?Id, info_cls, "buildVersion", .{})) |ver| {
+                const text = std.mem.span(objc.utf8(ver));
+                if (text.len > 0 and text.len <= out.len) {
+                    @memcpy(out[0..text.len], text);
+                    return out[0..text.len];
+                }
+            }
+        }
+    }
+    const fw_path = objc.string("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework");
+    defer objc.release(fw_path);
+    if (objc.msg(?Id, objc.class("NSBundle"), "bundleWithPath:", .{fw_path})) |bundle| {
+        const key = objc.string("CFBundleVersion");
+        defer objc.release(key);
+        if (objc.msg(?Id, bundle, "objectForInfoDictionaryKey:", .{key})) |ver| {
+            const text = std.mem.span(objc.utf8(ver));
+            if (text.len > 0 and text.len <= out.len) {
+                @memcpy(out[0..text.len], text);
+                return out[0..text.len];
+            }
+        }
+    }
+    return "unknown";
+}
+
+/// Hardware model, macOS product build, and ANE runtime version bound into persistent compile keys.
+pub fn hostIdentity() cache.HostIdentity {
+    const State = struct {
+        var ready = false;
+        var hw_buf: [128]u8 = undefined;
+        var os_buf: [128]u8 = undefined;
+        var ane_buf: [128]u8 = undefined;
+        var id: cache.HostIdentity = .{ .hw_model = "unknown", .macos_build = "unknown", .ane_ver = "unknown" };
+    };
+    if (!State.ready) {
+        State.id = .{
+            .hw_model = readSysctl("hw.model", &State.hw_buf) orelse "unknown",
+            .macos_build = readSysctl("kern.osversion", &State.os_buf) orelse "unknown",
+            .ane_ver = queryAneVersion(&State.ane_buf),
+        };
+        State.ready = true;
+    }
+    return State.id;
+}
+
+fn compileIntoDir(model: Id, dir: Id, fm: Id, text: Id, data: Id, none: Id) !void {
+    const names = [_]Id{ objc.string("weights"), objc.string("model.mil"), objc.string("weights/weight.bin") };
+    defer for (names) |n| objc.release(n);
+    const w_dir = objc.msg(Id, dir, "stringByAppendingPathComponent:", .{names[0]});
+    const mil_p = objc.msg(Id, dir, "stringByAppendingPathComponent:", .{names[1]});
+    const bin_p = objc.msg(Id, dir, "stringByAppendingPathComponent:", .{names[2]});
+    _ = objc.msg(
+        bool,
+        fm,
+        "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
+        .{ w_dir, true, @as(?Id, null), @as(?*?Id, null) },
+    );
+    if (!objc.msg(bool, text, "writeToFile:atomically:", .{ mil_p, false })) return error.Compile;
+    if (!objc.msg(bool, data, "writeToFile:atomically:", .{ bin_p, false })) return error.Compile;
+    var err: ?Id = null;
+    if (!objc.msg(bool, model, "compileWithQoS:options:error:", .{ qos, none, &err })) {
+        std.log.err("ANE compile: {s}", .{objc.errorText(err)});
+        return error.Compile;
+    }
+}
+
+/// Loads up to `want` independent `_ANEInMemoryModel` handles from the shared compiled `desc` for Dual-Die execution.
+fn makeProgram(desc: Id, model0: Id, want: u32, none: Id) Program {
+    var out: Program = .{ .model = objc.retain(model0), .replica_count = 1 };
+    out.replicas[0] = out.model;
+    const target = std.math.clamp(want, 1, max_replicas);
+    var i: u32 = 1;
+    while (i < target) : (i += 1) {
+        const extra = objc.msg(?Id, objc.class("_ANEInMemoryModel"), "inMemoryModelWithDescriptor:", .{desc}) orelse break;
+        var err: ?Id = null;
+        if (!objc.msg(bool, extra, "loadWithQoS:options:error:", .{ qos, none, &err })) break;
+        out.replicas[i] = objc.retain(extra);
+        out.replica_count = @intCast(i + 1);
+    }
+    return out;
+}
+
+/// A compiled, loaded program (with optional shared-weight replicas for Dual-Die parallel streams).
 pub const Program = struct {
     model: Id,
+    replicas: [max_replicas]?Id = @splat(null),
+    replica_count: u8 = 1,
 
-    /// Loads `mil` with its weights, compiling unless the Neural Engine's cache holds it; the work dir goes after.
+    /// Loads `mil` with its weights, reusing the persistent cross-process compile cache when enabled.
     pub fn init(mil: []const u8, weights: []const u8) !Program {
+        return initWithCacheConfigAndReplicas(mil, weights, .{}, build_replicas);
+    }
+
+    /// Loads `mil` with `count` shared-weight handles (clamped to `1..max_replicas`) from one compile.
+    pub fn initWithReplicas(mil: []const u8, weights: []const u8, count: u32) !Program {
+        return initWithCacheConfigAndReplicas(mil, weights, .{}, count);
+    }
+
+    /// Loads `mil` with its weights under `cfg`, failing open to ephemeral compile on cache errors.
+    pub fn initWithCacheConfig(mil: []const u8, weights: []const u8, cfg: cache.Config) !Program {
+        return initWithCacheConfigAndReplicas(mil, weights, cfg, build_replicas);
+    }
+
+    /// Loads `mil` under `cfg` with up to `requested_replicas` handles sharing one descriptor and compile dir.
+    pub fn initWithCacheConfigAndReplicas(mil: []const u8, weights: []const u8, cfg: cache.Config, requested_replicas: u32) !Program {
+        if (comptime !supported) return error.NoNeuralEngine;
         if (!available()) return error.NoNeuralEngine;
         const pool = objc.Pool.push();
         defer pool.pop();
@@ -201,44 +377,116 @@ pub const Program = struct {
         const path = objc.string("@model_path/weights/weight.bin");
         defer objc.release(path);
         const files = dictionary(&.{path}, &.{dictionary(&.{ key_offset, key_data }, &.{ number(0), data })});
-        const desc = objc.msg(?Id, objc.class("_ANEInMemoryModelDescriptor"), "modelWithMILText:weights:optionsPlist:", .{ text, files, @as(?Id, null) }) orelse return error.Compile;
-        const model = objc.msg(?Id, objc.class("_ANEInMemoryModel"), "inMemoryModelWithDescriptor:", .{desc}) orelse return error.Compile;
+        const desc = objc.msg(
+            ?Id,
+            objc.class("_ANEInMemoryModelDescriptor"),
+            "modelWithMILText:weights:optionsPlist:",
+            .{ text, files, @as(?Id, null) },
+        ) orelse return error.Compile;
+        const model = objc.msg(
+            ?Id,
+            objc.class("_ANEInMemoryModel"),
+            "inMemoryModelWithDescriptor:",
+            .{desc},
+        ) orelse return error.Compile;
         const dir = objc.msg(Id, model, "localModelPath", .{});
+        const dir_slice = std.mem.span(objc.utf8(dir));
         const fm = objc.msg(Id, objc.class("NSFileManager"), "defaultManager", .{});
         defer _ = objc.msg(bool, fm, "removeItemAtPath:error:", .{ dir, @as(?*?Id, null) });
         const none = dictionary(&.{}, &.{});
         var err: ?Id = null;
+
+        const a = std.heap.page_allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const now_ns = std.math.cast(u64, std.Io.Clock.real.now(io).toNanoseconds()) orelse 0;
+        const key = cache.computeKey(mil, weights, hostIdentity());
+        const root_opt = cache.resolveRootDir(a, cfg) catch null;
+        defer if (root_opt) |r| a.free(r);
+
+        if (root_opt) |root| {
+            if (cache.acquireKeyLock(a, root, &key)) |guard| {
+                defer guard.release();
+                const status = cache.verifyAndHydrate(
+                    a,
+                    io,
+                    root,
+                    &key,
+                    dir_slice,
+                    cfg.max_bytes,
+                    now_ns,
+                ) catch |e| switch (e) {
+                    error.CacheSymlink => cache.LookupStatus.disabled,
+                    else => cache.LookupStatus.corrupt,
+                };
+                if (status != .disabled) {
+                    if (status == .hit and objc.msg(bool, model, "compiledModelExists", .{})) {
+                        if (objc.msg(bool, model, "loadWithQoS:options:error:", .{ qos, none, &err })) {
+                            return makeProgram(desc, model, requested_replicas, none);
+                        }
+                        err = null;
+                        _ = objc.msg(bool, fm, "removeItemAtPath:error:", .{ dir, @as(?*?Id, null) });
+                        cache.removeEntry(a, io, root, &key);
+                    } else if (status == .corrupt) {
+                        _ = objc.msg(bool, fm, "removeItemAtPath:error:", .{ dir, @as(?*?Id, null) });
+                        cache.removeEntry(a, io, root, &key);
+                    }
+                    if (!objc.msg(bool, model, "compiledModelExists", .{})) {
+                        try compileIntoDir(model, dir, fm, text, data, none);
+                        cache.storeFromDir(a, io, root, &key, dir_slice, cfg.max_bytes, now_ns) catch {};
+                    }
+                    if (!objc.msg(bool, model, "loadWithQoS:options:error:", .{ qos, none, &err })) {
+                        std.log.err("ANE load: {s}", .{objc.errorText(err)});
+                        return error.Load;
+                    }
+                    return makeProgram(desc, model, requested_replicas, none);
+                }
+            } else |_| {}
+        }
+
         if (!objc.msg(bool, model, "compiledModelExists", .{})) {
-            const names = [_]Id{ objc.string("weights"), objc.string("model.mil"), objc.string("weights/weight.bin") };
-            defer for (names) |n| objc.release(n);
-            _ = objc.msg(bool, fm, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", .{ objc.msg(Id, dir, "stringByAppendingPathComponent:", .{names[0]}), true, @as(?Id, null), @as(?*?Id, null) });
-            if (!objc.msg(bool, text, "writeToFile:atomically:", .{ objc.msg(Id, dir, "stringByAppendingPathComponent:", .{names[1]}), false })) return error.Compile;
-            if (!objc.msg(bool, data, "writeToFile:atomically:", .{ objc.msg(Id, dir, "stringByAppendingPathComponent:", .{names[2]}), false })) return error.Compile;
-            if (!objc.msg(bool, model, "compileWithQoS:options:error:", .{ qos, none, &err })) {
-                std.log.err("ANE compile: {s}", .{objc.errorText(err)});
-                return error.Compile;
-            }
+            try compileIntoDir(model, dir, fm, text, data, none);
         }
         if (!objc.msg(bool, model, "loadWithQoS:options:error:", .{ qos, none, &err })) {
             std.log.err("ANE load: {s}", .{objc.errorText(err)});
             return error.Load;
         }
-        return .{ .model = objc.retain(model) };
+        return makeProgram(desc, model, requested_replicas, none);
+    }
+
+    pub fn replicaCount(p: Program) u32 {
+        return @max(@as(u32, 1), @as(u32, p.replica_count));
     }
 
     pub fn deinit(p: Program) void {
-        var err: ?Id = null;
-        _ = objc.msg(bool, p.model, "unloadWithQoS:error:", .{ qos, &err });
-        objc.release(p.model);
+        if (p.replicas[0] == null) {
+            var err: ?Id = null;
+            _ = objc.msg(bool, p.model, "unloadWithQoS:error:", .{ qos, &err });
+            objc.release(p.model);
+            return;
+        }
+        const n = @min(@as(usize, p.replica_count), max_replicas);
+        for (p.replicas[0..n]) |opt| {
+            const m = opt orelse continue;
+            var err: ?Id = null;
+            _ = objc.msg(bool, m, "unloadWithQoS:error:", .{ qos, &err });
+            objc.release(m);
+        }
     }
 
     /// A reusable request reading `input` and writing `output`.
     pub fn request(p: Program, input: Surface, output: Surface) !Request {
+        return p.requestOn(0, input, output);
+    }
+
+    /// A reusable request bound to replica `index` for parallel multi-stream execution.
+    pub fn requestOn(p: Program, index: usize, input: Surface, output: Surface) !Request {
+        if (index >= p.replicaCount()) return error.MissingAneReplica;
+        const model = p.replicas[index] orelse if (index == 0) p.model else return error.MissingAneReplica;
         const pool = objc.Pool.push();
         defer pool.pop();
         const zero = number(0);
         const req = objc.msg(?Id, objc.class("_ANERequest"), "requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:", .{ array(&.{input.object}), array(&.{zero}), array(&.{output.object}), array(&.{zero}), @as(?Id, null), @as(?Id, null), zero }) orelse return error.Request;
-        return .{ .model = p.model, .id = objc.retain(req) };
+        return .{ .model = model, .id = objc.retain(req) };
     }
 };
 

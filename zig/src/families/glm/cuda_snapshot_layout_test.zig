@@ -5,6 +5,7 @@ const weights = @import("cuda_weights.zig");
 const shard = @import("cuda_shard.zig");
 const state = @import("cuda_state.zig");
 const layout = @import("cuda_snapshot_layout.zig");
+const ranks = @import("cuda_ranks.zig");
 const t = std.testing;
 
 const Fake = struct {
@@ -142,6 +143,42 @@ test "cache shape: a full GLM-5.3 state's plan carries every cache's 576-wide ro
     }
 }
 
+test "resident slots: the small keep and latent prefix partition the whole plan's exact read set" {
+    var d = Fake.driver();
+    var layers: [2]weights.Layer = undefined;
+    var w: weights.Weights = undefined;
+    var st = try fixture(&d, &w, &layers);
+    defer st.deinit();
+    for ([_]u32{ 0, 2048 }) |at| {
+        const whole = try layout.Plan.init(&st, &w.config, at, null, 0);
+        const split = try layout.Plan.resident(&st, &w.config, at, null, 0);
+        const resident = split.small;
+        const latent = split.latent;
+        try t.expectEqual(at == 0, resident.len == whole.len);
+        try t.expectEqual(whole.len, resident.len + latent.len);
+        const covered = try t.allocator.alloc(bool, st.arena.buf.len);
+        defer t.allocator.free(covered);
+        @memset(covered, false);
+        const base = st.arena.buf.ptr;
+        for (resident.parts[0..resident.count]) |part| {
+            const off: usize = @intCast(part.live - base);
+            @memset(covered[off .. off + part.len], true);
+        }
+        for (latent.parts[0..latent.count]) |part| {
+            const off: usize = @intCast(part.live - base);
+            for (covered[off .. off + part.len]) |used| try t.expect(!used);
+            @memset(covered[off .. off + part.len], true);
+        }
+        for (whole.parts[0..whole.count]) |part| {
+            const off: usize = @intCast(part.live - base);
+            for (covered[off .. off + part.len]) |used| try t.expect(used);
+        }
+        var used: usize = 0;
+        for (covered) |yes| used += @intFromBool(yes);
+        try t.expectEqual(whole.len, used);
+    }
+}
+
 test "cache shape: on pages each cache's part is a 576-wide row's latent then its pooled keys" {
     var d = Fake.driver();
     var layers: [78]weights.Layer = undefined;
@@ -198,4 +235,85 @@ test "cache shape: index keys stay in GLM-5.3-Flash's ring of index_ring rows, a
     try t.expectEqual(@as(usize, state.index_ring), state.shapeOf(&w).keys);
     try t.expectEqual(@as(usize, state.index_ring), st.ring_rows);
     try t.expectEqual(@as(usize, 4), st.pool);
+}
+
+test "GLM snapshots: TF_GLM_KEPT_SLOT defaults on, parses strictly and every rank agrees" {
+    const Reader = struct {
+        fn none(_: [:0]const u8) ?[]const u8 {
+            return null;
+        }
+        fn on(key: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, key, "TF_GLM_KEPT_SLOT")) "1" else null;
+        }
+        fn off(key: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, key, "TF_GLM_KEPT_SLOT")) "0" else null;
+        }
+        fn bad(key: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, key, "TF_GLM_KEPT_SLOT")) "true" else null;
+        }
+    };
+    var problem: []const u8 = "";
+    const on = try ranks.Settings.read(Reader.on, &problem);
+    const off = try ranks.Settings.read(Reader.off, &problem);
+    try t.expect((try ranks.Settings.read(Reader.none, &problem)).kept_slot);
+    try t.expect(on.kept_slot);
+    try t.expect(!off.kept_slot);
+    try t.expectError(error.BadSetting, ranks.Settings.read(Reader.bad, &problem));
+    try t.expectEqualStrings("TF_GLM_KEPT_SLOT: 0 or 1", problem);
+    const h: [32]u8 = @splat(0);
+    var all = [_]ranks.Fingerprint{ ranks.Fingerprint.of(2, 0, on, 8192, false, h, h, h), ranks.Fingerprint.of(2, 1, off, 8192, false, h, h, h) };
+    try t.expectEqual(@as(u32, 34), all[0].layout);
+    try t.expectEqual(ranks.Mismatch{ .field = .kept_slot, .rank = 1 }, ranks.mismatch(&all).?);
+}
+
+test "GLM-5.4 config: a plan carries each looped layer's second keys, 127 rows of them, from where the ring has them" {
+    var d = Fake.driver();
+    var layers: [4]weights.Layer = undefined;
+    for (&layers) |*l| l.mixer = .{ .mla = undefined };
+    var w: weights.Weights = undefined;
+    w.config = .{ .layers = 4, .rope = 64, .kpool = 1, .dsa = true, .loop = .{ .prelude = 1, .body = 2, .coda = 1 } };
+    w.share = try shard.Share.of(&w.config, 0, 1);
+    w.layers = &layers;
+    var st = try state.State.init(t.allocator, &d, &w, 4096);
+    defer st.deinit();
+    const k = &st.loop.?;
+    k.end = 2400;
+    const plan = try layout.Plan.withHalf(&st, &w.config, 2300, null, 0, null);
+    const mine = plan.parts[plan.count - 3 .. plan.count - 1]; // the MTP words come last
+    for (mine, 0..) |p, i| {
+        try t.expectEqual(@as(usize, 127 * 1152), p.len);
+        try t.expectEqual(try k.keptAt(i, st.caches[1 + i].lc, 2300), p.live);
+        try t.expect(p.live >= k.buf.ptr and p.live + p.len <= k.buf.ptr + k.buf.len);
+    }
+    // a restore into a slot whose ring had moved: the same bytes in the same order, at the front
+    k.base = 1800;
+    k.hold(2300);
+    try t.expectEqual(try k.at(1, st.caches[2].lc), try k.keptAt(1, st.caches[2].lc, 2300));
+    const back = try layout.Plan.initFor(&st, &w.config, 2300, null, 0, st.cur);
+    try t.expectEqual(plan.len, back.len);
+    try t.expectEqual(plan.count, back.count);
+    try t.expectEqual(plan.parts[plan.count - 2].len, back.parts[back.count - 2].len);
+    // the keys go with the small bytes a resident cut copies: the slot's ring moves on without it
+    const split = try layout.Plan.residentFor(&st, &w.config, 2300, null, 0, st.cur);
+    try t.expectEqual(back.parts[back.count - 2], split.small.parts[split.small.count - 2]);
+    try t.expectEqual(back.len, split.small.len + split.latent.len);
+}
+
+test "GLM-5.4 config: a cut model (TF_GLM_LAYERS) never runs the second cycle, so its state holds no second keys and still keeps" {
+    var d = Fake.driver();
+    var layers: [4]weights.Layer = undefined;
+    for (&layers) |*l| l.mixer = .{ .mla = undefined };
+    var w: weights.Weights = undefined;
+    w.config = .{ .layers = 4, .rope = 64, .kpool = 1, .dsa = true, .loop = .{ .prelude = 1, .body = 2, .coda = 1 } };
+    w.share = try shard.Share.of(&w.config, 0, 1);
+    for ([_]usize{ 1, 2, 3 }) |held| { // before the loop, inside it, and at its first cycle's end
+        w.layers = layers[0..held];
+        var st = try state.State.init(t.allocator, &d, &w, 4096);
+        defer st.deinit();
+        try t.expect(st.loop == null);
+        const plan = try layout.Plan.withHalf(&st, &w.config, 2300, null, 0, null);
+        var c = w.config;
+        c.loop = .{};
+        try t.expectEqual((try layout.Plan.withHalf(&st, &c, 2300, null, 0, null)).len, plan.len);
+    }
 }

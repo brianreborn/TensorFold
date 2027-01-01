@@ -16,6 +16,8 @@ const whole = [1][4]u8{.{ 0, 0, 1, 1 }};
 /// Pillow's bounds on text: one compressed chunk's 1 MiB, and 64 MiB in all.
 const text_chunk_most = 1 << 20;
 const text_most = 64 << 20;
+/// inflate's reused room: the window, then a value's 1 MiB with space to grow in.
+const scratch_len = std.compress.flate.max_window_len + 4 * text_chunk_most;
 
 /// What the chunks around the image data said, as Pillow's PngStream kept it.
 const Info = struct {
@@ -29,6 +31,8 @@ const Info = struct {
     frames: ?u32 = null, // acTL's frame count while it is valid
     frame_box: bool = false, // an fcTL came before the image data
     text: usize = 0,
+    scratch: []u8 = &.{}, // where one text value inflates: a value no keyword keeps holds no memory after its chunk
+    xmp_slot: []u8 = &.{}, // the inflated XMP an international chunk sets before its language tags are checked
 };
 
 const Chunk = struct { kind: *const [4]u8, body: []const u8, next: usize };
@@ -51,6 +55,7 @@ pub fn decode(a: Allocator, data: []const u8) picture.Error!picture.Samples {
 }
 
 pub fn decodeWithLimits(a: Allocator, data: []const u8, limits: picture.Limits) picture.Error!picture.Samples {
+    if (data.len < signature.len or !std.mem.eql(u8, data[0..signature.len], signature)) return error.Invalid;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -154,12 +159,12 @@ fn trailer(arena: Allocator, info: *Info, c: Chunk) picture.Error!void {
         info.exif_text = false;
     } else if (std.mem.eql(u8, k, "tEXt")) {
         const key, const value = splitKey(b);
-        if (key.len > 0) try text(info, key, value, value.len, false);
+        if (key.len > 0) try text(arena, info, key, value, value.len, false);
     } else if (std.mem.eql(u8, k, "zTXt")) {
         const key, const rest = splitKey(b);
         if (rest.len > 0 and rest[0] != 0) return error.Invalid; // an unknown compression method
-        const value = (try inflate(arena, if (rest.len > 0) rest[1..] else rest)) orelse "";
-        if (key.len > 0) try text(info, key, value, value.len, true);
+        const value = (try inflate(arena, info, if (rest.len > 0) rest[1..] else rest)) orelse "";
+        if (key.len > 0) try text(arena, info, key, value, value.len, true);
     } else if (std.mem.eql(u8, k, "iTXt")) {
         const key = b[0 .. std.mem.indexOfScalar(u8, b, 0) orelse return];
         const r = b[key.len + 1 ..];
@@ -169,12 +174,18 @@ fn trailer(arena: Allocator, info: *Info, c: Chunk) picture.Error!void {
         var value = r[2..][tk_end + 1 ..];
         if (r[0] != 0) {
             if (r[1] != 0) return;
-            value = (try inflate(arena, value)) orelse return;
+            value = (try inflate(arena, info, value)) orelse return;
+            // this XMP is kept whether or not the chunk is counted, so it has one slot that each later one replaces
+            if (std.mem.eql(u8, key, "XML:com.adobe.xmp")) {
+                if (info.xmp_slot.len == 0) info.xmp_slot = try arena.alloc(u8, text_chunk_most);
+                @memcpy(info.xmp_slot[0..value.len], value);
+                value = info.xmp_slot[0..value.len];
+            }
         }
         if (std.mem.eql(u8, key, "XML:com.adobe.xmp")) info.xmp = value;
         if (!std.unicode.utf8ValidateSlice(r[2..][0..lang_end]) or !std.unicode.utf8ValidateSlice(r[2..][lang_end + 1 .. tk_end])) return;
         const chars = std.unicode.utf8CountCodepoints(value) catch return;
-        try text(info, key, value, chars, true);
+        try text(arena, info, key, value, chars, true);
     }
 }
 
@@ -185,25 +196,30 @@ fn splitKey(b: []const u8) struct { []const u8, []const u8 } {
 }
 
 /// One text value under Pillow's 64 MiB bound; the keywords the orientation is read from are kept.
-fn text(info: *Info, key: []const u8, value: []const u8, chars: usize, decoded: bool) error{Invalid}!void {
-    if (std.mem.eql(u8, key, "exif")) {
-        info.exif = value;
-        info.exif_text = decoded; // Pillow kept a text string there, which its EXIF reader refused
-    } else if (std.mem.eql(u8, key, "Raw profile type exif")) {
-        info.profile = value;
-    } else if (std.mem.eql(u8, key, "XML:com.adobe.xmp")) {
-        info.xmp = value;
-    }
+fn text(arena: Allocator, info: *Info, key: []const u8, value: []const u8, chars: usize, decoded: bool) picture.Error!void {
     info.text += chars;
     if (info.text > text_most) return error.Invalid;
+    const slot = if (std.mem.eql(u8, key, "exif"))
+        &info.exif
+    else if (std.mem.eql(u8, key, "Raw profile type exif"))
+        &info.profile
+    else if (std.mem.eql(u8, key, "XML:com.adobe.xmp"))
+        &info.xmp
+    else
+        return;
+    // a decoded value may lie in inflate's scratch, which the next chunk reuses: a kept one is copied, already counted
+    slot.* = if (decoded and value.ptr != info.xmp_slot.ptr) try arena.dupe(u8, value) else value;
+    if (slot == &info.exif) info.exif_text = decoded; // Pillow kept a text string there, which its EXIF reader refused
 }
 
-/// A zlib text body; null when it does not inflate (Pillow kept no text), error.Invalid past 1 MiB.
-fn inflate(arena: Allocator, body: []const u8) picture.Error!?[]const u8 {
+/// A zlib text body, good until the next one; null when it does not inflate (Pillow kept no text), Invalid past 1 MiB.
+fn inflate(arena: Allocator, info: *Info, body: []const u8) picture.Error!?[]const u8 {
+    if (info.scratch.len == 0) info.scratch = try arena.alloc(u8, scratch_len);
+    var room: std.heap.FixedBufferAllocator = .init(info.scratch);
     var in: std.Io.Reader = .fixed(body);
-    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+    const window = try room.allocator().alloc(u8, std.compress.flate.max_window_len);
     var z: std.compress.flate.Decompress = .init(&in, .zlib, window);
-    return z.reader.allocRemaining(arena, .limited(text_chunk_most)) catch |err| switch (err) {
+    return z.reader.allocRemaining(room.allocator(), .limited(text_chunk_most)) catch |err| switch (err) {
         error.StreamTooLong => error.Invalid,
         error.OutOfMemory => error.OutOfMemory,
         else => null,
@@ -281,11 +297,17 @@ fn pixels(a: Allocator, arena: Allocator, h: Header, bits: usize, info: *const I
         const pw, const ph = passSize(h, p);
         if (pw == 0 or ph == 0) continue;
         const stride = (pw * bits + 7) / 8;
+        const packed_rgba = h.color == 6 and h.depth == 8 and p[2] == 1;
         var prev: ?[]const u8 = null;
         for (0..ph) |y| {
             const row = rest[1..][0..stride];
             try unfilter(rest[0], row, prev, @max(1, bits / 8));
-            for (0..pw) |x| widen(h, row, x, info, keys, rgba[((p[1] + y * p[3]) * width + p[0] + x * p[2]) * 4 ..][0..4]);
+            const dst = rgba[((p[1] + y * p[3]) * width + p[0]) * 4 ..];
+            if (packed_rgba) {
+                @memcpy(dst[0..stride], row);
+            } else {
+                for (0..pw) |x| widen(h, row, x, info, keys, dst[x * p[2] * 4 ..][0..4]);
+            }
             prev = row;
             rest = rest[1 + stride ..];
         }
@@ -293,20 +315,32 @@ fn pixels(a: Allocator, arena: Allocator, h: Header, bits: usize, info: *const I
     return rgba;
 }
 
-/// The PNG filters reversed: None, Sub, Up, Average and Paeth, `bpp` bytes back for the pixel to the left.
+/// Dispatch once per row. Only Average and Paeth need both neighboring rows and left bytes.
 fn unfilter(kind: u8, row: []u8, prev: ?[]const u8, bpp: usize) error{Invalid}!void {
-    if (kind > 4) return error.Invalid;
-    for (row, 0..) |*v, i| {
-        const left: u8 = if (i >= bpp) row[i - bpp] else 0;
-        const up: u8 = if (prev) |p| p[i] else 0;
-        const corner: u8 = if (prev != null and i >= bpp) prev.?[i - bpp] else 0;
-        v.* +%= switch (kind) {
-            1 => left,
-            2 => up,
-            3 => @intCast((@as(u16, left) + up) >> 1),
-            4 => paeth(left, up, corner),
-            else => 0,
-        };
+    switch (kind) {
+        0 => {},
+        1 => for (row[bpp..], 0..) |*v, i| {
+            v.* +%= row[i];
+        },
+        2 => if (prev) |above| {
+            for (row, above) |*v, up| v.* +%= up;
+        },
+        inline 3, 4 => |filter| {
+            const above = prev orelse {
+                for (row[bpp..], 0..) |*v, i| {
+                    v.* +%= if (filter == 3) row[i] >> 1 else row[i];
+                }
+                return;
+            };
+            for (row[0..bpp], above[0..bpp]) |*v, up| {
+                v.* +%= if (filter == 3) up >> 1 else up;
+            }
+            for (row[bpp..], above[bpp..], 0..) |*v, up, i| {
+                const left = row[i];
+                v.* +%= if (filter == 3) @intCast((@as(u16, left) + up) >> 1) else paeth(left, up, above[i]);
+            }
+        },
+        else => return error.Invalid,
     }
 }
 
@@ -393,4 +427,70 @@ fn sample(row: []const u8, i: usize, depth: u8) u16 {
 /// An 8- or 16-bit channel as 8 bits: a 16-bit one's high byte.
 fn high(row: []const u8, i: usize, depth: u8) u8 {
     return if (depth == 16) row[2 * i] else row[i];
+}
+
+test "PNG preserves filtered RGBA8 rows and Adam7 scatter order" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const whole_idat = "789c636264626651631297f466d2d62b60b2779eca141cc1c4e0aea18e8eb10a020019220921";
+    const adam7_idat = "789c6362646266619aca141cc1e4cda4adc7c4382138c87b4275cdd4098b9731a931894b1630" ++
+        "d93b3331f405f8813013a3a7b6b69aa7bd83b767706881677ad654cfea7a0001cb1147";
+    var expected_bytes: [60]u8 = undefined;
+    const expected = try std.fmt.hexToBytes(&expected_bytes, "01020304260217194b022b2e70023f4395025358" ++
+        "01492b2b26493f404b4953557049676a95497b7f01905352269067674b907b7c70908f919590a3a6");
+    inline for (.{ whole_idat, adam7_idat }, .{ false, true }) |hex, interlaced| {
+        var compressed: [hex.len / 2]u8 = undefined;
+        const h: Header = .{ .width = 5, .height = 3, .depth = 8, .color = 6, .interlaced = interlaced };
+        const rgba = try pixels(a, arena.allocator(), h, 32, &.{}, try std.fmt.hexToBytes(&compressed, hex));
+        defer a.free(rgba);
+        try std.testing.expectEqualSlices(u8, expected, rgba);
+    }
+}
+
+test "PNG row filters match the scalar predictors at both row boundaries" {
+    const testing = std.testing;
+    var encoded: [64]u8 = undefined;
+    var above: [64]u8 = undefined;
+    for (&encoded, &above, 0..) |*v, *up, i| {
+        v.* = @truncate(173 * i + 241);
+        up.* = @truncate(71 * i + 159);
+    }
+    for ([_]usize{ 1, 2, 3, 4, 6, 8 }) |bpp| {
+        for ([_]usize{ bpp, bpp * 7 }) |len| {
+            for ([_]?[]const u8{ null, above[0..len] }) |prev| {
+                for (0..5) |kind| {
+                    var expected = encoded;
+                    var actual = encoded;
+                    for (expected[0..len], 0..) |*v, i| {
+                        const left = if (i >= bpp) expected[i - bpp] else 0;
+                        const up = if (prev) |p| p[i] else 0;
+                        const corner = if (prev != null and i >= bpp) prev.?[i - bpp] else 0;
+                        v.* +%= switch (kind) {
+                            1 => left,
+                            2 => up,
+                            3 => @intCast((@as(u16, left) + up) >> 1),
+                            4 => paeth(left, up, corner),
+                            else => 0,
+                        };
+                    }
+                    try unfilter(@intCast(kind), actual[0..len], prev, bpp);
+                    try testing.expectEqualSlices(u8, &expected, &actual);
+                }
+            }
+        }
+    }
+}
+
+fn rejectShortPng(input: []const u8) !void {
+    try std.testing.expectError(error.Invalid, decodeWithLimits(std.testing.allocator, input, .{}));
+}
+
+test "security: png.decodeWithLimits rejects short and non-PNG inputs without underflow panic" {
+    const isolate = @import("sys").isolate;
+    const inputs = [_][]const u8{ "", "PNG", "\x89PNG\r\n\x1a", "NOTAPNG!\x00\x00\x00\x00IEND" };
+    for (inputs) |input| {
+        const outcome = try isolate.run(rejectShortPng, .{input});
+        try std.testing.expectEqual(isolate.Outcome.passed, outcome);
+    }
 }

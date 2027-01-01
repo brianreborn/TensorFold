@@ -89,7 +89,7 @@ fn rankBufs(r: Rank) fam.forward.DsaRankBufs {
 fn splitPass(k: fam.forward.Kernels, x: fam.forward.SplitKernels, s: cuda.Stream, cfg: *const fam.config.Config, w: *const fam.weights.Dsa, b: fam.forward.DsaBufs, rk: []const Rank, sb: fam.forward.SplitBufs, out: u64, no_reduce: bool) !void {
     for (rk, 0..) |r, i| try fam.forward.dsaRankFront(k, x, s, cfg, w, b, rankBufs(r), sb, i, T);
     if (!no_reduce) try fam.forward.sumZ(k, s, sb, T * vd * vr);
-    for (rk, 0..) |r, i| try fam.forward.dsaRankBack(k, x, s, cfg, w, b, rankBufs(r), sb, if (no_reduce) sb.zparts + i * T * vd * vr * 4 else sb.zsum, i, T);
+    for (rk, 0..) |r, i| try fam.forward.dsaRankBack(k, x, s, cfg, w, b, rankBufs(r), sb, .{ .sum = if (no_reduce) sb.zparts + i * T * vd * vr * 4 else sb.zsum }, i, T);
     try fam.forward.addRanks(k, s, cfg, sb, out, T);
     try s.synchronize();
 }
@@ -244,6 +244,11 @@ pub fn run(gpu: check.Gpu) !void {
     const first = try a.dupe(u8, try rig.bytes(d.out, T * hidden * 2));
     try fam.forward.dsaAttention(k, kx, rig.s, &cfg, &fw, T, bufs, d.h, d.out, 0, T);
     try check.expect(std.mem.eql(u8, first, try rig.bytes(d.out, T * hidden * 2)), "ernie5_5-layer-dsa: two passes differ", .{});
+    // the scores and top-k of all T rows in one launch, not score_rows at a time: the same bytes
+    var whole = bufs;
+    whole.score_rows = 0;
+    try fam.forward.dsaAttention(k, kx, rig.s, &cfg, &fw, T, whole, d.h, d.out, 0, T);
+    try check.expect(std.mem.eql(u8, first, try rig.bytes(d.out, T * hidden * 2)), "ernie5_5-layer-dsa: one scores launch differs from score_rows at a time", .{});
     const out = std.mem.bytesAsSlice(u16, first);
     var nonfinite: usize = 0;
     for (out) |v| nonfinite += @intFromBool(!std.math.isFinite(ref.bf(v)));
@@ -260,6 +265,14 @@ pub fn run(gpu: check.Gpu) !void {
     try check.expect(nonfinite == 0, "ernie5_5-layer-dsa: {d} non-finite outputs", .{nonfinite});
     const tok = try i32s(a, try rig.bytes(d.tok, T * ref.list * 4));
     const cnt = try i32s(a, try rig.bytes(d.cnt, T * 4));
+    // the indexer's rows in the halves two ranks pick (indexRows), into the same fresh 0xff picks: the same lists
+    var ib = bufs;
+    inline for (.{ .{ "picks", ref.topk }, .{ "picked", 1 }, .{ "tok", ref.list }, .{ "cnt", 1 } }) |f| @field(ib, f[0]) = try rig.output(T * f[1] * 4);
+    for (0..2) |r| try fam.forward.dsaShared(k, kx, rig.s, &cfg, &fw, T, ib, d.h, 0, T, fam.forward.indexRows(T, r, fam.model.window_rows));
+    try fam.forward.dsaLists(kx, rig.s, ib, T);
+    const halves = listsDiffer(tok, cnt, try i32s(a, try rig.bytes(ib.tok, T * ref.list * 4)), try i32s(a, try rig.bytes(ib.cnt, T * 4)), 0);
+    std.debug.print("the indexer's rows in two halves of {d}: lists differ in {d} of {d} rows\n", .{ (T + 1) / 2, halves[1], T });
+    try check.expect(halves[1] == 0, "ernie5_5-layer-dsa: the indexer's rows in halves differ in {d} rows' lists", .{halves[1]});
 
     // the split run on two virtual ranks against the unsplit run, by stage, then its planted control
     var same_sk = true;
@@ -284,6 +297,24 @@ pub fn run(gpu: check.Gpu) !void {
     const ctl = util.diffCols(first, try rig.bytes(split_out, T * hidden * 2), T, hidden, hidden, 0);
     std.debug.print("control, each rank's outputs from its own z (no all-reduce): {d} of {d} bf16 outputs differ\n", .{ ctl, T * hidden });
     try check.expect(ctl > 0, "ernie5_5-layer-dsa: the control (no all-reduce of z) matched the unsplit run", .{});
+
+    // each rank finishing its own half of the rows from its own picks alone, then a rank on the other's rows
+    const rows_out = try rig.output(T * hidden * 2);
+    for (0..2) |r| {
+        var rb = ib;
+        inline for (.{ .{ "picks", ref.topk }, .{ "picked", 1 }, .{ "tok", ref.list }, .{ "cnt", 1 } }) |f| @field(rb, f[0]) = try rig.output(T * f[1] * 4);
+        try fam.forward.dsaShared(k, kx, rig.s, &cfg, &fw, T, rb, d.h, 0, T, fam.forward.indexRows(T, r, fam.model.window_rows));
+        const p = try fam.hca_rows.plan(T, fam.hca_cuda.hca.window, r);
+        try fam.dsa_local.finish(k, kx, try fam.forward.splitKernels(&hk), rig.s, &cfg, &fw, rb, rankBufs(rk[r]), sb, rows_out, p);
+    }
+    const rows_diff = util.diffCols(first, try rig.bytes(rows_out, T * hidden * 2), T, hidden, hidden, 0);
+    std.debug.print("rows split: {d} of {d} bf16 differ from the unsplit run\n", .{ rows_diff, T * hidden });
+    try check.expect(rows_diff == 0, "ernie5_5-layer-dsa: the rows' split differs: {d}", .{rows_diff});
+    var wrong = try fam.hca_rows.plan(T, fam.hca_cuda.hca.window, 1);
+    wrong.first = 0;
+    try fam.dsa_local.finish(k, kx, try fam.forward.splitKernels(&hk), rig.s, &cfg, &fw, ib, rankBufs(rk[1]), sb, rows_out, wrong);
+    const wrong_diff = util.diffCols(first, try rig.bytes(rows_out, T * hidden * 2), T, hidden, hidden, 0);
+    try check.expect(wrong_diff > 0, "ernie5_5-layer-dsa: the control (the other rank's rows) matched the unsplit run", .{});
 
     // float64 at the chosen rows: the outputs, and each row's list against float64's choice
     const want = try ref.reference(a, &w, h);
@@ -330,7 +361,7 @@ pub fn run(gpu: check.Gpu) !void {
     std.debug.print("control, the indexer's q unturned: lists differ in {d} of {d} choosing rows, {d} of the rest\n", .{ moved[1], T - ref.topk - ref.window, moved[0] });
     try check.expect(moved[1] > 0 and moved[0] == 0, "ernie5_5-layer-dsa: the indexer control moved {d} choosing rows, {d} others", .{ moved[1], moved[0] });
 
-    check.pass("ernie5_5-layer-dsa: {d} tokens, two passes byte-identical, all finite; split on two virtual ranks byte-identical in out and seven stages, its control (no all-reduce of z) off in {d} outputs; the indexer's control (q unturned) moves {d} of {d} choosing rows' lists; against float64 at the vendor's roundings at {d} rows, {d} of {d} bf16 outputs equal, |error| / row RMS mean {e:.3} max {e:.3}, {d} of {d} rows' key lists equal", .{ T, ctl, moved[1], T - ref.topk - ref.window, ref.rows.len, same, total, sum / @as(f64, @floatFromInt(total)), worst, lists_same, ref.rows.len });
+    check.pass("ernie5_5-layer-dsa: {d} tokens, two passes byte-identical, all finite; the indexer's rows in two halves the same lists; split on two virtual ranks byte-identical in out and seven stages, its control (no all-reduce of z) off in {d} outputs; the indexer's control (q unturned) moves {d} of {d} choosing rows' lists; against float64 at the vendor's roundings at {d} rows, {d} of {d} bf16 outputs equal, |error| / row RMS mean {e:.3} max {e:.3}, {d} of {d} rows' key lists equal", .{ T, ctl, moved[1], T - ref.topk - ref.window, ref.rows.len, same, total, sum / @as(f64, @floatFromInt(total)), worst, lists_same, ref.rows.len });
 
     // the forward again on fresh state: whole, in chunks across the window's edge and the first choosing row, by row
     const cuts = try family.compare(&rig, a, k, kx, &fw, .{ .h = d.h, .posv = d.posv, .icnt = d.icnt, .inv = d.inv, .rows = T }, first);

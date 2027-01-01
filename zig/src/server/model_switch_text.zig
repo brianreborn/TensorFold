@@ -7,11 +7,13 @@ const files = @import("hf_text_files.zig");
 const builtin = @import("hf_text_parse.zig").builtIn;
 const eosFor = @import("hf_text.zig").eosIdsFor;
 const KimiText = @import("kimi_text.zig").KimiText;
+const NemochonkText = @import("nemochonk_text.zig").NemochonkText;
 const zonos = @import("zonos_request");
+const gguf = @import("core").gguf;
 const Allocator = std.mem.Allocator;
 
 /// How a checkpoint's text is produced: a Jinja template, DeepSeek's encoder, or Kimi's release XTML.
-pub const Kind = enum { template, native_deepseek, native_kimi };
+pub const Kind = enum { template, native_deepseek, native_kimi, native_nemochonk };
 
 /// What a model serves text with, as the values that change its tokens, not the files that name them.
 pub const Identity = struct {
@@ -54,6 +56,10 @@ pub fn capture(a: Allocator, io: std.Io, startup: Startup) Identity {
 fn structure(io: std.Io, a: Allocator, dir: []const u8) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("tensorfold tokenizer structure 1");
+    if (@import("gguf_refusal.zig").isGguf(dir)) {
+        hashGguf(&h, io, a, dir) catch h.update(dir); // an unreadable file matches no other
+        return h.finalResult();
+    }
     // the same file `openTokenizer` reads: the folder's own tokenizer.json, else the pipeline's tokenizer/ one
     var tokenizer_json = files.readJson(io, a, dir, "tokenizer.json");
     if (tokenizer_json == .null) {
@@ -63,6 +69,20 @@ fn structure(io: std.Io, a: Allocator, dir: []const u8) [32]u8 {
     const config = files.readJson(io, a, dir, "tokenizer_config.json");
     hashSections(&h, a, "tokenizer_config.json", config, &.{ "added_tokens_decoder", "special_tokens_map", "specials", "post_processor" }) catch h.update("!oom");
     return h.finalResult();
+}
+
+/// A GGUF's own structure: the tokenizer.json its text is parsed from, its BOS/EOS rule and its special token ids.
+fn hashGguf(h: anytype, io: std.Io, a: Allocator, path: []const u8) !void {
+    var file = try gguf.File.open(a, io, path, .{});
+    defer file.close(io);
+    const meta = try gguf.tokenizer_codec.readMetadata(&file.document);
+    // none for a score-ranked SPM, whose parsed digest already covers its scores, token types and flags
+    if (try gguf.tokenizer_codec.toHfTokenizerJson(a, &file.document)) |tokenizer_json| h.update(tokenizer_json);
+    h.update(&.{ @intFromBool(meta.add_bos), @intFromBool(meta.add_eos) });
+    for ([_]?u32{ meta.bos_id, meta.eos_id, meta.eot_id, meta.unk_id, meta.pad_id }) |id| {
+        const held: u32 = id orelse std.math.maxInt(u32); // past any vocabulary, so an absent id stays absent
+        h.update(std.mem.asBytes(&held));
+    }
 }
 
 /// Hashes `keys` of `doc` by name: an absent key hashes as absent, so the files' structure decides, not their order.
@@ -136,6 +156,7 @@ fn override(io: std.Io, a: Allocator, dir: []const u8) []const u8 {
 pub fn kindOfModel(model_type: []const u8) Kind {
     if (std.mem.eql(u8, model_type, "deepseek_v4") or std.mem.eql(u8, model_type, "deepseek_v41")) return .native_deepseek;
     if (std.mem.eql(u8, model_type, "kimi_k3") or std.mem.eql(u8, model_type, "kimi_k31")) return .native_kimi;
+    if (std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk")) return .native_nemochonk;
     return .template;
 }
 
@@ -147,8 +168,27 @@ fn kindOf(text: model_text.Text, model_type: ?[]const u8) Kind {
 
 /// The candidate's identity from its folder; `template_fixed`: --chat-template reads no native renderer either.
 pub fn resolve(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, template_fixed: bool) !?Identity {
+    if (@import("gguf_refusal.zig").isGguf(dir)) {
+        var ignored: []const u8 = "";
+        const gg = @import("gguf_text.zig").GgufText.load(gpa, io, dir, null, a, &ignored) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer gg.deinit();
+        const text = gg.text();
+        return .{ .kind = .template, .tokenizer = try gg.identity(a), .eos = try a.dupe(u32, text.eosIds()), .template = try a.dupe(u8, text.templateSource()), .extra = override(io, a, dir), .structure = structure(io, a, dir) };
+    }
     const own = kindOfModel(model_type);
     const kind: Kind = if (template_fixed and own == .native_deepseek) .template else own;
+    if (kind == .native_nemochonk) {
+        const nc = NemochonkText.load(gpa, io, dir) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer nc.deinit();
+        const text = nc.text();
+        return .{ .kind = kind, .tokenizer = nc.identity(), .eos = try a.dupe(u32, text.eosIds()), .structure = structure(io, a, dir) };
+    }
     if (kind == .native_kimi) {
         const kimi = KimiText.load(gpa, io, dir) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,

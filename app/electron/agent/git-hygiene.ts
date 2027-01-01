@@ -3,6 +3,7 @@ import path from 'node:path'
 import { exec } from 'node:child_process'
 import { atomicWriteWorkspaceFile, workspaceContentSha256 } from './atomic-file-write'
 import { readHygieneFile } from './git-hygiene-files'
+import { hostGitEnvForWorkspace } from './host-git-env'
 import type { GitHygieneFinding, GitHygieneKind, GitHygieneReport, GitHygieneSanitizeResult, GitHygieneSeverity, GitHygieneSource } from './types'
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-electron', '.next', 'build', '.cache', 'vendor', '.venv', '.turbo', 'coverage'])
@@ -13,7 +14,7 @@ const MAX_FINDINGS = 600
 const AI_ATTRIBUTION_RE = /^(?:co-authored-by|signed-off-by):\s*(?:.*(?:claude|clawed|codex|openai|anthropic|cursor|windsurf|copilot|zcode|z code|ai assistant).*)$/gim
 const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi
 const ABSOLUTE_PATH_RE = /(?:\/Users\/[A-Za-z0-9._-]+|\/Volumes\/[A-Za-z0-9._ -]+|\/home\/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)/g
-const PRIVATE_IP_RE = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b/g
+const PRIVATE_IP_RE = /\b(?:0?10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.0?(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b/g
 const PRIVATE_KEY_RE = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/g
 const ENV_SECRET_RE = /\b([A-Z0-9_]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET)[A-Z0-9_]*)\s*([:=])\s*['"]?([^'"\s#,;)}\]]{8,})/gi
 const SECRET_PATTERNS: Array<{ re: RegExp; label: string; severity: GitHygieneSeverity }> = [
@@ -28,8 +29,11 @@ const SENSITIVE_FILENAME_RE = /(^|\/)(?:\.env(?:\.[\w.-]+)?|id_rsa|id_dsa|id_ecd
 const RESERVED_EMAIL_DOMAINS = new Set(['example.com', 'example.org', 'example.net', 'example.test', 'localhost', 'test.invalid', 'invalid.test'])
 const PLACEHOLDER_PATH_USERS = new Set(['example', 'demo', 'sample', 'placeholder', 'test'])
 
-function shell(cmd: string, cwd: string, timeout = 30_000): Promise<string> {
-  return new Promise((resolve) => exec(cmd, { cwd, timeout, maxBuffer: 40 * 1024 * 1024 }, (err, stdout) => resolve(err ? '' : (stdout || ''))))
+async function shell(cmd: string, cwd: string, timeout = 30_000): Promise<string> {
+  // History scans run host git: a failed config inspection is treated like a failed command.
+  const env = await hostGitEnvForWorkspace(cwd).catch(() => null)
+  if (!env) return ''
+  return new Promise((resolve) => exec(cmd, { cwd, timeout, maxBuffer: 40 * 1024 * 1024, env }, (err, stdout) => resolve(err ? '' : (stdout || ''))))
 }
 
 function qq(value: string): string {
@@ -317,14 +321,18 @@ export async function scanGitHygiene(cwd: string, commitMessage = ''): Promise<G
   }
 }
 
-function redactLine(line: string): string {
+// Rewrite only what scanLine reports: env references, reserved emails and placeholder paths on the line survive.
+function redactLine(line: string, file: string): string {
+  const fixture = isFixtureSecretLine(line, file)
   return line
-    .replace(ENV_SECRET_RE, (m) => {
+    .replace(ENV_SECRET_RE, (...match) => {
+      const m = match[0] as string
+      if (fixture || !isLikelyEnvSecret(match as unknown as RegExpMatchArray)) return m
       const eq = m.search(/[:=]/)
       return eq >= 0 ? `${m.slice(0, eq + 1)} [redacted]` : '[redacted]'
     })
-    .replace(EMAIL_RE, '[redacted-email]')
-    .replace(ABSOLUTE_PATH_RE, '[redacted-path]')
+    .replace(EMAIL_RE, (m, at: number, text: string) => fixture || isReservedEmail(m) || text[at - 1] === '\\' ? m : '[redacted-email]')
+    .replace(ABSOLUTE_PATH_RE, (m) => isPlaceholderAbsolutePath(m) ? m : '[redacted-path]')
 }
 
 export async function sanitizeGitHygieneFindings(cwd: string, findings: GitHygieneFinding[]): Promise<GitHygieneSanitizeResult> {
@@ -351,14 +359,15 @@ export async function sanitizeGitHygieneFindings(cwd: string, findings: GitHygie
       continue
     }
     const text = content.toString('utf8')
-    const lines = text.split(/\r?\n/)
+    // Split on LF only: each CRLF line keeps its CR, so the rewrite leaves every untouched line ending as it was.
+    const lines = text.split('\n')
     let fileChanged = false
     for (const line of new Set(fileFindings.map((f) => f.line!).filter((n) => n > 0 && n <= lines.length))) {
       if (isLikelyPatternDefinitionLine(lines[line - 1])) {
         skipped.push(...fileFindings.filter((f) => f.line === line).map((f) => f.id))
         continue
       }
-      const next = redactLine(lines[line - 1])
+      const next = redactLine(lines[line - 1], rel)
       if (next !== lines[line - 1]) {
         lines[line - 1] = next
         fileChanged = true

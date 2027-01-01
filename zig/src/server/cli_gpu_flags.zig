@@ -12,7 +12,7 @@ const int = cli.int;
 const float = cli.float;
 const gib = cli.gib;
 
-pub const flags = [_]cli.Flag{.{ .name = "--rank-secret", .path = true, .native = cli.served("--tp") }};
+pub const flags = [_]cli.Flag{ .{ .name = "--rank-secret", .path = true, .native = cli.served("--tp") }, .{ .name = "--auto-serve-tuner", .native = true }, .{ .name = "--autotune-serve", .kind = .store_true, .native = true }, .{ .name = "--encrypt-link", .kind = .store_true, .native = cli.served("--tp") } };
 
 /// The CUDA build's --device, --segments and --precision; false for any other flag.
 pub fn cudaFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Usage) error{ Usage, OutOfMemory }!bool {
@@ -50,7 +50,12 @@ pub fn gpuFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Us
             return std.mem.eql(u8, x, y);
         }
     }.f;
-    if (is(name, "--tp")) {
+    if (is(name, "--auto-serve-tuner")) {
+        out.auto_serve_tuner = std.meta.stringToEnum(api.AutoServeMode, v) orelse
+            return fail(u, a, "argument --auto-serve-tuner: expected off, shadow or canary: '{s}'", .{v});
+    } else if (is(name, "--autotune-serve")) {
+        out.auto_serve_tuner = .canary;
+    } else if (is(name, "--tp")) {
         const n = try int(u, a, name, v);
         if (n < 1 or n > 64) return fail(u, a, "argument --tp: a world from 1 to 64: '{s}'", .{v});
         out.tp = @intCast(n);
@@ -71,6 +76,9 @@ pub fn gpuFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Us
         const path = try a.dupeSentinel(u8, v, 0);
         _ = auth.Secret.fromFile(path) catch |e| return fail(u, a, "argument --rank-secret: {s}: '{s}'", .{ auth.explain(e) orelse @errorName(e), v });
         if (sys.env.setenv(auth.env_name, path, 1) != 0) return fail(u, a, "argument --rank-secret: the environment could not be set", .{});
+        out.rank_secret = true;
+    } else if (is(name, "--encrypt-link")) {
+        out.encrypt_link = true;
     } else if (is(name, "--embedding-residency")) {
         out.embedding_residency = std.meta.stringToEnum(api.EmbeddingResidency, v) orelse return fail(u, a, "argument --embedding-residency: auto, device, or host: '{s}'", .{v});
     } else if (is(name, "--mtp-drafts")) {
@@ -140,6 +148,9 @@ test "security: --rank-secret takes only a key file its owner alone can read, an
         _ = c.close(fd);
         if (mode == 0o600) {
             try std.testing.expect(try gpuFlag(a, &args, "--rank-secret", path, &u));
+            try std.testing.expect(args.rank_secret and !args.encrypt_link);
+            try std.testing.expect(try gpuFlag(a, &args, "--encrypt-link", "", &u));
+            try std.testing.expect(args.encrypt_link);
             try std.testing.expectEqualStrings(path, sys.getenv(auth.env_name).?);
             try std.testing.expect((try auth.Secret.fromEnv()).keyed);
         } else {
@@ -176,4 +187,36 @@ test "EXLR8 variant reaches the native request without changing the default" {
         const opened = try cli.request(a, "m", "gemma4", parsed);
         try std.testing.expectEqualStrings(variant, opened.variant.?);
     }
+}
+
+test "--loop-adapter reaches the native request beside --loops" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var u: Usage = .{};
+    var args: Args = .{};
+    try std.testing.expect(try cudaFlag(a, &args, "--loops", "3", &u));
+    try std.testing.expect(try cudaFlag(a, &args, "--loop-adapter", "/m/ckpt_200.safetensors", &u));
+    const request = try cli.request(a, "d", "qwen3_5", args);
+    try std.testing.expectEqual(@as(?u32, 3), request.loops);
+    try std.testing.expectEqualStrings("/m/ckpt_200.safetensors", request.loop_adapter.?);
+}
+
+test "--auto-serve-tuner defaults to off and accepts only off, shadow or canary" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var u: Usage = .{};
+    const plain = try cli.parse(a, &.{"m"}, &u);
+    try std.testing.expectEqual(api.AutoServeMode.off, plain.auto_serve_tuner);
+    var args: Args = .{};
+    try std.testing.expect(try gpuFlag(a, &args, "--auto-serve-tuner", "shadow", &u));
+    try std.testing.expectEqual(api.AutoServeMode.shadow, args.auto_serve_tuner);
+    try std.testing.expect(try gpuFlag(a, &args, "--auto-serve-tuner", "canary", &u));
+    try std.testing.expectEqual(api.AutoServeMode.canary, args.auto_serve_tuner);
+    try std.testing.expectError(error.Usage, gpuFlag(a, &args, "--auto-serve-tuner", "auto", &u));
+
+    var shorthand: Args = .{};
+    try std.testing.expect(try gpuFlag(a, &shorthand, "--autotune-serve", "", &u));
+    try std.testing.expectEqual(api.AutoServeMode.canary, shorthand.auto_serve_tuner);
 }

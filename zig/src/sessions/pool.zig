@@ -64,6 +64,13 @@ pub const Origin = struct {
     pages: u32,
 };
 
+/// A RAM entry whose full pages [0, pages) a slot adopted; gen pins the exact RAM publication.
+pub const Parent = struct {
+    key: [16]u8,
+    pages: u32,
+    gen: u64,
+};
+
 /// One slot's page table: logical page i -> physical page; the device tables follow through the dirty range.
 pub const Slot = struct {
     pool: *Pool,
@@ -82,6 +89,8 @@ pub const Slot = struct {
     dirty_hi: u32 = 0,
     /// the file the leading pages came from (truncation shortens it, release clears it)
     origin: ?Origin = null,
+    /// the RAM entry whose full pages this slot adopted (truncation shortens it, release clears it)
+    parent: ?Parent = null,
 
     pub fn mapped(s: *const Slot) []const u32 {
         return s.pages[0..s.len];
@@ -130,16 +139,19 @@ pub const Slot = struct {
         const w = p.world;
         var before: [max_world]u32 = undefined;
         s.reservedSpan(&before);
+        var extra_over: u32 = 0;
         if (s.quota) |q| if (need > q) {
             // past the reservation: only pages nobody else reserved, residue by residue
             var extra: [max_world]u32 = undefined;
             span(@max(q, s.len), need, w, &extra);
             for (0..w) |r| if (extra[r] > p.free[r].count() -| (p.reserved[r] - before[r])) return error.PoolExhausted;
-            s.over += need - @max(q, s.len);
+            extra_over = need - @max(q, s.len);
         };
         var want: [max_world]u32 = undefined;
         span(s.len, need, w, &want);
-        for (0..w) |r| if (want[r] > p.free[r].count()) return error.PoolExhausted;
+        // this slot's own unmapped quota is free to it; other slots' reservations are not
+        for (0..w) |r| if (want[r] > p.free[r].count() -| (p.reserved[r] - before[r])) return error.PoolExhausted;
+        s.over += extra_over;
         const lo = s.len;
         for (lo..need) |k| {
             const pg = p.takeAt(@intCast(k)) catch unreachable; // counted above
@@ -194,8 +206,9 @@ pub const Slot = struct {
     /// Lets go of the pages past position keep (rows nothing reads again); returns how many.
     pub fn truncate(s: *Slot, keep: u64) Error!u32 {
         const p = s.pool;
-        // positions >= keep get written again: a page holding one no longer equals the origin file's
+        // positions >= keep get written again: a page holding one no longer equals the origin or parent entry's
         if (s.origin) |*o| o.pages = @min(o.pages, @as(u32, @intCast(keep / p.page)));
+        if (s.parent) |*o| o.pages = @min(o.pages, @as(u32, @intCast(keep / p.page)));
         const k = pagesFor(keep, p.page);
         if (k >= s.len) return 0;
         var before: [max_world]u32 = undefined;
@@ -210,6 +223,24 @@ pub const Slot = struct {
         p.addReserved(&after);
         s.mark(k, old);
         return n;
+    }
+
+    /// Detaches all mapped pages without returning unshared ones to free sets when async DMA completion is unknown.
+    pub fn quarantine(s: *Slot) Error!u32 {
+        const p = s.pool;
+        s.origin = null;
+        if (s.len == 0) return 0;
+        var before: [max_world]u32 = undefined;
+        s.reservedSpan(&before);
+        const old = s.len;
+        for (s.pages[0..old]) |pg| try p.retire(pg, 1);
+        s.len = 0;
+        p.unreserve(&before);
+        var after: [max_world]u32 = undefined;
+        s.reservedSpan(&after);
+        p.addReserved(&after);
+        s.mark(0, old);
+        return old;
     }
 
     /// Sets the admission's reservation (null: none).
@@ -228,6 +259,7 @@ pub const Slot = struct {
         s.reserve(null);
         s.over = 0;
         s.origin = null;
+        s.parent = null;
         return s.truncate(0);
     }
 };
@@ -257,6 +289,8 @@ pub const Pool = struct {
     slot_refs: []u16,
     /// pages held by something and by no slot (session entries alone): what parking can free
     entry_only: u32 = 0,
+    /// pages retired out of free sets because async transfer completion could not be established
+    quarantined: u32 = 0,
     slots: std.ArrayList(*Slot) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, layout: Layout, tokens: u64, world: u32, rank: u32) Error!Pool {
@@ -340,6 +374,13 @@ pub const Pool = struct {
         if (p.refs[pg] == 0) return error.DoubleFree;
         p.hold(pg, -1, -@as(i32, slot));
         if (p.refs[pg] == 0) p.free[pg % p.world].give(pg / p.world) catch return error.DoubleFree;
+    }
+
+    /// One holder lets go without returning the page to its free set at zero (quarantined against active DMA).
+    fn retire(p: *Pool, pg: u32, slot: u1) Error!void {
+        if (p.refs[pg] == 0) return error.DoubleFree;
+        p.hold(pg, -1, -@as(i32, slot));
+        if (p.refs[pg] == 0) p.quarantined += 1;
     }
 
     /// One more holder (a session entry or an in-flight job) of each page.
@@ -473,6 +514,34 @@ test "residues, holders, quotas and the device tables" {
     try c.push(try p.takeAt(2));
     try std.testing.expectEqual(@as(u16, 3), p.holders(b.pages[0]));
     try std.testing.expectEqual(@as(u32, 0), c.pages[2] % 2);
+}
+
+test "refused growth leaves overage unchanged and respects another slot's reservation" {
+    const gpa = std.testing.allocator;
+    var p = try Pool.init(gpa, .{ .families = &.{}, .page = 16 }, 32 * 16, 1, 0);
+    defer p.deinit();
+    const bulk = try p.newSlot(32 * 16);
+    const admitted = try p.newSlot(32 * 16);
+    const other = try p.newSlot(32 * 16);
+    try bulk.ensure(22 * 16); // 10 pages free
+    admitted.reserve(8);
+    // Past its quota the extra check passes but the full map does not: overage must stay unchanged.
+    try std.testing.expectError(error.PoolExhausted, admitted.ensure(14 * 16));
+    try std.testing.expectEqual(@as(u32, 0), admitted.len);
+    try std.testing.expectEqual(@as(u32, 0), admitted.over);
+    try std.testing.expectEqual(@as(?u32, 8), admitted.quota);
+    // Another slot's reservation is not available to this slot even inside its own quota.
+    other.reserve(4);
+    try std.testing.expectError(error.PoolExhausted, admitted.ensure(8 * 16));
+    try std.testing.expectEqual(@as(u32, 0), admitted.len);
+    try std.testing.expectEqual(@as(u32, 0), admitted.over);
+    // After the other reservation is gone, the admitted slot maps its quota from the free pages.
+    other.reserve(null);
+    try admitted.ensure(8 * 16);
+    try std.testing.expectEqual(@as(u32, 8), admitted.len);
+    try std.testing.expectEqual(@as(u32, 0), admitted.over);
+    _ = try admitted.releaseAll();
+    _ = try bulk.releaseAll();
 }
 
 test "admission without a capacity still reserves prompt, reply and slack pages" {

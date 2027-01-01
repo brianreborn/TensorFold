@@ -6,18 +6,27 @@ const target = @import("metal_model.zig");
 const dfly = @import("metal_draft.zig");
 const index = @import("metal_index.zig");
 const engram = @import("engram.zig");
+pub const serve_window = @import("serve_window.zig");
+const rows_of = @import("serve_rows.zig");
+const media = @import("serve_media.zig");
+pub const vision = @import("metal_vision.zig");
+pub const vision_config = @import("vision_config.zig");
 pub const snapshot = @import("serve_snapshot.zig");
 pub const snapshot_layout = @import("serve_snapshot_layout.zig");
+pub const cache_slots = @import("cache_slots.zig");
+pub const serve_draft = @import("serve_draft.zig");
 const be = lanes.backend;
 
 pub const key_width = 576; // BF16 words in a latent KV slot: 512 latent + 64 rope
 pub const window: u32 = 512; // the sliding layers' keys
-pub const prompt_rows: u32 = 512; // a prompt chunk's rows
-pub const max_window: u32 = 6; // the pending row and DFly2's five drafts
+pub const prompt_rows = cache_slots.prompt_rows; // Metal.chunk at most
+pub const max_window = cache_slots.max_window;
 pub const draft_stride: u32 = 2560; // a draft row's keys at most: a recalled list (2,048) and its own rows
 
 pub const Options = struct {
     capacity: u32, // slots a stream's caches hold (a multiple of 512)
+    vision: ?vision_config.Limits = null, // null: text only
+    drafts: bool = true, // false (--no-drafts): skip DFly2 weights, frame and scratch
 };
 
 pub const ReleaseHook = struct {
@@ -31,14 +40,22 @@ pub const Cache = struct {
     token_keys: []?mtl.Buffer,
     group_keys: []?mtl.Buffer,
     len: u32 = 0, // slots written and kept
+    base: u32 = 0, // the position in the sliding layers' slot 0 (serve_window.zig)
     hist: std.ArrayList(u32) = .empty, // the token at each kept slot
     held: [max_window]u32 = @splat(0),
     nheld: u32 = 0,
     logits: []u16, // the last pass's last row
     anchor: u32 = 0, // the row of the last pass whose final hidden the drafter reads (with no kept rows given)
+    pictures: ?media.Pictures = null,
     selected: bool = false, // the last pass's sparse layers attended recalled lists
 
+    /// A slot's time, height and width: its own number until the first picture.
+    pub fn position(self: *const Cache, slot: u32) [3]i32 {
+        return if (self.pictures) |*p| p.placed.position(slot) else @splat(@intCast(slot));
+    }
+
     pub fn deinit(self: *Cache, gpa: std.mem.Allocator) void {
+        if (self.pictures) |*p| p.deinit(gpa);
         for (self.kv) |b| b.deinit();
         for (self.token_keys) |b| if (b) |x| x.deinit();
         for (self.group_keys) |b| if (b) |x| x.deinit();
@@ -55,10 +72,12 @@ pub const Metal = struct {
     device: mtl.Device,
     queue: mtl.Queue,
     model: target.Model,
-    draft: dfly.Draft,
+    vision: ?*vision.Vision = null,
+    draft_state: ?serve_draft.State = null,
     frame: target.Frame,
-    dframe: dfly.Frame,
     capacity: u32,
+    /// Rows a prompt chunk takes: EXL3 experts decode once a chunk, so theirs is twice as long.
+    chunk: u32,
     vocab: u32,
     pad: u32,
     mask_token: u32,
@@ -66,6 +85,7 @@ pub const Metal = struct {
     lanes: []target.LayerCache,
     positions: mtl.Buffer,
     writes: mtl.Buffer,
+    slide_writes: mtl.Buffer,
     slide_keys: mtl.Buffer,
     slide_counts: mtl.Buffer,
     sparse_keys: mtl.Buffer,
@@ -76,13 +96,7 @@ pub const Metal = struct {
     scores: mtl.Buffer,
     ix_tokens: []?mtl.Buffer,
     ix_counts: []?mtl.Buffer,
-    d_ids: mtl.Buffer,
-    d_tokens: mtl.Buffer,
-    d_positions: mtl.Buffer,
-    d_writes: mtl.Buffer,
-    d_keys: []mtl.Buffer,
-    d_counts: []mtl.Buffer,
-    d_caches: []target.LayerCache,
+    ahead: ?@import("lookup_rows.zig").Ahead = null,
     caches: std.AutoHashMapUnmanaged(*lanes.Stream, *Cache) = .empty,
     kept: ?*Cache = null, // the last released stream's caches, for a prompt that shares their prefix
     costs: [max_window]lanes.allocate.Cost = undefined,
@@ -93,7 +107,7 @@ pub const Metal = struct {
     follow: ?mtl.ResidencySet.Follow = null,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, options: Options) !*Metal {
-        if (options.capacity < 2048 or options.capacity % 512 != 0 or options.capacity / 4 > 65536) return error.BadHy4Capacity;
+        try cache_slots.check(options.capacity);
         const out = try gpa.create(Metal);
         errdefer gpa.destroy(out);
         const device = try mtl.Device.init();
@@ -109,77 +123,87 @@ pub const Metal = struct {
         out.kept = null;
         out.release_hook = null;
         out.releasing = null;
+        out.draft_state = null;
         out.draft_ms = 0;
         out.follow = null;
+        out.ahead = null;
         out.model = try target.Model.open(gpa, io, device, dir);
         errdefer out.model.deinit();
+        out.vision = if (options.vision) |limits| try vision.Vision.open(gpa, io, device, dir, limits) else null;
+        errdefer if (out.vision) |v| v.deinit();
         const t = out.model.host.config.value.text_config;
         out.vocab = t.vocab_size;
         out.pad = t.engram_pad_id;
         out.mask_token = out.model.host.config.value.dfly_mask_token_id;
-        out.draft = try dfly.Draft.open(gpa, device, &out.model.host);
-        errdefer out.draft.deinit();
-        if (out.draft.width > max_window) return error.Hy4DraftTooWide;
-        out.frame = try target.Frame.init(gpa, device, &out.model, prompt_rows, index.keys_a_row);
+        var opened_draft: ?dfly.Draft = if (options.drafts) try dfly.Draft.open(gpa, device, &out.model.host) else null;
+        errdefer if (opened_draft) |*d| d.deinit();
+        if (out.model.host.bits == 16) try out.model.releaseCheckpoint();
+        if (opened_draft) |*d| if (d.drafts() >= max_window) return error.Hy4DraftTooWide;
+        out.chunk = if (out.model.host.experts == .exl3 or out.model.host.experts == .fitq2) prompt_rows else prompt_rows / 2;
+        out.frame = try target.Frame.init(gpa, device, &out.model, out.chunk, index.keys_a_row);
         errdefer out.frame.deinit();
-        out.dframe = try dfly.Frame.init(gpa, device, &out.model, &out.draft, 1, draft_stride);
-        errdefer out.dframe.deinit();
         const layers = out.model.blocks.len;
         const opts = mtl.ResourceOptions.shared;
         const C = options.capacity;
         out.positions = try device.buffer(prompt_rows * 3 * 4, opts);
+        errdefer out.positions.deinit();
         out.writes = try device.buffer(prompt_rows * 4, opts);
+        errdefer out.writes.deinit();
+        out.slide_writes = try device.buffer(prompt_rows * 4, opts);
+        errdefer out.slide_writes.deinit();
         out.slide_keys = try device.buffer(prompt_rows * window * 4, opts);
+        errdefer out.slide_keys.deinit();
         out.slide_counts = try device.buffer(prompt_rows * 4, opts);
+        errdefer out.slide_counts.deinit();
         out.sparse_keys = try device.buffer(prompt_rows * index.keys_a_row * 4, opts);
+        errdefer out.sparse_keys.deinit();
         out.sparse_counts = try device.buffer(prompt_rows * 4, opts);
+        errdefer out.sparse_counts.deinit();
         out.slide_ranges = try device.buffer(prompt_rows * 8, opts);
+        errdefer out.slide_ranges.deinit();
         out.sparse_ranges = try device.buffer(prompt_rows * 8, opts);
+        errdefer out.sparse_ranges.deinit();
         out.tiles = try device.buffer(C / 32 * 4, opts);
+        errdefer out.tiles.deinit();
         for (out.tiles.slice(u32, C / 32), 0..) |*x, i| x.* = @intCast(32 * i);
-        out.scores = try device.buffer(@as(usize, prompt_rows) * (C / 4) * 4, mtl.ResourceOptions.private);
+        out.scores = try device.buffer(index.Cache.scoreBytes(out.chunk, C), mtl.ResourceOptions.private);
+        errdefer out.scores.deinit();
         out.sliding = try gpa.alloc(bool, layers);
+        errdefer gpa.free(out.sliding);
         out.lanes = try gpa.alloc(target.LayerCache, layers);
+        errdefer gpa.free(out.lanes);
         out.ix_tokens = try gpa.alloc(?mtl.Buffer, layers);
+        errdefer gpa.free(out.ix_tokens);
         out.ix_counts = try gpa.alloc(?mtl.Buffer, layers);
+        errdefer gpa.free(out.ix_counts);
+        var made_ix: usize = 0;
+        errdefer for (out.ix_tokens[0..made_ix], out.ix_counts[0..made_ix]) |tx, cx| {
+            if (tx) |b| b.deinit();
+            if (cx) |b| b.deinit();
+        };
         for (0..layers) |l| {
             const slide = t.layer_types[l] == .sliding_attention;
             out.sliding[l] = slide;
             out.ix_tokens[l] = if (slide) null else try device.buffer(@as(usize, prompt_rows) * index.keys_a_row * 4, opts);
+            errdefer if (out.ix_tokens[l]) |b| b.deinit();
             out.ix_counts[l] = if (slide) null else try device.buffer(prompt_rows * 4, opts);
             out.lanes[l] = .{
                 .rows = .{
                     .positions = .{ .buffer = out.positions },
-                    .write_slots = .{ .buffer = out.writes },
+                    .write_slots = .{ .buffer = if (slide) out.slide_writes else out.writes },
                     .retained = .{ .buffer = if (slide) out.slide_keys else out.sparse_keys },
                     .counts = .{ .buffer = if (slide) out.slide_counts else out.sparse_counts },
                     .cache = .{ .buffer = out.positions }, // bound to a stream's caches before each pass
-                    .capacity = C,
+                    .capacity = if (slide) serve_window.capacity(C) else C,
                     .ranges = .{ .ranges = .{ .buffer = if (slide) out.slide_ranges else out.sparse_ranges }, .tiles = .{ .buffer = out.tiles } },
                 },
                 .key_stride = if (slide) window else index.keys_a_row,
             };
+            made_ix += 1;
         }
-        const w = out.draft.width;
-        out.d_ids = try device.buffer(w * 4, opts);
-        out.d_tokens = try device.buffer(16 * 4, opts);
-        out.d_positions = try device.buffer(w * 3 * 4, opts);
-        out.d_writes = try device.buffer(w * 4, opts);
-        const blocks = out.draft.blocks.len;
-        out.d_keys = try gpa.alloc(mtl.Buffer, blocks);
-        out.d_counts = try gpa.alloc(mtl.Buffer, blocks);
-        out.d_caches = try gpa.alloc(target.LayerCache, blocks);
-        for (out.d_keys, out.d_counts, out.d_caches) |*k, *c, *dc| {
-            k.* = try device.buffer(@as(usize, w) * draft_stride * 4, opts);
-            c.* = try device.buffer(w * 4, opts);
-            dc.* = .{ .rows = .{
-                .positions = .{ .buffer = out.d_positions },
-                .write_slots = .{ .buffer = out.d_writes },
-                .retained = .{ .buffer = k.* },
-                .counts = .{ .buffer = c.* },
-                .cache = .{ .buffer = out.positions },
-                .capacity = C,
-            }, .key_stride = draft_stride };
+        if (opened_draft) |draft| {
+            out.draft_state = try serve_draft.State.finish(gpa, device, &out.model, draft, out.sliding, C, out.positions);
+            opened_draft = null;
         }
         return out;
     }
@@ -195,21 +219,16 @@ pub const Metal = struct {
             c.deinit(self.gpa);
             self.gpa.destroy(c);
         }
-        for (self.d_keys) |b| b.deinit();
-        for (self.d_counts) |b| b.deinit();
+        if (self.draft_state) |*ds| ds.deinit(self.gpa);
         for (self.ix_tokens) |b| if (b) |x| x.deinit();
         for (self.ix_counts) |b| if (b) |x| x.deinit();
-        for ([_]mtl.Buffer{ self.positions, self.writes, self.slide_keys, self.slide_counts, self.sparse_keys, self.sparse_counts, self.slide_ranges, self.sparse_ranges, self.tiles, self.scores, self.d_ids, self.d_tokens, self.d_positions, self.d_writes }) |b| b.deinit();
-        self.gpa.free(self.d_keys);
-        self.gpa.free(self.d_counts);
-        self.gpa.free(self.d_caches);
+        for ([_]mtl.Buffer{ self.positions, self.writes, self.slide_writes, self.slide_keys, self.slide_counts, self.sparse_keys, self.sparse_counts, self.slide_ranges, self.sparse_ranges, self.tiles, self.scores }) |b| b.deinit();
         self.gpa.free(self.ix_tokens);
         self.gpa.free(self.ix_counts);
         self.gpa.free(self.lanes);
         self.gpa.free(self.sliding);
-        self.dframe.deinit();
         self.frame.deinit();
-        self.draft.deinit();
+        if (self.vision) |v| v.deinit();
         self.model.deinit();
         self.queue.deinit();
         self.device.deinit();
@@ -225,7 +244,7 @@ pub const Metal = struct {
     pub fn cacheBytes(self: *const Metal, capacity: u32) u64 {
         var sparse: u64 = 0;
         for (self.sliding) |s| sparse += @intFromBool(!s);
-        return @as(u64, self.sliding.len) * capacity * key_width * 2 + sparse * (index.Cache.tokenBytes(capacity) + index.Cache.groupBytes(capacity));
+        return serve_window.slotsHeld(sparse, self.sliding.len, capacity) * key_width * 2 + sparse * (index.Cache.tokenBytes(serve_window.capacity(capacity)) + index.Cache.groupBytes(capacity));
     }
 
     pub fn newCache(self: *Metal) !*Cache {
@@ -248,9 +267,9 @@ pub const Metal = struct {
             if (y) |v| v.deinit();
         };
         for (0..layers) |l| {
-            kv[l] = try self.device.buffer(@as(usize, self.capacity) * key_width * 2, opts);
+            kv[l] = try self.device.buffer(serve_window.bytes(self, l), opts);
             if (!self.sliding[l]) {
-                tk[l] = try self.device.buffer(index.Cache.tokenBytes(self.capacity), opts);
+                tk[l] = try self.device.buffer(index.Cache.tokenBytes(serve_window.capacity(self.capacity)), opts);
                 gk[l] = try self.device.buffer(index.Cache.groupBytes(self.capacity), opts);
             }
             made += 1;
@@ -261,10 +280,9 @@ pub const Metal = struct {
         defer pool.pop();
         const cb = self.queue.commandBuffer();
         const blit = cb.blit();
-        for (0..layers) |l| {
-            blit.fill(kv[l], 0, @as(usize, self.capacity) * key_width * 2, 0);
-            if (tk[l]) |b| blit.fill(b, 0, index.Cache.tokenBytes(self.capacity), 0);
-            if (gk[l]) |b| blit.fill(b, 0, index.Cache.groupBytes(self.capacity), 0);
+        for (kv, tk, gk) |k, t, x| {
+            blit.fill(k, 0, k.length(), 0);
+            for ([_]?mtl.Buffer{ t, x }) |o| if (o) |b| blit.fill(b, 0, b.length(), 0);
         }
         blit.end();
         cb.commit();
@@ -283,6 +301,9 @@ pub const Metal = struct {
             lane.rows.cache = .{ .buffer = c.kv[l] };
             lane.index = if (self.sliding[l]) null else .{
                 .token_keys = .{ .buffer = c.token_keys[l].? },
+                .token_slots = .{ .buffer = self.slide_writes },
+                .token_base = c.base,
+                .token_capacity = serve_window.capacity(self.capacity),
                 .group_keys = .{ .buffer = c.group_keys[l].? },
                 .capacity = self.capacity,
                 .scores = .{ .buffer = self.scores },
@@ -291,70 +312,40 @@ pub const Metal = struct {
                 .counts = .{ .buffer = self.ix_counts[l].? },
             };
         }
-        for (self.d_caches, self.draft.blocks) |*dc, block| dc.rows.cache = .{ .buffer = c.kv[block.target_kv] };
-    }
-
-    /// Engram windows and ids for `tokens` at slots start.. (the cache's history holds the tokens before start).
-    fn stage(self: *Metal, c: *const Cache, start: u32, tokens: []const u32) !void {
-        const n = tokens.len;
-        var windows: [prompt_rows][engram.order]u32 = undefined;
-        var media: [prompt_rows]u32 = @splat(0);
-        for (tokens, 0..) |tk, r| {
-            const pos = start + @as(u32, @intCast(r));
-            windows[r][0] = tk;
-            for (1..engram.order) |lag| {
-                windows[r][lag] = if (lag <= r) tokens[r - lag] else if (lag <= pos) c.hist.items[pos - lag] else self.pad;
-            }
-        }
-        try self.frame.stage(&self.model, tokens, windows[0..n], media[0..n]);
-    }
-
-    /// Positions, write slots and the key lists and ranges of `n` rows at start.., and the indexer's rows.
-    fn layout(self: *Metal, start: u32, n: u32) !void {
-        const pos3 = self.positions.slice(i32, prompt_rows * 3);
-        const wr = self.writes.slice(i32, prompt_rows);
-        const last_end = start + n;
-        try self.frame.index.stage(start, n);
-        const lists = self.frame.index.selects();
-        const sparse_stride: u32 = if (lists) index.keys_a_row else ((last_end + window - 1) / window) * window;
-        const sk = self.slide_keys.slice(u32, prompt_rows * window);
-        const sc = self.slide_counts.slice(u32, prompt_rows);
-        const pk = self.sparse_keys.slice(u32, prompt_rows * index.keys_a_row);
-        const pc = self.sparse_counts.slice(u32, prompt_rows);
-        for (0..n) |r| {
-            const pos = start + @as(u32, @intCast(r));
-            const end = pos + 1;
-            pos3[r * 3 ..][0..3].* = @splat(@intCast(pos));
-            wr[r] = @intCast(pos);
-            const count = @min(end, window);
-            for (0..count) |j| sk[r * window + j] = end - count + @as(u32, @intCast(j));
-            sc[r] = count;
-            if (!lists) {
-                for (0..end) |j| pk[r * sparse_stride + j] = @intCast(j);
-                pc[r] = end;
-            }
-            self.slide_ranges.slice([2]u32, prompt_rows)[r] = .{ end - count, end };
-            self.sparse_ranges.slice([2]u32, prompt_rows)[r] = .{ 0, end };
-        }
-        for (self.lanes, self.sliding) |*lane, slide| {
-            lane.key_stride = if (slide) window else sparse_stride;
-            lane.rows.live_keys = if (slide) @min(last_end, window) else if (lists) index.keys_a_row else last_end;
-        }
+        if (self.draft_state) |*ds| ds.bind(c);
     }
 
     /// One target pass over `tokens` at the cache's end: every row's logits when `all`, else the last row's.
     pub fn pass(self: *Metal, c: *Cache, tokens: []const u32, all: bool) !void {
+        return self.passBefore(c, tokens, all, &.{});
+    }
+
+    /// `pass`, with the tokens the next one takes: their lookup rows are read while the GPU works.
+    pub fn passBefore(self: *Metal, c: *Cache, tokens: []const u32, all: bool, next: []const u32) !void {
         const n: u32 = @intCast(tokens.len);
-        if (n == 0 or n > prompt_rows) return error.BadHy4Pass;
+        if (n == 0 or n > self.chunk) return error.BadHy4Pass;
         const start = c.len;
         if (start + n > self.capacity) return error.Hy4ContextFull;
+        try rows_of.stage(self, c, start, tokens);
+        try serve_window.makeRoom(self, c, n);
         self.bind(c);
-        try self.stage(c, start, tokens);
-        try self.layout(start, n);
+        try rows_of.layout(self, c, start, n);
         self.frame.last_logits = !all and n > 1;
         defer self.frame.last_logits = false;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        defer self.frame.embedded = false;
+        if (c.pictures) |*p| if (p.placed.touches(start, n)) {
+            const first = self.queue.commandBuffer();
+            const embed = first.compute(.concurrent);
+            try self.model.embedRows(embed, self.frame.ids, self.frame.streams[0], n * @import("ihc.zig").streams);
+            embed.end();
+            first.commit();
+            first.wait();
+            if (first.failure() != null) return error.Hy4GpuFailed;
+            try media.splice(self, p, start, n);
+            self.frame.embedded = true;
+        };
         const cb = self.queue.commandBuffer();
         const e = cb.compute(.concurrent);
         _ = self.model.encode(e, &self.frame, self.lanes) catch |err| {
@@ -363,6 +354,7 @@ pub const Metal = struct {
         };
         e.end();
         cb.commit();
+        rows_of.prepare(self, c, start, tokens, next);
         cb.wait();
         if (cb.failure()) |why| {
             std.log.err("hy4: target pass failed: {s}", .{why});
@@ -380,15 +372,24 @@ pub const Metal = struct {
         return self.frame.logits.buffer.slice(u16, (r + 1) * self.vocab)[r * self.vocab ..][0..self.vocab];
     }
 
+    pub fn draftCount(self: *const Metal) u32 {
+        return if (self.draft_state) |*ds| ds.drafts() else 0;
+    }
+
+    pub fn draftWidth(self: *const Metal) u32 {
+        return if (self.draft_state) |*ds| ds.draft.width else 0;
+    }
+
     pub fn facts(self: *const Metal) lanes.Model {
+        const drafted = self.draft_state != null;
         return .{
-            .exact_width = max_window,
-            .mtp = true,
-            .speculate = true,
+            .exact_width = if (drafted) max_window else 1,
+            .mtp = drafted,
+            .speculate = drafted,
             .speculate_early = false,
-            .drafts = self.draft.width - 1,
-            .window_costs = &self.costs,
-            .mtp_step_ms = self.draft_ms,
+            .drafts = self.draftCount(),
+            .window_costs = if (drafted) &self.costs else self.costs[0..1],
+            .mtp_step_ms = if (drafted) self.draft_ms else 0,
             .max_streams = 1,
             .streams_exact = true,
         };
@@ -418,8 +419,9 @@ pub const Metal = struct {
         var ids: [prompt_rows]u32 = undefined;
         for (&ids, 0..) |*x, i| x.* = @intCast(1000 + i * 37 % 20000);
         ids[0] = 120000;
-        try self.pass(c, ids[0..prompt_rows], false);
-        for (1..max_window + 1) |width| {
+        try self.pass(c, ids[0..self.chunk], false);
+        const widths: usize = if (self.draft_state != null) max_window else 1;
+        for (1..widths + 1) |width| {
             var times: [3]f64 = undefined;
             for (&times) |*tm| {
                 const t0 = mtl.clock.seconds();
@@ -431,16 +433,22 @@ pub const Metal = struct {
             std.mem.sort(f64, &times, {}, std.sort.asc(f64));
             self.costs[width - 1] = .{ .width = @intCast(width), .ms = 1000 * times[1] };
         }
-        try self.runDraft(c, c.anchor, ids[1], 3); // the first draft compiles its pipelines
-        const t0 = mtl.clock.seconds();
-        try self.runDraft(c, c.anchor, ids[1], 3);
-        self.draft_ms = 1000 * (mtl.clock.seconds() - t0) / 3;
+        if (self.draft_state != null) {
+            try self.runDraft(c, c.anchor, ids[1], 3); // the first draft compiles its pipelines
+            const t0 = mtl.clock.seconds();
+            try self.runDraft(c, c.anchor, ids[1], 3);
+            self.draft_ms = 1000 * (mtl.clock.seconds() - t0) / 3;
+        }
         // every page of the caches touched once, then kept for the first stream
         c.len = 0;
         c.hist.items.len = 0;
         c.nheld = 0;
         self.kept = c;
-        std.log.info("hy4: window ms by width {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1}, draft {d:.2} ms a token", .{ self.costs[0].ms, self.costs[1].ms, self.costs[2].ms, self.costs[3].ms, self.costs[4].ms, self.costs[5].ms, self.draft_ms });
+        if (self.draft_state != null) {
+            std.log.info("hy4: window ms by width {d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1}, draft {d:.2} ms a token", .{ self.costs[0].ms, self.costs[1].ms, self.costs[2].ms, self.costs[3].ms, self.costs[4].ms, self.costs[5].ms, self.draft_ms });
+        } else {
+            std.log.info("hy4: no-drafts window ms {d:.1}", .{self.costs[0].ms});
+        }
     }
 
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) !void {
@@ -482,7 +490,7 @@ pub const Metal = struct {
     fn firstRowFn(ptr: *anyopaque, s: *lanes.Stream) !lanes.LogprobRow {
         const self = cast(ptr);
         const l = (try self.cacheOf(s)).logits;
-        return row(l, @intCast(argmax(l)), s.logprobs orelse 0);
+        return row(l, @intCast(@import("greedy_key.zig").argmax(l)), s.logprobs orelse 0);
     }
 
     /// The window's pending token and drafts in one pass, every row drawn; `keep` rolls the rest back.
@@ -576,13 +584,5 @@ pub const Metal = struct {
         }
     }
 };
-
-fn argmax(l: []const u16) usize {
-    var best: usize = 0;
-    for (l, 0..) |w, i| if (@as(f32, @bitCast(@as(u32, w) << 16)) > @as(f32, @bitCast(@as(u32, l[best]) << 16))) {
-        best = i;
-    };
-    return best;
-}
 
 const row = lanes.logprob.bf16Row;

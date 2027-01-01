@@ -6,22 +6,32 @@ const Stream = lanes.Stream;
 /// A prompt step: begun on the first call, a piece of the step's rows while more are left, else `finish` on the rest.
 pub fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
     const x: *ln.Lanes = @ptrCast(@alignCast(ptr));
+    if (s.prompt_logprobs != null and x.state(s) == null) return whole(x, s);
     const st = x.state(s) orelse try begin(x, s);
     // a failed step frees the slot here: the target abandons the prompt, the lane goes back to the free list
     errdefer ln.Lanes.release(x, s);
     if (s.isCancelled()) return error.Cancelled;
     const ids = s.prompt();
-    const rows: u64 = @max(1, if (max_rows > 0) max_rows else x.opts.step_rows);
-    try x.settle();
+    const step = if (x.streams.count() <= 1 and x.opts.solo_step_rows > x.opts.step_rows) x.opts.solo_step_rows else x.opts.step_rows;
+    const rows: u64 = @max(1, if (max_rows > 0) max_rows else step);
     const end = spanEnd(s, st.len + rows);
     if (ids.len > end) {
+        try x.settle();
         try x.target.piece(st.slot, ids, st.len, end, false);
         st.len = end;
         s.fill_at.store(@intCast(st.len), .monotonic);
         return false;
     }
-    try x.finished(st, ids, try x.target.finish(st.slot, ids, s.sampling, ids.len));
+    const b = x.backend();
+    try b.vtable.finish.?(b.ptr, s);
     s.fill_at.store(@intCast(ids.len), .monotonic);
+    return true;
+}
+
+/// A prompt that asks for its rows runs whole, as without steps: the target scores them over a whole prompt only.
+fn whole(x: *ln.Lanes, s: *Stream) !bool {
+    try ln.Lanes.prefill(x, s);
+    s.fill_at.store(@intCast(s.prompt().len), .monotonic);
     return true;
 }
 

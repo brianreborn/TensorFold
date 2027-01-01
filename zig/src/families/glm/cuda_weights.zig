@@ -18,10 +18,11 @@ pub const formats = @import("cuda_formats.zig");
 const projection = @import("cuda_proj.zig");
 const mul1 = @import("cuda_mul1_load.zig");
 const glue = @import("cuda_glue.zig");
+const tfq6 = @import("cuda_tfq6.zig");
 const Tensor = core.checkpoint.Tensor;
-/// Tensor names' prefix: GLM-5.3-Flash's text model in its multimodal checkpoint, or full GLM-5.3's.
+/// Tensor names' prefix: a text model in its multimodal checkpoint (GLM-5.3-Flash, GLM-5.4), or full GLM-5.3's.
 pub fn prefixOf(c: *const cfg.Config) []const u8 {
-    return if (c.dsa) "model." else "model.language_model.";
+    return if (c.dsa and c.loop.body == 0) "model." else "model.language_model.";
 }
 /// A hyper-connection site: fn bf16 [s (s + 2)][s d], base and scale widened to fp32.
 pub const Hc = struct { fn_w: u64, base: u64, scale: u64 };
@@ -31,6 +32,9 @@ pub const none: Hc = .{ .fn_w = 0, .base = 0, .scale = 0 };
 pub const Mixer = union(cfg.Kind) { kda: kda_block.Layer, mla: dsa_block.Layer };
 pub const Ffn = union(enum) { dense: mlp.Layer, moe: moe.Layer };
 pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: glue.Norm, post_norm: glue.Norm, mixer: Mixer, ffn: Ffn };
+
+/// How much of the checkpoint's MTP head weights.load brings onto the device.
+pub const MtpLoad = enum { none, draft_only, full };
 
 /// The MTP head (weights.MTPW): norms, eh_proj, a DSA + MoE layer (NVFP4 experts), shared_head.norm, draft head.
 pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
@@ -49,6 +53,8 @@ pub const Weights = struct {
     norm: glue.Norm = .{ .bf16 = 0 },
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
     mtp: ?Mtp = null,
+    draft_head: ?@import("cuda_tfq3.zig").DraftHead = null, // standalone draft head when MTP layer is skipped
+    loop_gates: [2]u64 = @splat(0), // GLM-5.4: each loop cycle's gate, [hidden weights | bias] bf16 (cuda_loop)
     rope_inv: u64 = 0, // full GLM-5.3's roped dims' fp32 frequencies, every layer's (cuda_dsa_load)
     tfq3: ?*@import("cuda_tfq3.zig").Store = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
@@ -64,6 +70,11 @@ pub const Weights = struct {
         w.* = undefined;
     }
 
+    /// The draft vocabulary projection (MTP's draft head or the standalone head loaded for an external drafter).
+    pub fn draftHead(w: *const Weights) ?@import("cuda_tfq3.zig").DraftHead {
+        return w.draft_head orelse if (w.mtp) |m| m.draft else null;
+    }
+
     /// The upload named `name` (the Python family's attribute path), or null.
     pub fn find(w: *const Weights, name: []const u8) ?Named {
         for (w.named.items) |n| if (std.mem.eql(u8, n.name, name)) return n;
@@ -72,6 +83,8 @@ pub const Weights = struct {
 };
 /// Host bf16 from fp32: round to nearest even (torch's float -> bfloat16), NaN kept quiet.
 const toBf16 = core.bf16_round.bits;
+// formatOne's refusal; a test reads it, as the test runner fails a run that logs an error
+const refused = if (@import("builtin").is_test) @import("cuda_dsa_mxfp8_test.zig").refused else std.log.err;
 
 /// A float32 narrowed to bf16 by the loader, or null when bf16 does not hold it exactly (NaN stays NaN).
 fn narrow(v: f32) ?u16 {
@@ -95,8 +108,10 @@ const Loader = struct {
     name_buf: [192]u8 = undefined,
     last: []const u8 = "", // the tensor `get` read last, named when its values are refused
     staging: @import("cuda_load_pack.zig").Staging = .{}, // the packed experts' mapped pinned memory, piece to piece
+    fitq: ?*@import("cuda_fitq_load.zig").Pack = null, // a FITQ 2.0 folder's records
     recipes: ?*const core.modelopt.Recipes = null, // MIXED_PRECISION's table; null: the tensors decide (NVFP4)
     prefix: []const u8 = "model.language_model.", // prefixOf the config
+    tfq6: ?tfq6.Source = null, // routed experts in TFQ v6 shards beside the safetensors
 
     pub fn get(L: *Loader, comptime fmt: []const u8, args: anytype) !Tensor {
         L.last = try std.fmt.bufPrint(&L.name_buf, "{s}" ++ fmt, .{L.prefix} ++ args);
@@ -132,7 +147,7 @@ const Loader = struct {
     pub fn formatOne(L: *Loader, ck: *core.Checkpoint, module: []const u8, wants: []const formats.Format) !formats.Format {
         var buf: [224]u8 = undefined;
         const w = try ck.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{module}));
-        const scale_name = try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{module});
+        const scale_name = try formats.mxfp8.releaseScale(&buf, ck, module) orelse try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{module});
         const s: ?Tensor = if (ck.has(scale_name)) try ck.get(scale_name) else null;
         const bases_name = try std.fmt.bufPrint(&buf, "{s}.weight_scale.csf0_bases", .{module});
         const bases: ?Tensor = if (ck.has(bases_name)) try ck.get(bases_name) else null;
@@ -143,7 +158,7 @@ const Loader = struct {
             .csf = ck.has(try std.fmt.bufPrint(&buf, "{s}.weight_scale.csf32_bases", .{module})),
             .csf0 = if (bases) |*b| .{ .bases = formats.metaOf(b), .offsets = formats.metaOf(&offsets.?) } else null,
         };
-        const declared = L.declaredAs(module);
+        const declared: formats.Declared = if (try formats.mxfp8.releaseScale(&buf, ck, module) != null) .release else L.declaredAs(module);
         const got = formats.of(declared, stored);
         if (got) |f| {
             for (wants) |want| if (f == want) return f;
@@ -151,8 +166,8 @@ const Loader = struct {
         var why: [320]u8 = undefined;
         const said = formats.describe(&why, module, declared, stored);
         if (got) |_| {
-            std.log.err("{s}; this loader reads it as {any}", .{ said, wants });
-        } else |e| std.log.err("{s} ({t}); this loader reads it as {any}", .{ said, e, wants });
+            refused("{s}; this loader reads it as {any}", .{ said, wants });
+        } else |e| refused("{s} ({t}); this loader reads it as {any}", .{ said, e, wants });
         return error.UnreadableFormat;
     }
 
@@ -257,11 +272,7 @@ const Loader = struct {
     /// weights.load's mlp for a dense layer: gate and up by the rank's rows, down by its columns, as mlp.held says.
     fn dense(L: *Loader, i: u32) !mlp.Layer {
         const c = &L.w.config;
-        if (c.exl3_mul1) {
-            const gu = try mul1.pair(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, c.dense_inter);
-            const down = try mul1.single(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden);
-            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = c.dense_inter, .dims = c.hidden, .limit = c.swiglu_limit };
-        }
+        if (c.exl3_mul1) return mul1.dense(L, i);
         const s = L.w.share.dense;
         const d = c.hidden;
         const kind = mlp.held(c.exl3, (try L.get("layers.{d}.mlp.gate_proj.weight", .{i})).dtype);
@@ -361,7 +372,13 @@ const Loader = struct {
         const c = &L.w.config;
         const d: usize = c.hidden;
         const cut = try L.w.share.moeAt(c, i);
-        const ni = cut.len();
+        const ni = if (c.fitq) L.w.share.moeMost(c) else cut.len(); // FITQ: each expert's own cut, in rows of the widest
+        try @import("cuda_moe_headers.zig").check(
+            try L.get("layers.{d}.mlp.gate.weight", .{i}),
+            try L.get("layers.{d}.mlp.gate.e_score_correction_bias", .{i}),
+            c.experts,
+            c.hidden,
+        );
         try L.whole(try L.get("layers.{d}.mlp.gate.weight", .{i}), .bf16);
         const router = try L.put("layers.{d}.moe.router", .{i});
         try L.whole(try L.get("layers.{d}.mlp.gate.e_score_correction_bias", .{i}), .f32);
@@ -371,17 +388,20 @@ const Loader = struct {
         var x3: ?exl3.Experts = null;
         if (c.exl3) { // the MTP layer's experts too
             x3 = if (c.exl3_mul1) try exl3.loadAs(L, i, count, d, c.moe_inter, cut, c.dsa, .mul1) else try exl3.load(L, i, count, d, c.moe_inter, cut, c.dsa);
-        } else routed = try L.nvfp4Experts(i);
+        }
+        const x6 = try tfq6.load(L, i, cut);
+        if (x3 == null and x6 == null) routed = try L.nvfp4Experts(i);
         const sh = L.w.share.shared;
-        const sw: []const formats.Format = if (i == c.layers) &.{ .bf16, .fp8_pb, .mxfp8 } else &.{ .bf16, .fp8_pb }; // MTP's MXFP8
+        const sw: []const formats.Format = &.{ .bf16, .fp8_pb, .mxfp8 };
         const gu_parts = [_]formats.Part{ .{ .rel = "mlp.shared_experts.gate_proj", .rows = .{ sh.lo, sh.hi } }, .{ .rel = "mlp.shared_experts.up_proj", .rows = .{ sh.lo, sh.hi } } };
-        const gu = if (c.exl3_mul1) try mul1.pair(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, c.shared_inter) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
-        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.single(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
+        const gu = if (c.exl3_mul1) try mul1.pairCut(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, sh) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
+        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d, sh, .{ .lo = 0, .hi = d }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
         return .{
             .router = router,
             .bias = bias,
             .routed = routed,
             .exl3 = x3,
+            .tfq6 = x6,
             .count = count,
             .shared_gu = gu,
             .shared_down = sd,
@@ -422,10 +442,7 @@ const Loader = struct {
             try up.upload(0, std.mem.sliceAsBytes(words[0 .. count * up_len]));
             try down.upload(0, std.mem.sliceAsBytes(words[count * up_len ..]));
         } else {
-            const threads = packing.packers(@import("cuda_ranks.zig").environment("TF_GLM_LOAD_PACK")) catch |err| {
-                std.log.err("TF_GLM_LOAD_PACK: 1 to {d} packer threads", .{packing.max_packers});
-                return err;
-            };
+            const threads = try packing.setting();
             const pending = try L.gpa.alloc([3]formats.Pending, count); // read here: the checkpoint marks what is read
             defer L.gpa.free(pending);
             for (pending, 0..) |*p, e| inline for (.{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, m| {
@@ -462,11 +479,11 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
     return if (r.mixed) r else null;
 }
 
-/// weights.load without the MTP head: embedding, layers, final norm, the rank's head rows (bf16, MXFP8); `pack_dense`.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool) !Weights {
-    if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp);
-    if (c.exl3_mul1 and share.world != 1) return error.Mul1NeedsSingleRank;
-    if (c.exl3_mul1 and with_mtp and c.mtp > 0) return error.Mul1MtpNotLoaded;
+/// weights.load: embedding, layers, final norm, head rows (bf16, MXFP8), and optional MTP head (`mtp_load`).
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
+    if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
+    if (c.exl3_mul1 and !c.fitq and share.world != 1) return error.Mul1NeedsSingleRank;
+    if (c.exl3_mul1 and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
     errdefer w.deinit();
     const prefix = prefixOf(&c);
@@ -478,9 +495,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     var L: Loader = .{ .gpa = gpa, .d = d, .stream = stream, .pack_dense = tools.pack_dense, .tools = tools, .w = &w, .ck = &ck, .prefix = prefix };
     defer L.host.deinit(gpa);
     defer L.staging.deinit();
+    var pack = if (c.fitq) try @import("cuda_fitq_load.zig").Pack.open(gpa, io, dir) else null;
+    defer if (pack) |*p| p.close();
+    if (pack) |*p| L.fitq = p;
     var recipes = try formats.readRecipes(gpa, io, dir);
     defer if (recipes) |*r| r.deinit();
     if (recipes) |*r| L.recipes = recipeTable(r);
+    try @import("cuda_dsa_load.zig").preflightColumns(&L, layers);
+    if (tfq6.has(gpa, io, dir, &c)) L.tfq6 = .{ .io = io, .dir = dir };
     w.layers = try gpa.alloc(Layer, layers.len);
     try @import("cuda_load_ahead.zig").layers(&L, prefix, layers, w.layers);
     const embedding = try L.get("embed_tokens.weight", .{});
@@ -488,15 +510,20 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     try L.whole(embedding, .bf16);
     w.embed = try L.put("embed", .{});
     w.norm = try L.norm("norm.weight", .{}, "norm");
+    try @import("cuda_loop.zig").loadGates(&L, io, dir);
     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
     if (c.exl3_mul1) {
         L.ck = &head_ck;
         L.prefix = "";
-        w.head = .{ .exl3 = try mul1.single(&L, "lm_head", .{}, c.hidden, c.vocab) };
+        w.head = .{ .exl3 = try mul1.cut(&L, "lm_head", .{}, c.hidden, c.vocab, .{ .lo = 0, .hi = c.hidden }, share.vocab) };
         L.ck = &ck;
         L.prefix = prefix;
     } else w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
-    if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+    switch (mtp_load) {
+        .none => {},
+        .draft_only => w.draft_head = try @import("cuda_mtp_load.zig").draft(&L, &head_ck),
+        .full => w.mtp = if (c.mtp > 0) try @import("cuda_mtp_load.zig").load(&L, &head_ck) else null,
+    }
     return w;
 }
 
@@ -528,15 +555,23 @@ test "GLM embedding: loader requires the configured vocabulary by hidden size" {
 }
 
 test {
+    _ = @import("cuda_pruned_test.zig");
     _ = @import("cuda_mul1_checkpoint_test.zig");
     _ = @import("cuda_formats.zig");
     _ = @import("cuda_proj.zig");
     _ = @import("cuda_fp8pb.zig");
     _ = @import("cuda_mxfp8.zig");
+    try @import("cuda_dsa_mxfp8_test.zig").releaseNames(Loader);
+    _ = @import("cuda_tfq6.zig");
+    _ = @import("cuda_oproj.zig");
     _ = @import("cuda_dfloat11.zig");
     _ = @import("cuda_load_ahead.zig");
     _ = @import("cuda_load_pack.zig");
     _ = @import("cuda_mlp.zig");
+}
+
+test "GLM pruned: malformed router headers refuse in the real MoE loader before any upload" {
+    try @import("cuda_pruned_test.zig").loaderRefusals(Loader);
 }
 
 test "an empty mixed recipe table cannot make an undeclared NVFP4 projection look declared" {

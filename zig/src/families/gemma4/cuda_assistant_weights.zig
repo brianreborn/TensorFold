@@ -2,7 +2,7 @@
 const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
-const cfg = @import("cuda_config.zig");
+const cfg = @import("config_base.zig").WithWidths(@import("cuda_widths.zig"));
 const kern = @import("cuda_kernels.zig");
 
 const Affine4 = cuda.qlinear.Affine4;
@@ -103,7 +103,7 @@ fn rope(o: std.json.ObjectMap, kind: []const u8, kind_type: []const u8, theta: f
 pub fn isAssistant(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
     defer gpa.free(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer parsed.deinit();
@@ -136,9 +136,7 @@ fn quantizeGroup(x: []const u16, words: []u32, scale: *u16, bias: *u16) void {
     }
 }
 
-fn bf(v: u16) f32 {
-    return @bitCast(@as(u32, v) << 16);
-}
+const bf = @import("bf16_round").value;
 
 /// Round to nearest even, as MLX casts.
 const toBf = core.bf16_round.bits;

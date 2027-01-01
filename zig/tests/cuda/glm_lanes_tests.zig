@@ -8,11 +8,12 @@ const Gpu = check.Gpu;
 
 /// A communicator of `world` ranks: rank 0 writes its unique id to `id_path` as hex, the others read it there.
 pub fn openComm(gpu: Gpu, lib: *const cuda.nccl.Library, rank: c_int, world: c_int, id_path: []const u8) !cuda.nccl.Comm {
+    if (id_path.len == 0 and (world != 1 or rank != 0)) return error.FileNotFound;
     var id: cuda.nccl.UniqueId = undefined;
     if (rank == 0) {
         try lib.check(lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId");
         const hex = std.fmt.bytesToHex(id.internal, .lower);
-        try std.Io.Dir.cwd().writeFile(gpu.io, .{ .sub_path = id_path, .data = &hex });
+        if (world != 1 or id_path.len != 0) try std.Io.Dir.cwd().writeFile(gpu.io, .{ .sub_path = id_path, .data = &hex });
     } else {
         var hex: [256]u8 = undefined;
         const got = try std.Io.Dir.cwd().readFile(gpu.io, id_path, &hex);
@@ -22,6 +23,54 @@ pub fn openComm(gpu: Gpu, lib: *const cuda.nccl.Library, rank: c_int, world: c_i
     var comm: cuda.nccl.Comm = null;
     try lib.check(lib.api.ncclCommInitRank(&comm, world, id, rank), "ncclCommInitRank");
     return comm;
+}
+
+test "GLM shared starts setup: one rank needs no rendezvous filename" {
+    const Calls = struct {
+        var unique: usize = 0;
+        var initialized: usize = 0;
+        fn get(id: *cuda.nccl.UniqueId) callconv(.c) cuda.nccl.Result {
+            unique += 1;
+            id.internal = @splat(0xA5);
+            return 0;
+        }
+        fn init(out: *cuda.nccl.Comm, world: c_int, id: cuda.nccl.UniqueId, rank: c_int) callconv(.c) cuda.nccl.Result {
+            if (world < 1 or world > 2 or rank < 0 or rank >= world or
+                !std.mem.allEqual(u8, &id.internal, 0xA5)) return 1;
+            initialized += 1;
+            out.* = @ptrFromInt(0x1234);
+            return 0;
+        }
+    };
+    Calls.unique = 0;
+    Calls.initialized = 0;
+    var lib: cuda.nccl.Library = undefined;
+    lib.api.ncclGetUniqueId = Calls.get;
+    lib.api.ncclCommInitRank = Calls.init;
+    const gpu: Gpu = .{ .d = undefined, .ctx = undefined, .gpa = std.testing.allocator, .io = std.testing.io };
+    const comm = try openComm(gpu, &lib, 0, 1, "");
+    try std.testing.expect(comm == @as(cuda.nccl.Comm, @ptrFromInt(0x1234)));
+    try std.testing.expectEqual(@as(usize, 1), Calls.unique);
+    try std.testing.expectEqual(@as(usize, 1), Calls.initialized);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/id", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    for ([_]c_int{ 1, 2 }) |world| {
+        _ = try openComm(gpu, &lib, 0, world, path);
+        var hex: [256]u8 = undefined;
+        const got = try tmp.dir.readFile(std.testing.io, "id", &hex);
+        try std.testing.expectEqual(@as(usize, 256), got.len);
+        for (0..128) |i| try std.testing.expectEqualStrings("a5", hex[i * 2 ..][0..2]);
+    }
+    _ = try openComm(gpu, &lib, 1, 2, path);
+    try std.testing.expectEqual(@as(usize, 3), Calls.unique);
+    try std.testing.expectEqual(@as(usize, 4), Calls.initialized);
+    try std.testing.expectError(error.FileNotFound, openComm(gpu, &lib, 0, 2, ""));
+    try std.testing.expectEqual(@as(usize, 3), Calls.unique);
+    try std.testing.expectError(error.FileNotFound, openComm(gpu, &lib, 1, 2, ""));
+    try std.testing.expectEqual(@as(usize, 3), Calls.unique);
+    try std.testing.expectEqual(@as(usize, 4), Calls.initialized);
 }
 
 const DcKind = struct { kind: []const u8, prompt: []const i32, want: []const i32 };
@@ -45,7 +94,8 @@ pub fn coverCheck(gpu: Gpu, checkpoint: []const u8, dc_path: []const u8, rank: c
     glm.ranks.toolPieces(&set, &glm.ranks.environment); // TF_GLM_WORLD's rule, as before
     const e = try glm.engine.Engine.init(gpu.gpa, gpu.io, gpu.d, gpu.ctx, checkpoint, &lib, comm, @intCast(rank), @intCast(world), .{ .capacity = dc.capacity, .mtp = true, .settings = set });
     defer e.deinit();
-    try e.prepareSnapshots(2 * e.stateBytes(4096));
+    // room for the kept states: resuming from one copies the later ones out, into new room before the old is free
+    try e.prepareSnapshots(3 * e.stateBytes(4096));
     var link = try glm.follow.Link.init(gpu.gpa, gpu.d, &lib, comm, e.stream, dc.capacity);
     defer link.deinit();
     if (rank != 0) {
@@ -79,12 +129,12 @@ pub fn coverCheck(gpu: Gpu, checkpoint: []const u8, dc_path: []const u8, rank: c
         // a thin model's sampled pass does not repeat W, so nothing is there to copy: its count is only reported
         if (keyed and set.layers > 0) check.pass("copy drafts, sampled, thin model: the proposer judged {d} copied rows ({d} kept)", .{ drafted.judged, drafted.copied }) else try c.expect(drafted.judged > 0, "copy drafts{s}: the proposer judged {d} copied rows ({d} kept)", .{ if (keyed) ", sampled" else "", drafted.judged, drafted.copied });
     }
-    // cancels in the prompt pass (P + W[0..256] + P is three 2,048-row chunks: asks 0, 1, 2 before them, 3 after)
+    // cancels in a prompt pass of three chunks: at ask 0 before it opens, else before a chunk, which asks once more
     for ([_]u32{ 0, 1, 3 }) |at| {
         var cut: Cut = .{ .at = at };
         const r = c.run(.{ .prompt = copy_prompt, .max_new = 256, .cancel = &cut });
         try c.expect(if (r) |_| false else |err| err == error.Cancelled, "a cancel at ask {d} of the prompt pass ended it with error.Cancelled", .{at});
-        try c.expect(cut.asked == at + 1, "the cancel was heard at ask {d} ({d} asks)", .{ at, cut.asked });
+        try c.expect(cut.asked == if (at == 0) 1 else at + 2, "the cancel was heard at ask {d} ({d} asks)", .{ at, cut.asked });
         try c.same(try std.fmt.allocPrint(a, "the request after a cancel at prompt ask {d}", .{at}), try c.run(.{ .prompt = p, .max_new = 64 }), w[0..64], .length);
     }
     // discards between rounds: after 1, after 8, and right after a round that rejected a draft (its rows uncommitted)

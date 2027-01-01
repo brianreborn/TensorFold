@@ -168,6 +168,7 @@ const Reply = struct {
     cached: u32 = 0,
     tokens: std.ArrayList(u32) = .empty,
     done: ?api.Reason = null,
+    ticket: ?api.CacheTicket = null,
     fn deinit(r: *Reply) void {
         r.tokens.deinit(t.allocator);
     }
@@ -178,7 +179,10 @@ const Reply = struct {
         switch (e.*) {
             .prefilled => |c| r.cached = c,
             .tokens => |toks| r.tokens.appendSlice(t.allocator, toks) catch {},
-            .finished => |f| r.done = f.reason,
+            .finished => |f| {
+                r.done = f.reason;
+                r.ticket = f.cache_ticket;
+            },
             else => {},
         }
     }
@@ -264,6 +268,31 @@ test "prompt_cache reply keep: multi-turn plain and drafted with rollback match 
     };
 }
 
+test "prompt_cache reply keep: keep the prompt with a pending first token but skip incompatible decoded rows" {
+    var prompt: [174]u32 = undefined;
+    for (&prompt, 0..) |*token, i| token.* = @intCast(100 + i);
+    const tail: [20]u32 = @splat(7);
+    for ([_]bool{ false, true }) |drafted| for ([_]u32{ 1, 32 }) |limit| {
+        const r = try Rig.open(t.allocator, drafted, true, true);
+        // Decode uses different arithmetic and a fresh prompt has no decoded intervals.
+        r.host.decoded_rows = false;
+        r.store.rules.allow_decoded_reply = false;
+        try r.host.start();
+        defer r.close(t.allocator);
+        const history: u32 = if (limit == 1) 0 else 128;
+        var first = try r.turn(1, &.{ .prompt = &prompt, .history_len = history, .max_tokens = limit, .drafts = drafted });
+        defer first.deinit();
+        try t.expectEqual(limit, first.tokens.items.len);
+        const next = try join3(t.allocator, &prompt, first.tokens.items, &tail);
+        defer t.allocator.free(next);
+        var reply = try r.turn(2, &.{ .prompt = next, .max_tokens = 6, .drafts = drafted });
+        defer reply.deinit();
+        try t.expectEqual(@as(usize, 6), reply.tokens.items.len);
+        try t.expectEqual(if (limit == 1) @as(u32, prompt.len) else history, reply.cached);
+        try checkCold(next, 6, true, &.{}, reply.tokens.items);
+    };
+}
+
 test "prompt_cache reply keep: salt, image/frame isolation, and dual-fit reasoning-strip fallback" {
     const rig = try Rig.open(t.allocator, false, false, true);
     rig.store.most = 2;
@@ -303,14 +332,14 @@ test "prompt_cache reply keep: cancelled and errored replies are never snapshott
     const p1 = [_]u32{ 3, 4, 5, 6 };
     var failed = try rig.turn(1, &.{ .prompt = &p1, .max_tokens = 6 });
     defer failed.deinit();
-    try t.expect(failed.done.? == .failed and rig.store.entries.items.len == 0);
+    try t.expect(failed.done.? == .failed and failed.ticket == null and rig.store.entries.items.len == 0);
     rig.target.fail_on, rig.target.stall = .{ null, true };
     var cancelled: Reply = .{};
     defer cancelled.deinit();
     try rig.host.engine().submit(2, &.{ .prompt = &p1, .max_tokens = 40 }, .{ .ctx = &cancelled, .event = Reply.event });
     std.Io.sleep(std.testing.io, .fromMilliseconds(8), .awake) catch {};
     rig.host.engine().cancel(2);
-    try t.expect(cancelled.wait() == .cancelled and rig.store.entries.items.len == 0);
+    try t.expect(cancelled.wait() == .cancelled and cancelled.ticket == null and rig.store.entries.items.len == 0);
 }
 
 test "prompt_cache reply keep: end-to-end SSD spill round-trip via rows_store and rows_pin" {
@@ -342,4 +371,107 @@ test "prompt_cache reply keep: end-to-end SSD spill round-trip via rows_store an
     defer r2.deinit();
     try t.expectEqual(@as(u32, @intCast(p1.len + r1.tokens.items.len - 1)), r2.cached);
     try checkCold(p2, 6, false, &.{}, r2.tokens.items);
+}
+
+test "prompt_cache reply keep: same-turn pre-reply anchor survives eviction ahead of idle entry even when history_len is 0" {
+    const rig = try Rig.open(t.allocator, false, false, true);
+    rig.store.rules.chunk = 0;
+    rig.store.most = 2;
+    try rig.host.start();
+    defer rig.close(t.allocator);
+    // Idle conversation fills slot 1 of 2 with its prompt mark at=4.
+    const idle = [_]u32{ 90, 91, 92, 93 };
+    var r_idle = try rig.turn(1, &.{ .prompt = &idle, .history_len = 4, .max_tokens = 0 });
+    defer r_idle.deinit();
+    try t.expectEqual(@as(usize, 1), rig.store.entries.items.len);
+    // Active turn (history_len=0, tail=true) saves pre-reply anchor B (at=5), then keepReply saves reply end C.
+    rig.store.rules.tail = true;
+    const active = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    var r_active = try rig.turn(2, &.{ .prompt = &active, .max_tokens = 4 });
+    defer r_active.deinit();
+    try t.expectEqual(@as(usize, 2), rig.store.entries.items.len);
+    // Idle entry was evicted; both pre-reply anchor B (at=5) and reply end C survive.
+    try t.expect(rig.store.find(&idle, &.{}, &.{}) == null);
+    // Follow-up with chat-template drift past B resumes at B instead of cold-rebuilding from 0.
+    const drifted = [_]u32{ 1, 2, 3, 4, 5, 6, 99, 100 };
+    var r_drift = try rig.turn(3, &.{ .prompt = &drifted, .max_tokens = 3 });
+    defer r_drift.deinit();
+    try t.expectEqual(@as(u32, 5), r_drift.cached);
+}
+
+test "prompt_cache durable point: finished ticket touches only after publish and without inference" {
+    const tmp = if (platform.c.getenv("TMPDIR")) |p| std.mem.span(p) else ".";
+    const root = try std.fmt.allocPrint(t.allocator, "{s}/tf-reply-point-{d}", .{ tmp, platform.c.getpid() });
+    defer {
+        rmTree(root);
+        t.allocator.free(root);
+    }
+    const rig = try Rig.open(t.allocator, false, false, true);
+    const disk = try rows.attach(t.allocator, &rig.store, .{ .root = root, .identity = 23, .cap = 1 << 24, .floor = 0, .daily = 1 << 24, .spill = .off, .slots = 2, .staging_bytes = 2048, .longest = 400 });
+    defer disk.deinit();
+    try rig.host.start();
+    defer rig.close(t.allocator);
+    var prompt: [300]u32 = undefined;
+    for (&prompt, 0..) |*tok, i| tok.* = @intCast((i * 11 + 3) % 89 + 1);
+    var reply = try rig.turn(1, &.{ .prompt = &prompt, .max_tokens = 4 });
+    defer reply.deinit();
+    try t.expect(reply.done.? == .length and reply.ticket != null);
+    const ticket = reply.ticket.?;
+    const rounds_before = rig.target.rounds;
+    const kv_before = rig.target.kv.items.len;
+    var ask: api.ImprintAsk = .{ .op = .touch, .ticket = ticket };
+    try t.expect(rig.host.engine().imprintAsk(&ask));
+    try t.expect(ask.wait(std.testing.io, 5000));
+    try t.expect(ask.found and ask.failed == null);
+    try t.expectEqual(rounds_before, rig.target.rounds);
+    try t.expectEqual(kv_before, rig.target.kv.items.len);
+    var again: api.ImprintAsk = .{ .op = .touch, .ticket = ticket };
+    try t.expect(rig.host.engine().imprintAsk(&again));
+    try t.expect(again.wait(std.testing.io, 5000) and again.found);
+}
+
+test "prompt_cache durable point: a refused reply keep has no ticket" {
+    const rig = try Rig.open(t.allocator, false, false, true);
+    rig.store.budget = 1;
+    try rig.host.start();
+    defer rig.close(t.allocator);
+    const prompt = [_]u32{ 4, 5, 6, 7, 8 };
+    var reply = try rig.turn(1, &.{ .prompt = &prompt, .max_tokens = 3 });
+    defer reply.deinit();
+    try t.expect(reply.done.? == .length and reply.ticket == null);
+}
+
+test "prompt_cache reply keep: external_splice skips shared prompt-cache keeps and refuses bad capture range" {
+    const rig = try Rig.open(t.allocator, false, false, true);
+    try rig.host.start();
+    defer rig.close(t.allocator);
+    const p = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    // Spliced request runs and replies without populating any mark or reply-end cache entry.
+    var rs = try rig.turn(1, &.{
+        .prompt = &p,
+        .history_len = 4,
+        .max_tokens = 4,
+        .external_splice = .{ .dir = "/tmp", .splice_name = "sample.pckv" },
+    });
+    defer rs.deinit();
+    try t.expectEqual(@as(?api.Reason, .length), rs.done);
+    try t.expectEqual(@as(usize, 0), rig.store.entries.items.len);
+    // Valid capture request also skips shared prompt-cache keeps.
+    var rc = try rig.turn(2, &.{
+        .prompt = &p,
+        .history_len = 4,
+        .max_tokens = 4,
+        .external_splice = .{ .dir = "/tmp", .capture_name = "cap.pckv", .capture_begin = 1, .capture_cnt = 4 },
+    });
+    defer rc.deinit();
+    try t.expectEqual(@as(?api.Reason, .length), rc.done);
+    try t.expectEqual(@as(usize, 0), rig.store.entries.items.len);
+    // Out-of-range capture fails consistently with PrecogCaptureRange instead of silently succeeding.
+    var rbad = try rig.turn(3, &.{
+        .prompt = &p,
+        .max_tokens = 4,
+        .external_splice = .{ .dir = "/tmp", .capture_name = "cap.pckv", .capture_begin = 4, .capture_cnt = 4 },
+    });
+    defer rbad.deinit();
+    try t.expectEqual(@as(?api.Reason, .failed), rbad.done);
 }

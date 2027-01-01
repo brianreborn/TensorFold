@@ -18,6 +18,14 @@ pub fn repetitionFactor(cx: *Cx, factor: f64, supported: bool, backend: []const 
     return effective;
 }
 
+/// A request's own factor; else, for a sampled request on a capable engine, its inherited default; else identity.
+pub fn repetitionAsked(supplied: Value, options: Value, inherit: bool) f64 {
+    if (supplied.field("repetition_penalty")) |v| if (v.float64()) |f| return f;
+    const t = if (options.field("temperature")) |v| v.float64() orelse 0 else 0;
+    if (!inherit or !(t > 0)) return 1;
+    return if (options.field("repetition_penalty")) |v| v.float64() orelse 1 else 1;
+}
+
 /// Python's type name for ``'<type>' object has no attribute 'get'``.
 pub fn typeName(v: Value) []const u8 {
     return switch (v) {
@@ -54,6 +62,7 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
     }
     const stops = fields.field("stop") orelse return out;
     if (stops == .string) {
+        if (stops.string.len > 4096) return cx.refuse("stop strings are limited to 4096 bytes");
         if (strict.enabled() and stops.string.len > 256) return cx.refuse("strict stop strings are limited to 256 bytes");
         if (stops.string.len == 0) return cx.refuse("stop must be a nonempty string, a list of nonempty strings, or null");
         const one = try cx.a.alloc([]const u8, 1);
@@ -62,11 +71,13 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
         return out;
     }
     if (stops != .array) return cx.refuse("stop must be a nonempty string, a list of nonempty strings, or null");
+    if (stops.array.len > 64) return cx.refuse("requests are limited to 64 stop strings");
     if (strict.enabled() and stops.array.len > 16) return cx.refuse("strict requests are limited to 16 stop strings");
     const list = try cx.a.alloc([]const u8, stops.array.len);
     for (stops.array, list) |s, *slot| {
         if (s != .string or s.string.len == 0) return cx.refuse("stop must be a nonempty string, a list of nonempty strings, or null");
         if (strict.enabled() and s == .string and s.string.len > 256) return cx.refuse("strict stop strings are limited to 256 bytes");
+        if (s.string.len > 4096) return cx.refuse("stop strings are limited to 4096 bytes");
         slot.* = s.string;
     }
     out.strings = list;
@@ -136,6 +147,9 @@ fn pyStrip(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f");
 }
 
+/// Python's sys.int_max_str_digits default limit for decimal integer strings.
+const max_int_digits: usize = 4300;
+
 /// Digits with single underscores between them, as Python's int() and float() accept.
 fn digitRun(s: []const u8, out: *std.ArrayList(u8), a: Allocator) Allocator.Error!bool {
     if (s.len == 0 or !std.ascii.isDigit(s[0]) or !std.ascii.isDigit(s[s.len - 1])) return false;
@@ -145,6 +159,7 @@ fn digitRun(s: []const u8, out: *std.ArrayList(u8), a: Allocator) Allocator.Erro
             continue;
         }
         if (!std.ascii.isDigit(ch)) return false;
+        if (out.items.len >= max_int_digits) return false;
         try out.append(a, ch);
     }
     return true;
@@ -159,10 +174,21 @@ pub fn pyIntText(a: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
         s = s[1..];
     }
     var digits: std.ArrayList(u8) = .empty;
-    if (!try digitRun(s, &digits, a)) return null;
+    errdefer digits.deinit(a);
+    if (!try digitRun(s, &digits, a)) {
+        digits.deinit(a);
+        return null;
+    }
     const trimmed = std.mem.trimStart(u8, digits.items, "0");
-    if (trimmed.len == 0) return "0";
-    return if (negative) try std.mem.concat(a, u8, &.{ "-", trimmed }) else trimmed;
+    if (trimmed.len == 0) {
+        digits.deinit(a);
+        return "0";
+    }
+    if (negative) {
+        defer digits.deinit(a);
+        return try std.mem.concat(a, u8, &.{ "-", trimmed });
+    }
+    return trimmed;
 }
 
 /// ``float(text)``, or null.
@@ -238,11 +264,16 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
     if (kw_object and !has_enable) if (thinkingSwitch(if (kwargs) |k| k.get("thinking") else null)) |sw| {
         enable = .{ .bool = sw };
     };
-    // DeepSeek's own API (and GLM's and Kimi's) switches thinking with a top-level ``thinking``; the kwargs win.
-    const top: ?bool = if (enable == null) thinkingSwitch(body.get("thinking")) else null;
-    var effort = body.field("reasoning_effort");
+    // DeepSeek/GLM/Kimi use top-level ``thinking``; OpenRouter/Hermes use ``reasoning: {enabled, effort}``.
+    const reasoning = if (body.get("reasoning")) |r| (if (r == .object) r else null) else null;
+    const reason_on: ?bool = if (reasoning) |r| (if (r.get("enabled")) |on| (if (on == .bool) on.bool else null) else null) else null;
+    const top: ?bool = if (enable == null) thinkingSwitch(body.get("thinking")) orelse reason_on else null;
+    var effort = effortField(body, "reasoning_effort");
     if (effort == null and kw_object) if (kwargs) |k| {
-        effort = k.field("reasoning_effort");
+        effort = effortField(k, "reasoning_effort");
+    };
+    if (effort == null) if (reasoning) |r| {
+        effort = effortField(r, "effort");
     };
     if (effort) |e| {
         if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
@@ -262,6 +293,12 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
         out.clear = c.bool;
     };
     return out;
+}
+
+/// ``reasoning_effort`` or ``reasoning.effort``; `"auto"` names no effort, leaving the field unset.
+fn effortField(fields: Value, key: []const u8) ?Value {
+    const e = fields.field(key) orelse return null;
+    return if (e == .string and std.mem.eql(u8, e.string, "auto")) null else e;
 }
 
 fn isEffort(s: []const u8) bool {
@@ -424,4 +461,24 @@ test "repetition capability checks the effective float32 factor" {
     try std.testing.expectEqual(@as(f32, 1), try repetitionFactor(&cx, 1.00000001, false, "test"));
     try std.testing.expectEqual(@as(f32, 1), try repetitionFactor(&cx, 0.99999999, false, "test"));
     try std.testing.expectError(error.Refused, repetitionFactor(&cx, 1.0000002, false, "test"));
+}
+
+test "security: digitRun enforces the 4300-digit cap before allocating for huge numeric strings" {
+    var exact: [4300]u8 = @splat('0');
+    exact[0] = '1';
+    var over: [4301]u8 = @splat('0');
+    over[0] = '1';
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const huge = try arena.allocator().alloc(u8, 100_000);
+    @memset(huge, '9');
+    try std.testing.expectEqualStrings(&exact, (try pyIntText(arena.allocator(), &exact)).?);
+    try std.testing.expect((try pyIntText(std.testing.allocator, &over)) == null);
+    // 32 KiB fixed buffer fails OOM if digitRun buffers 100,000 digits, but returns null under the 4300 cap.
+    var small_buf: [32 << 10]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&small_buf);
+    try std.testing.expect((try pyIntText(fba.allocator(), huge)) == null);
+    var cx: Cx = .{ .a = arena.allocator() };
+    const body = try std.fmt.allocPrint(arena.allocator(), "{{\"seed\":\"{s}\"}}", .{&over});
+    try std.testing.expectError(error.Refused, parseNumbers(&cx, (try json.parse(arena.allocator(), body)).ok));
 }

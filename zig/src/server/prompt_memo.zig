@@ -10,6 +10,7 @@ pub const Result = struct {
     rewind_len: usize = 0,
     user_end: usize = 0,
     message_starts: []const u32 = &.{},
+    reasoning_open_at: u32 = 0,
 };
 
 /// Retained bytes across every entry; a result larger than a quarter of it is never kept.
@@ -24,6 +25,7 @@ const Entry = struct {
     history_len: usize,
     rewind_len: usize,
     user_end: usize,
+    reasoning_open_at: u32 = 0,
     used: u64,
 
     fn bytes(e: Entry) usize {
@@ -83,7 +85,7 @@ pub const Memo = struct {
         const ids = try gpa.dupe(u32, r.ids);
         errdefer gpa.free(ids);
         const starts = try gpa.dupe(u32, r.message_starts);
-        return .{ .hash = hash, .key = k, .ids = ids, .starts = starts, .history_len = r.history_len, .rewind_len = r.rewind_len, .user_end = r.user_end, .used = 0 };
+        return .{ .hash = hash, .key = k, .ids = ids, .starts = starts, .history_len = r.history_len, .rewind_len = r.rewind_len, .user_end = r.user_end, .reasoning_open_at = r.reasoning_open_at, .used = 0 };
     }
 
     fn free(gpa: Allocator, e: Entry) void {
@@ -105,7 +107,7 @@ pub const Memo = struct {
             const ids = try a.dupe(u32, e.ids);
             errdefer a.free(ids);
             const starts = try a.dupe(u32, e.starts);
-            return .{ .ids = ids, .history_len = e.history_len, .rewind_len = e.rewind_len, .user_end = e.user_end, .message_starts = starts };
+            return .{ .ids = ids, .history_len = e.history_len, .rewind_len = e.rewind_len, .user_end = e.user_end, .message_starts = starts, .reasoning_open_at = e.reasoning_open_at };
         }
         return null;
     }
@@ -140,6 +142,117 @@ pub const Memo = struct {
         m.entries.appendAssumeCapacity(kept);
         m.held += size;
         m.stores += 1;
+    }
+
+    /// Snapshot bytes: magic, version, entry count, then each entry's header, key, ids and message starts.
+    const snap_magic: [4]u8 = .{ 'T', 'F', 'P', 'V' };
+    /// The unversioned ``TFPM`` layout before it lacked the reasoning boundary: its entries import as misses.
+    const snap_version: u32 = 2;
+    /// Key, ids and starts lengths (u32), history, rewind and user end (u64), the reasoning boundary (u32).
+    const snap_header = 3 * 4 + 3 * 8 + 4;
+
+    comptime {
+        // every field a hit gives back is in the snapshot: a new one must be written and read here first
+        const want = [_][]const u8{ "ids", "history_len", "rewind_len", "user_end", "message_starts", "reasoning_open_at" };
+        const names = @typeInfo(Result).@"struct".field_names;
+        if (names.len != want.len) @compileError("prompt memo snapshot: Result fields changed");
+        for (names, want) |n, w| if (!std.mem.eql(u8, n, w)) @compileError("prompt memo snapshot: Result field mismatch");
+    }
+
+    fn word(out: *std.ArrayList(u8), a: Allocator, comptime T: type, v: T) Allocator.Error!void {
+        var buf: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &buf, v, .little);
+        try out.appendSlice(a, &buf);
+    }
+
+    /// Serializes all kept prompt entries into a caller-owned buffer under the memo mutex.
+    pub fn exportSnapshot(m: *Memo, io: std.Io, a: Allocator) Allocator.Error![]u8 {
+        if (!m.enabled) return a.alloc(u8, 0);
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        if (m.entries.items.len == 0) return a.alloc(u8, 0);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, &snap_magic);
+        try word(&out, a, u32, snap_version);
+        try word(&out, a, u32, @intCast(m.entries.items.len));
+        for (m.entries.items) |e| {
+            try word(&out, a, u32, @intCast(e.key.len));
+            try word(&out, a, u32, @intCast(e.ids.len));
+            try word(&out, a, u32, @intCast(e.starts.len));
+            try word(&out, a, u64, @intCast(e.history_len));
+            try word(&out, a, u64, @intCast(e.rewind_len));
+            try word(&out, a, u64, @intCast(e.user_end));
+            try word(&out, a, u32, e.reasoning_open_at);
+            try out.appendSlice(a, e.key);
+            for (e.ids) |tok| try word(&out, a, u32, tok);
+            for (e.starts) |st| try word(&out, a, u32, st);
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    /// Restores entries from a verified snapshot buffer, returning how many entries were imported.
+    pub fn importSnapshot(m: *Memo, io: std.Io, data: []const u8) Allocator.Error!usize {
+        if (!m.enabled or data.len < 12 or !std.mem.eql(u8, data[0..4], &snap_magic)) return 0;
+        // an older snapshot cannot give back each entry's reasoning boundary: every entry is a miss
+        if (std.mem.readInt(u32, data[4..8], .little) != snap_version) return 0;
+        const count = std.mem.readInt(u32, data[8..12], .little);
+        var pos: usize = 12;
+        var imported: usize = 0;
+        var ids_buf: std.ArrayList(u32) = .empty;
+        defer ids_buf.deinit(m.gpa);
+        var starts_buf: std.ArrayList(u32) = .empty;
+        defer starts_buf.deinit(m.gpa);
+        for (0..count) |_| {
+            if (data.len - pos < snap_header) break;
+            const head = data[pos..][0..snap_header];
+            const klen: usize = std.mem.readInt(u32, head[0..4], .little);
+            const ilen: usize = std.mem.readInt(u32, head[4..8], .little);
+            const slen: usize = std.mem.readInt(u32, head[8..12], .little);
+            const history_len = std.math.cast(usize, std.mem.readInt(u64, head[12..20], .little)) orelse break;
+            const rewind_len = std.math.cast(usize, std.mem.readInt(u64, head[20..28], .little)) orelse break;
+            const user_end = std.math.cast(usize, std.mem.readInt(u64, head[28..36], .little)) orelse break;
+            const reasoning_open_at = std.mem.readInt(u32, head[36..40], .little);
+            pos += snap_header;
+            const payload = std.math.add(usize, klen, std.math.mul(usize, ilen + slen, 4) catch break) catch break;
+            if (data.len - pos < payload) break;
+            const key = data[pos .. pos + klen];
+            pos += klen;
+            ids_buf.clearRetainingCapacity();
+            try ids_buf.ensureTotalCapacity(m.gpa, ilen);
+            for (0..ilen) |_| {
+                ids_buf.appendAssumeCapacity(std.mem.readInt(u32, data[pos..][0..4], .little));
+                pos += 4;
+            }
+            starts_buf.clearRetainingCapacity();
+            try starts_buf.ensureTotalCapacity(m.gpa, slen);
+            for (0..slen) |_| {
+                starts_buf.appendAssumeCapacity(std.mem.readInt(u32, data[pos..][0..4], .little));
+                pos += 4;
+            }
+            // a boundary past its own prompt was never one the preparation gave: that entry stays a miss
+            if (reasoning_open_at >= ilen and reasoning_open_at != 0) continue;
+            m.put(io, key, .{
+                .ids = ids_buf.items,
+                .history_len = history_len,
+                .rewind_len = rewind_len,
+                .user_end = user_end,
+                .message_starts = starts_buf.items,
+                .reasoning_open_at = reasoning_open_at,
+            });
+            imported += 1;
+        }
+        return imported;
+    }
+
+    /// Drops all kept prompt entries under the memo mutex to reclaim host RAM while parked.
+    pub fn clear(m: *Memo, io: std.Io) void {
+        if (!m.enabled) return;
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        for (m.entries.items) |e| free(m.gpa, e);
+        m.entries.clearRetainingCapacity();
+        m.held = 0;
     }
 };
 

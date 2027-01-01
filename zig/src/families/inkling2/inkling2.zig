@@ -2,9 +2,10 @@
 
 pub const image = @import("image.zig");
 pub const vision = @import("vision.zig");
+pub const cuda_vision = @import("cuda_vision.zig");
 pub const kernels = @import("kernels.zig");
 pub const ops = @import("ops.zig");
-pub const proj_group = @import("proj_group.zig");
+pub const proj_group = @import("cuda").exl3.proj_group;
 pub const experts = @import("experts.zig");
 pub const modelopt = @import("modelopt.zig");
 pub const loop = @import("loop.zig");
@@ -17,6 +18,7 @@ pub const cuda_dflash2_config = @import("cuda_dflash2_config.zig");
 pub const cuda_dflash2_weights = @import("cuda_dflash2_weights.zig");
 pub const cuda_dflash2_ops = @import("cuda_dflash2_ops.zig");
 pub const cuda_dflash2 = @import("cuda_dflash2.zig");
+pub const cuda_pack = @import("cuda_pack.zig");
 
 /// config.json's name in the release.
 pub const model_type = "inkling2";
@@ -43,4 +45,11 @@ test {
     _ = @import("shared_kernels_test.zig");
     _ = @import("loop_round.zig");
     _ = @import("loop_graph_test.zig");
+    _ = @import("loop_masks_test.zig");
+    _ = @import("loop_prompt_rows.zig");
+    _ = @import("cuda_round_costs.zig");
+    _ = cuda_pack;
+    _ = @import("cuda_vision_test.zig");
+    _ = @import("loop_scratch.zig");
+    _ = @import("loop_scratch_test.zig");
 }

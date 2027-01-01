@@ -22,6 +22,9 @@ pub const recordFill = commands.recordFill;
 pub const orExit = commands.orExit;
 pub const dispatch = @import("dispatch.zig");
 pub const subgroup = @import("subgroup.zig");
+pub const ple_path = @import("ple_path.zig");
+pub const argreduce_sg = @import("argreduce_sg.zig");
+pub const finite_control_sg = @import("finite_control_sg.zig");
 pub const params = @import("stage1_params");
 pub const tensor = @import("tensor.zig");
 pub const arena = @import("arena.zig");
@@ -29,6 +32,7 @@ pub const ops = @import("ops.zig");
 pub const ops_q4 = @import("ops_q4.zig");
 pub const tfq6_a8 = @import("tfq6_a8.zig");
 pub const qwen4_dense = @import("qwen4_dense.zig");
+pub const qwen4_nvfp4 = @import("qwen4_nvfp4.zig");
 pub const tile = @import("tile.zig");
 pub const norm_mlp = @import("norm_mlp.zig");
 pub const attention = @import("attention.zig");
@@ -37,6 +41,7 @@ pub const gdn = @import("gdn.zig");
 pub const Gdn = gdn.Gdn;
 pub const greedy = @import("greedy.zig");
 pub const Greedy = greedy.Greedy;
+pub const vkprobe = @import("vkprobe.zig");
 
 test {
     const std = @import("std");
@@ -45,9 +50,16 @@ test {
     std.testing.refAllDecls(tfq6_a8.Ops);
     std.testing.refAllDecls(qwen4_dense.Projection);
     _ = qwen4_dense;
+    std.testing.refAllDecls(qwen4_nvfp4.Experts);
+    _ = qwen4_nvfp4;
+    _ = qwen4_nvfp4.abi;
     _ = @import("tfq6_abi.zig");
     _ = @import("hazard.zig");
     _ = @import("commands_test.zig");
     _ = @import("dispatch_cache.zig");
     _ = @import("subgroup.zig");
+    _ = @import("ple_path.zig");
+    _ = @import("argreduce_sg.zig");
+    _ = @import("finite_control_sg.zig");
+    _ = vkprobe;
 }

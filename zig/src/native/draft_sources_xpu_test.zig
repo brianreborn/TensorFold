@@ -11,6 +11,8 @@ comptime {
     _ = @import("xpu_logrow.zig"); // the logprob row's own test
     _ = @import("xpu_dflash2_lone_test.zig");
     _ = @import("xpu_nem.zig"); // the MTP stream-admission host tests
+    _ = @import("xpu_verify_sink_test.zig");
+    _ = @import("xpu_inkling2_host.zig"); // its "inkling2 host:" test
 }
 
 test "draft sources: XPU Qwen27 copies and actual DFlash2 attachment" {
@@ -152,7 +154,7 @@ test "lfm3 refusal: the XPU open refuses the block FP8 export by name, before th
     try std.testing.expectEqualStrings(cfg.config.servedProblem(error.Lfm3Fp8BlockNotOnXpu).?, problem);
 }
 
-test "inkling2 refusal: the XPU open refuses Inkling 2 Mini by name, before the driver or any weight" {
+test "inkling2 refusal: a build without the engine refuses Inkling 2 Mini by name, before the driver or any weight" {
     const std = @import("std");
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -168,7 +170,7 @@ test "inkling2 refusal: the XPU open refuses Inkling 2 Mini by name, before the 
     const o: @import("engine_api").Open = .{ .dir = dir, .model_type = cfg.model_type, .context = 4096 };
     try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
     try std.testing.expectEqualStrings(try cfg.refusal(a, cfg.fixtures.mini), problem);
-    try std.testing.expect(std.mem.indexOf(u8, problem, "not available yet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, problem, "has no Inkling 2 Mini engine") != null);
     // a config the family refuses keeps its own reason, still ahead of the driver
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{" });
     try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
@@ -206,6 +208,54 @@ test "inkling2 refusal: an allocation failure at any step still refuses, before 
         if (fail.has_induced_failure) failed += 1;
     }
     try std.testing.expect(failed > 0);
+}
+
+test "nanbeige refusal: the XPU open refuses BF16, FP8, a context past 2048 and unbuilt options by name, before the driver" {
+    const std = @import("std");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const nb = @import("nanbeige43_xpu");
+    const spec = @import("xpu_nanbeige43.zig");
+    const fp8 = try std.mem.replaceOwned(u8, a, nb.fixtures.bf16, "\"rope_scaling\": null", "\"quantization_config\": " ++
+        "{\"quant_method\": \"fp8\", \"activation_scheme\": \"dynamic\", \"fmt\": \"e4m3\", \"weight_block_size\": [128, 128]}, \"rope_scaling\": null");
+    const Open = @import("engine_api").Open;
+    const Case = struct { config: []const u8, o: Open, says: []const u8 };
+    const int4 = nb.fixtures.int4;
+    // config.json alone and no Level Zero here: an open that went on would fail at the driver with another problem
+    for ([_]Case{
+        .{ .config = nb.fixtures.bf16, .o = .{ .dir = "", .model_type = "nanbeige" }, .says = spec.explain(error.NanbeigeXpuFormat).? },
+        .{ .config = fp8, .o = .{ .dir = "", .model_type = "nanbeige", .context = 2048 }, .says = spec.explain(error.NanbeigeQuantization).? },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .context = 4096 }, .says = spec.explain(error.NanbeigeContext).? },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .context = 64 }, .says = spec.explain(error.NanbeigeContext).? },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .drafter = "d" }, .says = "--drafter is not supported" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .learn = "d" }, .says = "keeps no prompt states on disk" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .spill = .evicted }, .says = "keeps no prompt states on disk" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .kv8 = true }, .says = "--kv-cache fp8 is not supported" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .prompt_int8 = true }, .says = "--prompt-precision int8 is not supported" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .lanes = 2, .lanes_fixed = true }, .says = "(--parallel 1)" },
+    }) |k| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = k.config });
+        var o = k.o;
+        o.dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var problem: []const u8 = "";
+        try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
+        if (std.mem.indexOf(u8, problem, k.says) == null) {
+            std.debug.print("refused with \"{s}\", expected it to name \"{s}\"\n", .{ problem, k.says });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // the INT4 release at the tested context goes on to the driver: the refusals are the format's and context's alone
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = nb.fixtures.int4 });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var problem: []const u8 = "";
+    const o: Open = .{ .dir = dir, .model_type = "nanbeige", .context = 2048 };
+    try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
+    for ([_]anyerror{ error.NanbeigeXpuFormat, error.NanbeigeQuantization, error.NanbeigeContext }) |e| try std.testing.expect(!std.mem.eql(u8, spec.explain(e).?, problem));
+    try std.testing.expectEqual(@as(?[]const u8, null), spec.refuse(a, io, o));
 }
 
 test "draft sources: XPU verify gives each window row the logprob row of its own place in the block" {
@@ -305,4 +355,102 @@ test "draft sources: XPU Qwen27 keeps a raw completion's tail on its 64-row grid
     // a chat names its history and keeps that mark alone
     const chat = try store.marks(arena.allocator(), prompt, 0, 700, &.{}, &.{}, &.{});
     try std.testing.expectEqualSlices(u32, &.{640}, chat);
+}
+
+test "lfm3 refusal: LFM3 and Nemotron refuse disk flags before allocating a host or opening a driver" {
+    const std = @import("std");
+    const api = @import("engine_api");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "lfm3", "nemotron_h" }) |family| {
+        const cases = [_]api.Open{
+            .{ .dir = "", .model_type = family, .learn = "disk", .learn_conversations = true },
+            .{ .dir = "", .model_type = family, .learn = "shared" },
+            .{ .dir = "", .model_type = family, .spill = .evicted },
+            .{ .dir = "", .model_type = family, .learn = "disk", .learn_conversations = true, .spill = .finish },
+        };
+        // A RAM-only cache reaches host allocation, where the failing allocator stops the open before Level Zero.
+        var ram = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        const memory: api.Open = .{ .dir = "", .model_type = family, .prompt_cache_gib = 1 };
+        var why: []const u8 = "";
+        try std.testing.expectError(error.OutOfMemory, @import("xpu.zig").open(arena.allocator(), ram.allocator(), std.testing.io, memory, &why));
+        try std.testing.expect(ram.has_induced_failure);
+        for (cases) |o| {
+            var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+            var problem: []const u8 = "";
+            const opened = try @import("xpu.zig").open(arena.allocator(), fail.allocator(), std.testing.io, o, &problem);
+            try std.testing.expect(opened == null and !fail.has_induced_failure);
+            for ([_][]const u8{ family, "--prompt-cache-disk", "--learn", "--spill-gib" }) |text|
+                try std.testing.expect(std.mem.indexOf(u8, problem, text) != null);
+        }
+    }
+}
+
+test "lfm3 refusal: both XPU prefill paths allow the final reply token to fill the window" {
+    const std = @import("std");
+    const lanes = @import("lanes");
+    const spec = @import("xpu_lfm3.zig");
+    const Xpu = @import("xpu_lane.zig").Xpu(spec);
+    const ids: [17]u32 = @splat(1);
+    var e: spec.Engine = undefined;
+    e.max_len = 16;
+    for ([_]u32{ 1, 4 }) |reply| {
+        for ([_]usize{ 15, 16, 17 }) |total| {
+            var s = try lanes.Stream.init(std.testing.allocator, .{ .id = "edge", .prompt = ids[0 .. total - reply], .max_new = reply });
+            defer s.deinit(std.testing.allocator);
+            for ([_]bool{ false, true }) |step| {
+                // A valid request reaches the lane map's first allocation. Stop there, before any device call.
+                var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+                var b: Xpu = .{ .gpa = fail.allocator(), .e = &e, .logits = &.{} };
+                const be = b.backend();
+                const expected = if (total <= e.max_len) error.OutOfMemory else error.PromptTooLong;
+                if (step)
+                    try std.testing.expectError(expected, be.vtable.prefill_step.?(be.ptr, &s, 1))
+                else
+                    try std.testing.expectError(expected, be.prefill(&s));
+                try std.testing.expectEqual(total <= e.max_len, fail.has_induced_failure);
+                try std.testing.expectEqual(0, b.lane_of.count());
+            }
+        }
+    }
+}
+
+test "lfm3 refusal: a prompt needs room for a reply and other engines keep their reserved row" {
+    const t = @import("std").testing;
+    const checkLength = @import("xpu_lane_prompt.zig").checkLength;
+    const lfm = @import("xpu_lfm3.zig");
+    const nem = @import("xpu_nemotron.zig");
+    try t.expectError(error.PromptTooLong, checkLength(lfm, 0, 1, 16));
+    try t.expectError(error.PromptTooLong, checkLength(lfm, 16, 0, 16));
+    try t.expectError(error.PromptTooLong, checkLength(lfm, 17, 1, 16));
+    try checkLength(nem, 14, 1, 16);
+    try t.expectError(error.PromptTooLong, checkLength(nem, 15, 1, 16));
+}
+
+test "inkling2 refusal: each flag the Intel GPU engine does not serve is named, ahead of the checkpoint" {
+    const std = @import("std");
+    const api = @import("engine_api");
+    const row = @import("xpu_inkling2.zig");
+    const base: api.Open = .{ .dir = "/nonexistent", .model_type = "inkling2_loop" };
+    try std.testing.expect(row.flagRefusal(base) == null);
+    var drafting = base;
+    drafting.drafter = "/x"; // the DSpark drafter is served: the open reads its checkpoint, not the flag
+    try std.testing.expect(row.flagRefusal(drafting) == null);
+    inline for (.{
+        .{ "kv8", true, "--kv-cache fp8" },
+        .{ "prompt_int8", true, "--prompt-precision int8" },
+        .{ "tp", @as(u32, 2), "tensor parallelism" },
+        .{ "learn", @as(?[]const u8, "/x"), "--learn" },
+        .{ "speed_up", @as(?[]const u8, "x"), "--speed-up" },
+        .{ "loops", @as(?u32, 2), "--loops" },
+        .{ "mtp_drafts", @as(?u32, 2), "draft controls" },
+        .{ "cfg_enabled", true, "classifier-free guidance" },
+    }) |c| {
+        var o = base;
+        @field(o, c[0]) = c[1];
+        const why = row.flagRefusal(o).?;
+        try std.testing.expect(std.mem.startsWith(u8, why, "inkling2_loop: "));
+        try std.testing.expect(std.mem.indexOf(u8, why, c[2]) != null);
+        try std.testing.expectEqualStrings(why, row.refuse(std.testing.failing_allocator, std.testing.io, o).?);
+    }
 }

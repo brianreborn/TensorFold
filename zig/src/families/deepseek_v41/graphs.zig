@@ -108,7 +108,11 @@ pub fn emitStart(n: u32, b: u32, s: Settings, limit: u64) i64 {
 
 /// Why a window's program cannot be captured (null: it can): a glue step that reads the device on the host.
 pub fn audit(cs: []const calls.Call) ?[]const u8 {
-    for (cs) |c| if (c.glue and std.mem.eql(u8, c.name, "glue.trace")) return "glue.trace downloads the streams";
+    for (cs) |c| {
+        if (!c.glue) continue;
+        if (std.mem.eql(u8, c.name, "glue.trace")) return "glue.trace downloads the streams";
+        if (std.mem.eql(u8, c.name, "glue.ssd_ensure_prefill")) return "glue.ssd_ensure_prefill is prefill-only";
+    }
     return null;
 }
 
@@ -223,6 +227,7 @@ pub const Agreement = struct {
             try a.comm.allGather(send_dev.ptr, recv_dev.ptr, n, .u8, a.stream.handle);
             try recv_dev.downloadAsync(0, host.bytes[0..n], a.stream.handle);
             try a.stream.synchronize();
+            try a.comm.check();
             if (a.comm.rank() != 0) @memcpy(buf[off..][0..n], host.bytes[0..n]);
             off += n;
         }
@@ -248,6 +253,7 @@ pub const Agreement = struct {
             try a.comm.allGather(send_dev.ptr, recv_dev.ptr, n, .u8, a.stream.handle);
             try recv_dev.downloadAsync(0, host.bytes[0 .. n * w], a.stream.handle);
             try a.stream.synchronize();
+            try a.comm.check();
             for (0..n) |i| {
                 var ok: u8 = 1;
                 for (0..w) |r| if (host.bytes[r * n + i] == 0) {
@@ -269,6 +275,12 @@ pub const Agreement = struct {
         return .{ .ctx = a, .all = all };
     }
 
+    fn verdict(comm: tp.collective.Collective, votes: []const i32) !bool {
+        try comm.check();
+        for (votes) |v| if (v != 1) return false;
+        return true;
+    }
+
     fn all(ctx: *anyopaque, ok: bool) anyerror!bool {
         const a: *Agreement = @ptrCast(@alignCast(ctx));
         const w = a.comm.world();
@@ -279,8 +291,7 @@ pub const Agreement = struct {
         try a.comm.allGather(a.dev.ptr, a.dev.ptr + 4, 1, .i32, a.stream.handle);
         try a.dev.downloadAsync(4, std.mem.sliceAsBytes(h[1 .. 1 + w]), a.stream.handle);
         try a.stream.synchronize();
-        for (h[1 .. 1 + w]) |v| if (v != 1) return false;
-        return true;
+        return verdict(a.comm, h[1 .. 1 + w]);
     }
 };
 
@@ -447,4 +458,55 @@ test "Snapshot state: graph settings refuse zero buckets, nonfinite growth and o
     try std.testing.expectError(error.BadGraphBucket, (Settings{ .grow = std.math.inf(f64) }).validate());
     try std.testing.expectError(error.BadGraphBucket, (Settings{ .rows_max = 65 }).validate());
     try (Settings{}).validate();
+}
+
+test "Agreement: failed transport propagates PeerFailed instead of returning false on zeroed votes" {
+    const Stub = struct {
+        fail: bool = false,
+        fn rankOf(_: *anyopaque) u32 {
+            return 0;
+        }
+        fn worldOf(_: *anyopaque) u32 {
+            return 2;
+        }
+        fn allReduce(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: tp.collective.Op, _: tp.collective.Stream) tp.collective.Error!void {}
+        fn allGather(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: tp.collective.Stream) tp.collective.Error!void {}
+        fn exchange(_: *anyopaque, _: tp.collective.DevicePtr, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
+        fn send(_: *anyopaque, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
+        fn recv(_: *anyopaque, _: tp.collective.DevicePtr, _: usize, _: tp.collective.DType, _: u32, _: tp.collective.Stream) tp.collective.Error!void {}
+        fn barrier(_: *anyopaque) tp.collective.Error!void {}
+        fn check(ptr: *anyopaque) tp.collective.Error!void {
+            if (@as(*@This(), @ptrCast(@alignCast(ptr))).fail) return error.PeerFailed;
+        }
+        fn abort(_: *anyopaque) void {}
+        const vtable: tp.collective.Collective.VTable = .{
+            .kind = .roce,
+            .rank = rankOf,
+            .world = worldOf,
+            .all_reduce = allReduce,
+            .all_gather = allGather,
+            .exchange = exchange,
+            .send = send,
+            .recv = recv,
+            .barrier = barrier,
+            .check = check,
+            .abort = abort,
+        };
+        fn comm(self: *@This()) tp.collective.Collective {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+    var stub: Stub = .{ .fail = true };
+    try std.testing.expectError(error.PeerFailed, Agreement.verdict(stub.comm(), &.{ 0, 0 }));
+    stub.fail = false;
+    try std.testing.expect(!try Agreement.verdict(stub.comm(), &.{ 1, 0 }));
+    try std.testing.expect(try Agreement.verdict(stub.comm(), &.{ 1, 1 }));
+}
+
+test "Agreement: DeepSeek boot synchronizes ranks before session reconciliation collectives" {
+    const src = @embedFile("cuda_model.zig");
+    const upload = std.mem.lastIndexOf(u8, src, "try m.weights.upload(&m.driver, &b)") orelse return error.MissingUpload;
+    const barrier = std.mem.indexOfPos(u8, src, upload, "if (world > 1) try comm.barrier();") orelse return error.MissingBootBarrier;
+    const sessions = std.mem.indexOfPos(u8, src, upload, "sg.Sessions.init(") orelse return error.MissingSessionsInit;
+    try std.testing.expect(upload < barrier and barrier < sessions);
 }

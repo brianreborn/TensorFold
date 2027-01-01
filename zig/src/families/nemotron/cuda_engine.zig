@@ -155,7 +155,10 @@ pub const Engine = struct {
         var load_cache = @import("core").checkpoint.cache.Load.begin(io, e.c.world > 1);
         defer load_cache.deinit();
         if (e.c.rank > 0) return error.RankServesExperts; // ranks past 0 run cuda_worker.serve, not an engine
-        e.c.ck = try @import("cuda_latent_ck.zig").wanted(ctx, e.c, opts.precision);
+        const wanted = @import("cuda_latent_ck.zig").wanted;
+        try @import("cuda_tfq6.zig").admits(io, model_dir, opts.precision, try wanted(ctx, e.c, null));
+        e.c.ck = try wanted(ctx, e.c, opts.precision);
+        e.c.shared_bf16 = try @import("cuda_shared_bf16.zig").stored(gpa, io, model_dir, e.c);
         if (e.c.world > 1 and opts.segments > 1) return error.SegmentsNeedOneRank; // one stream keeps the jobs in order
         if (opts.segments < 1 or opts.segments > segs.MAX) return error.BadSegments;
         e.segments = opts.segments;
@@ -180,7 +183,7 @@ pub const Engine = struct {
             if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
             try e.k.loadModelopt(ctx);
         }
-        if (e.c.salm) try e.k.loadBf16Experts(ctx);
+        if (e.c.salm or e.c.shared_bf16) try e.k.loadBf16Experts(ctx);
         if (e.c.latent > 0) try e.k.loadLatent();
         if (e.c.ck) try e.k.loadCk(ctx);
         // the ranks' lines first: a rank that never comes, refuses, fails or dies is named, not waited on
@@ -205,6 +208,7 @@ pub const Engine = struct {
             return error.ContextUnsupported;
         }) else chunks;
         // ops() reads e.b, made below; the loader uploads and packs and runs no lane matmul
+        try @import("cuda_tfq6.zig").prepare(&e.k, io, model_dir, &e.c, e.segments);
         const load_ops = e.loadOps();
         e.w = weights.load(gpa, io, load_ops, model_dir, e.c, mtp, &e.load_pending) catch |err| {
             if (e.load_pending != null) {
@@ -216,6 +220,7 @@ pub const Engine = struct {
         };
         e.load_has_weights = true;
         errdefer if (!keep_owner) e.w.deinit();
+        if (e.k.tfq6) |*k| try @import("cuda_tfq6.zig").reserve(k, &e.w);
         if (opts.vision) |limits| {
             var problem: []const u8 = "";
             e.vision = (@import("cuda_vision.zig").Vision.init(gpa, io, ctx.d, model_dir, limits, &problem) catch |err| {
@@ -255,7 +260,7 @@ pub const Engine = struct {
             content = null;
             try load_cache.finishAfter(.{ io, try x.finish() }, cuda.tp_watch.ready);
         } else load_cache.finish();
-        if (opts.graphs) try e.capture(mtp);
+        if (opts.graphs) try e.capture(e.w.mtp != null);
         e.heat_gate = heat.Gate.fromEnv() catch |err| {
             std.log.err("TF_HEAT_HIGH and TF_HEAT_LOW: both or neither, in degrees, with low at or under high", .{});
             return err;

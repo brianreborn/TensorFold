@@ -11,10 +11,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const Entry = core.safetensors.Entry;
 
         pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize) !u64 {
-            if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
+            if (!@import("cuda_tp_plan.zig").NS(S).isSupportedWorld(world) or rank >= world) return error.BadRank;
             var store = try wt.Store.open(a, io, dir);
             defer store.deinit();
             const split = try dense_split.applies(&store, world);
+            const shard_head = (world == 2 or world == 4) and try @import("cuda_head.zig").enabled();
             const wm = store.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
             var files: std.StringHashMapUnmanaged(void) = .empty;
             defer files.deinit(a);
@@ -29,20 +30,44 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 defer file.close(io);
                 var tensors = file.names.iterator();
                 while (tensors.next()) |tensor| {
-                    total = try std.math.add(u64, total, try tensorBytes(tensor.key_ptr.*, tensor.value_ptr.*, world, rank, split));
+                    total = try std.math.add(u64, total, try tensorBytesWith(tensor.key_ptr.*, tensor.value_ptr.*, world, rank, split, shard_head));
                 }
             }
             return total;
         }
 
         fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: bool) !u64 {
+            return tensorBytesWith(name, e, world, rank, split, false);
+        }
+
+        fn isHeadWeight(name: []const u8) bool {
+            return std.mem.eql(u8, name, "language_model.lm_head.weight") or std.mem.eql(u8, name, "lm_head.weight");
+        }
+
+        fn tensorBytesWith(name: []const u8, e: Entry, world: usize, rank: usize, split: bool, shard_head: bool) !u64 {
             const bytes: u64 = e.end - e.begin;
             if (wt.hostOnly(name)) return 0;
+            if (shard_head and (world == 2 or world == 4) and e.rank == 2 and isHeadWeight(name) and e.dim(0) % world == 0) {
+                if (e.dtype == .bf16 and e.dim(0) % (world * 128) == 0) return bytes / world;
+                if (e.dtype == .f8_e4m3) {
+                    const codes = try std.math.mul(u64, cuda.mxfp8.padded(e.dim(0) / world), e.dim(1));
+                    return try std.math.add(u64, codes, codes / 32);
+                }
+                if (e.dtype == .u8) {
+                    const codes = try std.math.mul(u64, cuda.nvfp4.padded(e.dim(0) / world), e.dim(1));
+                    return try std.math.add(u64, codes, codes / 8);
+                }
+            }
             if (split) if (try dense_split.headBytes(name, e, world)) |cut| return cut;
             if (split and (e.dtype == .bf16 or e.dtype == .f8_e4m3 or e.dtype == .u8) and e.rank == 2)
                 if (dense_split.axisOf(name)) |axis| return dense_split.residentBytesFor(e.dtype, e.dim(0), e.dim(1), axis, world);
             if (rank != 0 and std.mem.indexOf(u8, name, ".mlp.shared_expert.") != null) return 0;
             if (std.mem.indexOf(u8, name, ".mlp.experts.") != null) {
+                // GPTQ int4 experts: codes and fp16 scales upload as stored; qzeros are checked only
+                if (std.mem.endsWith(u8, name, ".qweight") or std.mem.endsWith(u8, name, ".scales")) {
+                    if (e.rank != 2 or bytes % world != 0) return error.UnexpectedTensor;
+                    return bytes / world;
+                }
                 if (std.mem.endsWith(u8, name, ".weight_scale_2")) return bytes;
                 if (!std.mem.endsWith(u8, name, ".weight")) return 0;
                 if (e.dtype != .u8 or e.rank != 2 or bytes % (8 * world) != 0) return error.UnexpectedTensor;
@@ -88,6 +113,27 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const norm: Entry = .{ .dtype = .bf16, .rank = 1, .shape = .{ 256, 1, 1, 1, 1 }, .begin = 0, .end = 512 };
             try std.testing.expectEqual(@as(u64, 1024), try tensorBytes("model.language_model.layers.3.self_attn.q_norm.weight", norm, 2, 1, false));
             try std.testing.expectEqual(@as(u64, 512), try tensorBytes("model.language_model.layers.0.linear_attn.norm.weight", norm, 2, 1, false));
+        }
+
+        test "rank estimates size GPTQ int4 routed experts as four bits plus an fp16 scale per 128 inputs, not as NVFP4" {
+            // one expert's gate (640 x 2560): qweight int32 [k / 8, n], scales f16 [k / 128, n], qzeros [k/128, n/8]
+            const n = 640;
+            const k = 2560;
+            const qweight: Entry = .{ .dtype = .i32, .rank = 2, .shape = .{ k / 8, n, 1, 1, 1 }, .begin = 0, .end = k / 8 * n * 4 };
+            const scales: Entry = .{ .dtype = .f16, .rank = 2, .shape = .{ k / 128, n, 1, 1, 1 }, .begin = 0, .end = k / 128 * n * 2 };
+            const qzeros: Entry = .{ .dtype = .i32, .rank = 2, .shape = .{ k / 128, n / 8, 1, 1, 1 }, .begin = 0, .end = k / 128 * n / 8 * 4 };
+            const base = "model.language_model.layers.0.mlp.experts.0.gate_proj";
+            // 0.5 bytes a weight and 2 bytes a group of 128: the whole expert at world 1, half of it a rank at world 2
+            const whole: u64 = n * k / 2 + n * k / 128 * 2;
+            try std.testing.expectEqual(whole, try tensorBytes(base ++ ".qweight", qweight, 1, 0, false) + try tensorBytes(base ++ ".scales", scales, 1, 0, false));
+            try std.testing.expectEqual(whole / 2, try tensorBytes(base ++ ".qweight", qweight, 2, 1, false) + try tensorBytes(base ++ ".scales", scales, 2, 1, false));
+            try std.testing.expectEqual(@as(u64, 0), try tensorBytes(base ++ ".qzeros", qzeros, 1, 0, false));
+            // the BF16 MTP experts beside them are host-only and weigh nothing on the device
+            const bf16: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .begin = 0, .end = n * k * 2 };
+            try std.testing.expectEqual(@as(u64, 0), try tensorBytes("mtp.layers.0.mlp.experts.0.gate_proj.weight", bf16, 1, 0, false));
+            // the head's tensors are counted as stored
+            const head: Entry = .{ .dtype = .i32, .rank = 2, .shape = .{ k / 8, 248320, 1, 1, 1 }, .begin = 0, .end = k / 8 * 248320 * 4 };
+            try std.testing.expectEqual(@as(u64, k / 8 * 248320 * 4), try tensorBytes("lm_head.qweight", head, 1, 0, false));
         }
 
         test "rank estimates under the dense split count each rank's out-projection output rows, padded as BF16 packing pads" {
@@ -161,6 +207,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try std.testing.expectEqual(@as(u64, 1280 * 3072 * 9 / 8), try tensorBytes("model.language_model.layers.0.linear_attn.out_proj.weight", out_fp4, 2, rank, true));
             }
             try std.testing.expectEqual(@as(u64, 2560 * 3072 * 9 / 8), try tensorBytes("model.language_model.layers.0.linear_attn.out_proj.weight", out_fp4, 1, 0, false));
+        }
+
+        test "sharded lm_head divides BF16, MXFP8 and NVFP4 head bytes across 2 or 4 ranks" {
+            const bf16: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 512, 2560, 1, 1, 1 }, .begin = 0, .end = 512 * 2560 * 2 };
+            try std.testing.expectEqual(@as(u64, 128 * 2560 * 2), try tensorBytesWith("language_model.lm_head.weight", bf16, 4, 0, false, true));
+            try std.testing.expectEqual(@as(u64, 256 * 2560 * 2), try tensorBytesWith("lm_head.weight", bf16, 2, 1, false, true));
+            try std.testing.expectEqual(@as(u64, 512 * 2560 * 2), try tensorBytesWith("lm_head.weight", bf16, 4, 0, false, false));
+            const nvfp4: Entry = .{ .dtype = .u8, .rank = 2, .shape = .{ 512, 1280, 1, 1, 1 }, .begin = 0, .end = 512 * 1280 };
+            try std.testing.expectEqual(@as(u64, 128 * 1280 * 9 / 8), try tensorBytesWith("language_model.lm_head.weight", nvfp4, 4, 0, false, true));
+            const mxfp8: Entry = .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ 512, 2560, 1, 1, 1 }, .begin = 0, .end = 512 * 2560 };
+            try std.testing.expectEqual(@as(u64, 128 * 2560 * 33 / 32), try tensorBytesWith("lm_head.weight", mxfp8, 4, 0, false, true));
         }
     };
 }

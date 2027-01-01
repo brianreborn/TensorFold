@@ -22,6 +22,8 @@ const Plan = struct {
     a: std.mem.Allocator,
     gpa: std.mem.Allocator, // a packed upload's expected bytes, freed once compared
     ck: *core.Checkpoint,
+    io: std.Io,
+    dir: []const u8,
     cuts: std.ArrayList(Cut) = .empty,
 
     fn rows(p: *Plan, comptime fmt: []const u8, args: anytype, lo: usize, hi: usize, to: DType) !void {
@@ -112,6 +114,14 @@ fn layer(p: *Plan, c: *const Config, s: glm.shard.Share, i: u32, what: []const u
     if (std.mem.startsWith(u8, what, "kda.")) return kda(p, c, s, i, what[4..]);
     if (std.mem.startsWith(u8, what, "dsa.")) return dsa(p, c, s, i, what[4..]);
     if (std.mem.startsWith(u8, what, "moe.")) return moe(p, c, s, i, what[4..]);
+    if (eql(what, "mlp.gu")) { // a dense MLP stored bf16: [gate | up] by the rank's rows
+        inline for (.{ "gate", "up" }) |x| try p.rows(L ++ "mlp." ++ x ++ "_proj.weight", .{i}, s.dense.lo, s.dense.hi, .bf16);
+        return .cut;
+    }
+    if (eql(what, "mlp.down")) {
+        try p.cols(L ++ "mlp.down_proj.weight", .{i}, s.dense.lo, s.dense.hi);
+        return .cut;
+    }
     if (std.mem.startsWith(u8, what, "mlp.") and (std.mem.endsWith(u8, what, ".words") or std.mem.endsWith(u8, what, ".scales"))) {
         return denseMade(p, c, s, i, what);
     }
@@ -162,7 +172,7 @@ fn dsa(p: *Plan, c: *const Config, s: glm.shard.Share, i: u32, what: []const u8)
         const per = try p.outer(at ++ "kv_b_proj.weight", .{i}) / c.mla_heads; // a head's keys, then its values
         const keys = per - dv;
         const kv = try std.fmt.allocPrint(p.a, at ++ "kv_b_proj", .{i});
-        const mx = (try p.ck.get(try std.fmt.allocPrint(p.a, "{s}.weight", .{kv}))).dtype == .f8_e4m3; // MTP's MXFP8
+        const mx = (try p.ck.get(try std.fmt.allocPrint(p.a, "{s}.weight", .{kv}))).dtype == .f8_e4m3; // stored MXFP8
         var wide: std.ArrayList(u8) = .empty;
         errdefer wide.deinit(p.gpa);
         for (h.lo..h.hi) |head| {
@@ -187,7 +197,7 @@ fn dsa(p: *Plan, c: *const Config, s: glm.shard.Share, i: u32, what: []const u8)
     return .cut;
 }
 
-/// MXFP8 `module`'s rows [lo, hi) widened to bf16 bytes onto `out`, as the loader widens an MTP layer's kv_b.
+/// MXFP8 `module`'s rows [lo, hi) widened to bf16 bytes onto `out`, as the loader widens a kv_b.
 fn widen(p: *Plan, module: []const u8, lo: usize, hi: usize, out: *std.ArrayList(u8)) !void {
     const MX = glm.weights.formats.mxfp8;
     const t = try MX.Mxfp8.read(p.ck, module);
@@ -204,6 +214,8 @@ fn moe(p: *Plan, c: *const Config, s: glm.shard.Share, i: u32, what: []const u8)
         try p.whole(at ++ "gate.weight", .{i}, .bf16);
     } else if (eql(what, "bias")) {
         try p.whole(at ++ "gate.e_score_correction_bias", .{i}, .f32);
+    } else if (std.mem.startsWith(u8, what, "tfq6.")) {
+        return .{ .made = try @import("glm_loader_tfq6.zig").made(p, c, s, i, what["tfq6.".len..]) };
     } else if (eql(what, "experts.up") or eql(what, "experts.down")) {
         return expertsMade(p, c, s, i, eql(what, "experts.up"));
     } else if (eql(what, "experts.up_scale") or eql(what, "experts.down_scale")) {
@@ -437,7 +449,7 @@ const Tamper = struct { name: ?[]const u8, done: usize = 0, caught: usize = 0 };
 /// Rank `rank` of `world` loaded, each upload compared: how many differ or are not known, one more if none was.
 fn rankGate(gpu: check.Gpu, a: std.mem.Allocator, ck: *core.Checkpoint, c: *const Config, m: *glm.forward.Modules, stream: cuda.Stream, dir: []const u8, layers: []const u32, rank: usize, world: usize, tamper: *Tamper) !usize {
     const s = try glm.shard.Share.of(c, rank, world);
-    var w = try glm.weights.load(gpu.gpa, gpu.io, gpu.d, stream, m.tools(), dir, c.*, s, layers, true);
+    var w = try glm.weights.load(gpu.gpa, gpu.io, gpu.d, stream, m.tools(), dir, c.*, s, layers, .full);
     defer w.deinit();
     var bad: usize = 0;
     var cut: usize = 0;
@@ -445,7 +457,7 @@ fn rankGate(gpu: check.Gpu, a: std.mem.Allocator, ck: *core.Checkpoint, c: *cons
     var bytes: usize = 0;
     var left: std.ArrayList([2][]const u8) = .empty;
     for (w.named.items) |n| {
-        var p: Plan = .{ .a = a, .gpa = gpu.gpa, .ck = ck };
+        var p: Plan = .{ .a = a, .gpa = gpu.gpa, .ck = ck, .io = gpu.io, .dir = dir };
         const how = plan(&p, c, s, n.name) catch |e| {
             std.debug.print("FAIL TP={d} rank {d} {s}: {t}\n", .{ world, rank, n.name, e });
             bad += 1;
@@ -517,8 +529,9 @@ pub fn run(gpu: check.Gpu, dir: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const text = try std.Io.Dir.cwd().readFileAlloc(gpu.io, try std.fs.path.join(a, &.{ dir, "config.json" }), a, .limited(1 << 24));
-    const c = try glm.config.parse(a, text);
-    var m = try glm.forward.Modules.load(gpu.d, gpu.ctx, try glm.experts.wantsBlock32(a, text), false, false);
+    var c = try glm.config.parse(a, text);
+    if (glm.tfq6.has(gpu.gpa, gpu.io, dir, &c)) c.enableTfqAlign(); // as the engine cuts beside TFQ v6 shards
+    var m = try glm.forward.Modules.load(gpu.d, gpu.ctx, try glm.experts.wantsBlock32(a, text), false, false, null);
     defer m.deinit();
     var stream = try cuda.Stream.init(gpu.d, false);
     defer stream.deinit();

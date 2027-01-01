@@ -217,7 +217,7 @@ const Stop = struct {
         return emitted.len >= @as(*const Stop, @ptrCast(@alignCast(p))).after;
     }
 };
-pub const Run = struct { depth: u32 = 0, pattern: u32 = 0, stop: ?*Stop = null, want: []const u32 = &.{}, real: bool = false };
+pub const Run = struct { depth: u32 = 0, pattern: u32 = 0, stop: ?*Stop = null, want: []const u32 = &.{}, real: bool = false, prompt: []const u32 = &prompt };
 
 /// Seeded draft weights: norms near one, matrices and conv taps small, so every op moves the rows.
 pub fn seed(store: *fixtures.Store) void {
@@ -266,7 +266,7 @@ pub fn replies(f: *Fx, streams: usize, r: Run, taps: *Taps) ![][]u32 {
     taps.streams = ss;
     for (ss, 0..) |*s, i| s.* = try L.Stream.init(a, .{
         .id = "abcdefghijklmnopqrstuvwxyz"[i..][0..1],
-        .prompt = &prompt,
+        .prompt = r.prompt,
         .max_new = 20,
         .drafts = r.depth > 0,
         .stop_check = if (i == 0 and r.stop != null) @as(?L.stream.StopCheck, .{ .ptr = r.stop.?, .check = Stop.check }) else null,
@@ -488,5 +488,8 @@ test "Qwen4 DFlash2 Metal kernel-owned buffers join the draft budget before lane
     defer graph.deinit();
     for ([_]usize{ 1, 2, 4 }) |streams| {
         try t.expectEqual(Serve.deviceBytes(&graph, streams) + Budget.draftKernelBytes(), WithBudget.deviceBytes(&graph, streams));
+        try t.expectEqual(Serve.deviceBytes(&graph, streams), Serve.deviceBytesFor(&graph, streams, 0));
+        const extra_rings = streams * (E.ringRows(512, 0) - E.ringRows(16, 0)) * E.tapRowBytes(graph.config.tapIds().len, graph.config.hidden);
+        try t.expectEqual(Serve.deviceBytes(&graph, streams) + extra_rings, Serve.deviceBytesFor(&graph, streams, 512));
     }
 }

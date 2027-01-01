@@ -18,6 +18,7 @@ const ph = @import("phases.zig");
 const rowtab = @import("rowtab.zig");
 const slots_device = @import("dspark_slots_device.zig");
 const slots_ingest = @import("dspark_slots_ingest.zig");
+const full_mk = @import("dspark_full_markov.zig");
 
 pub const Error = error{ Slots, NotAPrefix, CandidateWidth, Unbound };
 
@@ -54,6 +55,8 @@ pub const SlotPass = struct {
     digest: u64 = 0,
     /// TF_DSV41_DRAFT_GRAPHS (dspark_dev.zig): candidates on the device, each pass size graphed; null: the host step
     dev: ?*dsd.Dev = null,
+    /// TF_DSV41_DRAFT_FULL_MARKOV=1: opt-in full-vocabulary Markov chain before top-k selection (default off).
+    full_markov: full_mk.State = .{},
     /// the group being issued: its first row in the round (the device step's region)
     cur_at: usize = 0,
     /// the group being issued: its slot count (its program)
@@ -102,10 +105,20 @@ pub const SlotPass = struct {
     pub const scr_mem = scr_acc + 48;
     pub const scr_len = scr_mem + 16 * 48;
 
+    /// Multi-slot DSpark pass options: pin batch-invariant dispatch so slot grouping preserves solo order.
+    pub fn slotOptions(f: *const fwd.Forward) @import("block.zig").Options {
+        var o = f.opts;
+        o.batch_invariant = true;
+        o.preserve_grouped_dense = true;
+        o.mhc_pf_rows = 0;
+        return o;
+    }
+
     /// The roles several-slot passes add to the forward's plan: stacked rings, each pass size's statics and rows.
     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
         const n: i64 = f.cfg.dspark_block;
-        for (1..group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, n, @intCast(k), nslots));
+        const so = slotOptions(f);
+        for (1..group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, so, n, @intCast(k), nslots));
         // the overlapped ingests' own scratch, at a row window's most rows a slot
         const ovl = try overlapFromEnv();
         if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots })));
@@ -191,9 +204,13 @@ pub const SlotPass = struct {
         @memset(x.valid, 0);
         const a = x.arena.allocator();
         x.programs = try a.alloc([]const calls.Call, group);
-        for (x.programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(n), @intCast(k), nslots);
+        const so = slotOptions(f);
+        for (x.programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, so, @intCast(n), @intCast(k), nslots);
+        x.full_markov.enabled = one.full_markov.enabled;
         const mode = try dsd.modeFromEnv();
-        if (mode != .host) {
+        if (x.full_markov.enabled) {
+            if (mode != .host and !quiet) std.log.scoped(.dsv41).warn("slot drafts: TF_DSV41_DRAFT_FULL_MARKOV=1 bypasses top-64 TF_DSV41_DRAFT_GRAPHS shortlist", .{});
+        } else if (mode != .host) {
             const r = f.runner;
             if (r.kernels.others(r.stream).f.ds_cands == null) {
                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
@@ -289,6 +306,7 @@ pub const SlotPass = struct {
             if (x.dstats.device_starts + x.dstats.device_dropped > 0) std.log.scoped(.dsv41).info("slot drafts: {d} speculative rounds started from the device pick, {d} unused", .{ x.dstats.device_starts, x.dstats.device_dropped });
             d.deinit();
         }
+        x.full_markov.deinit(gpa);
         if (x.send) |*b| b.free();
         if (x.gathered) |*b| b.free();
         inline for (.{ "valid", "h64", "h32", "cand", "cval", "hid", "logits", "hid16", "packed_", "all", "ids" }) |name| gpa.free(@field(x, name));
@@ -405,6 +423,10 @@ pub const SlotPass = struct {
             for (idx, 0..) |i, j| {
                 const a = asks[i];
                 const o = out[i];
+                if (x.full_markov.enabled) {
+                    try x.full_markov.finishSlot(x.gpa, scratch.allocator(), x.f, x.f.runner, x.one.markov, x.one.conf != null, j * n, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf, o.cand, o.base);
+                    continue;
+                }
                 const cd = x.cand[j * n * c ..][0 .. n * c];
                 const cv = x.cval[j * n * c ..][0 .. n * c];
                 try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);

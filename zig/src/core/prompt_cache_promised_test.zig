@@ -176,3 +176,83 @@ test "queued cache: spares: an exact-byte reuse hook cannot evict before a futil
     try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
     try std.testing.expect(s.find(&idle, &.{}, &.{}) != null);
 }
+
+test "queued cache: trim idle pool storage and retry a snapshot once after allocation pressure" {
+    const t = std.testing;
+    for (0..6) |scenario| {
+        var f: Fake = .{ .gpa = a };
+        var s = pc.Store.init(a, f.pooled(), .{ .min_prompt = 0 }, 400);
+        defer s.deinit();
+        const x = fill(100);
+        const y = fill(200);
+        try put(&f, &s, &x, 12);
+        const first = s.entries.items[0];
+        _ = f.pass(&s, y[0..16], .{});
+        f.spare_bytes = if (scenario == 2) 0 else 70;
+        f.oom_saves = if (scenario == 3) 0 else if (scenario == 1) 2 else 1;
+        if (scenario == 5) f.pressure = error.PoolFull;
+        f.fail_save = scenario == 3;
+        if (scenario == 4) s.reservation_guard = .{ .ctx = &f, .needed = none, .promised = .{ .bytes = 1 } };
+        defer s.reservation_guard = null;
+        try t.expectEqual((scenario == 0 or scenario == 5), s.keepBorn(&y, 16, 16, null, &.{}, &.{}));
+        try t.expectEqual(@as(usize, if (scenario <= 1 or scenario == 5) 2 else 1), f.save_calls);
+        try t.expectEqual(@as(u64, if (scenario == 3 or scenario == 4) 70 else 0), f.spare_bytes);
+        try t.expectEqual(@as(usize, if ((scenario == 0 or scenario == 5)) 2 else 1), f.live);
+        try t.expectEqual(@as(u64, if ((scenario == 0 or scenario == 5)) 208 else 102), s.held);
+        try t.expectEqual(@as(u64, if ((scenario == 0 or scenario == 5)) 0 else 1), s.counts.failed);
+        try t.expectEqual(0, s.counts.evicted);
+        try t.expect(s.entries.items[0] == first);
+    }
+}
+
+// Model a single whole backing allocation: a save can take more than its fresh estimate.
+const WholeBacking = struct {
+    spare: u64 = 1024,
+    charge: u64 = 0,
+
+    fn from(ptr: *anyopaque) *WholeBacking {
+        return @ptrCast(@alignCast(ptr));
+    }
+    fn bytes(_: *anyopaque, _: u32) u64 {
+        return 900;
+    }
+    fn save(ptr: *anyopaque, _: ?*anyopaque, _: u32) !pc.Saved {
+        const pool = from(ptr);
+        pool.charge = 100 + @max(pool.spare, 800);
+        pool.spare = 0;
+        return ptr;
+    }
+    fn charged(_: *anyopaque, saved: pc.Saved) u64 {
+        return from(saved).charge;
+    }
+    fn spareBytes(ptr: *anyopaque) u64 {
+        return from(ptr).spare;
+    }
+    fn trim(ptr: *anyopaque, room: u64) void {
+        const pool = from(ptr);
+        if (pool.spare > room) pool.spare = 0;
+    }
+    fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {}
+    fn drop(_: *anyopaque, _: pc.Saved) void {}
+};
+
+test "queued cache: an empty store cannot spend promised room on oversized backing" {
+    const P = WholeBacking;
+    var pool: P = .{};
+    var s = pc.Store.init(a, .{ .ptr = &pool, .vtable = &.{
+        .bytes = P.bytes,
+        .save = P.save,
+        .charged = P.charged,
+        .spare = P.spareBytes,
+        .trim = P.trim,
+        .restore = P.restore,
+        .drop = P.drop,
+    } }, .{ .min_prompt = 0 }, 2000);
+    defer s.deinit();
+    const promised = 1100;
+    s.reservation_guard = .{ .ctx = &pool, .needed = none, .promised = .{ .bytes = promised } };
+    defer s.reservation_guard = null;
+    try std.testing.expect(s.keepBorn(&.{ 200, 201 }, 2, 2, null, &.{}, &.{}));
+    try std.testing.expectEqual(@as(u64, 900), s.held);
+    try std.testing.expectEqual(s.budget, s.held + s.spare() + promised);
+}

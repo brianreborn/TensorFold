@@ -13,6 +13,7 @@ const Disk = disk_mod.Disk;
 const jobs = @import("jobs.zig");
 const Job = jobs.Job;
 const miss = @import("store_miss.zig");
+const delta = @import("store_delta.zig");
 
 pub const none = prefix.none;
 
@@ -55,6 +56,10 @@ pub const Extra = struct {
     file: bool = false,
     used: u64 = 0,
     origin: ?pool_mod.Origin = null,
+    /// RAM ancestor whose full pages this entry adopted (for bit-exact delta lineage)
+    parent: ?pool_mod.Parent = null,
+    gen: u64 = 0,
+    file_gen: u64 = 0,
     /// a newer entry of its chain was parked from RAM: writing this one again is redundant
     covered_by: bool = false,
     kind: u32 = 0,
@@ -110,11 +115,14 @@ pub const Store = struct {
     pending: std.ArrayList(*Job) = .empty,
     scratch: std.ArrayList(Digest) = .empty,
     stats: Stats = .{},
+    /// parks whose file this rank's disk refused: the entry left the cache
+    refused_parks: u64 = 0,
     /// Entries removed lately, oldest overwritten: a later `find` names them instead of `prompt_changed`.
     removed: [64]Gone = @splat(.{}),
     removed_next: u8 = 0,
     /// The last `find`'s miss account; a request attaches it to its reply.
     last: Miss = .{},
+    delta: delta.State = .{},
 
     pub fn init(gpa: std.mem.Allocator, io: Io, pool: *Pool, pages: PageStore, d: ?*Disk, policy: Policy) !Store {
         var s: Store = .{ .gpa = gpa, .io = io, .pool = pool, .pages = pages, .index = Index.init(gpa, pool.page), .disk = d, .policy = policy };
@@ -132,11 +140,16 @@ pub const Store = struct {
 
     pub fn deinit(s: *Store) void {
         if (s.runner) |r| {
-            for (s.pending.items) |j| r.wait(j);
+            for (s.pending.items) |j| {
+                r.wait(j);
+                if (s.disk) |d| {
+                    if (j.kind == .restore) d.pinExtents(j.extents, -1) else delta.unpinBase(d, j);
+                }
+            }
             r.deinit();
             s.gpa.destroy(r);
         }
-        for (s.pending.items) |j| j.deinit(s.gpa);
+        for (s.pending.items) |j| j.discard(s.gpa, s.pool);
         s.pending.deinit(s.gpa);
         for (s.index.entries.items) |*e| if (e.live) {
             if (e.extra.bounded) |b| b.vtable.release(b.ptr);
@@ -232,6 +245,8 @@ pub const Store = struct {
         errdefer ext.deinit(s.gpa);
         try d.extents(e.key, &ext);
         j.extents = try ext.toOwnedSlice(s.gpa);
+        d.pinExtents(j.extents, 1);
+        errdefer d.pinExtents(j.extents, -1);
         const np = pool_mod.pagesFor(e.pos, s.pool.page);
         j.lists = try s.familyLists(slot.mapped()[0..np], 0, false);
         j.sink = .{ .store = s.pages, .families = s.pool.layout.families, .page = s.pool.page, .world = s.pool.world, .rank = s.pool.rank, .pages = j.lists };
@@ -285,40 +300,29 @@ pub const Store = struct {
         if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
         const page = s.pool.page;
         const npages = pool_mod.pagesFor(e.pos, page);
-        var base: ?Digest = null;
-        var first: u32 = 0;
-        if (s.policy.delta) if (e.extra.origin) |o| if (o.pages > 0) {
-            var r = d.get(o.key);
-            while (r) |rec| : (r = if (rec.base == disk_mod.none) null else &d.recs.items[rec.base]) {
-                if (rec.first_page < o.pages) break;
-            }
-            if (r) |rec| if (rec.depth < d.opts.max_chain) {
-                base = rec.key;
-                first = o.pages;
-            };
-        };
+        const choice = delta.choose(s, d, id);
         const j = try s.gpa.create(Job);
-        j.* = .{ .kind = .park, .entry = id };
+        j.* = .{ .kind = .park, .entry = id, .depth = choice.depth, .base_pending = choice.base_job != null };
         errdefer j.deinit(s.gpa);
         j.ids = try s.gpa.alloc(i32, e.pos);
         try s.index.idsOf(id, j.ids);
-        j.lists = try s.familyLists(e.extra.pages, first, true);
+        j.lists = try s.familyLists(e.extra.pages, choice.first_page, true);
         j.blobs = try e.extra.bounded.?.vtable.blobs(e.extra.bounded.?.ptr, s.gpa);
-        j.src = .{ .key = e.key, .base = base, .tag = e.tag, .kind = e.extra.kind, .page = page, .pos = e.pos, .first_page = first, .npages = npages, .ids = j.ids[first * page ..], .store = s.pages, .fence = try s.pages.fence(), .families = s.pool.layout.families, .pages = j.lists, .blobs = j.blobs, .measure = e.extra.bounded.?.logical_bytes orelse e.extra.bounded.?.vtable.nbytes(e.extra.bounded.?.ptr) };
+        j.src = .{ .key = e.key, .base = choice.base, .tag = e.tag, .kind = e.extra.kind, .page = page, .pos = e.pos, .first_page = choice.first_page, .npages = npages, .ids = j.ids[choice.first_page * page ..], .store = s.pages, .fence = try s.pages.fence(), .families = s.pool.layout.families, .pages = j.lists, .blobs = j.blobs, .measure = e.extra.bounded.?.logical_bytes orelse e.extra.bounded.?.vtable.nbytes(e.extra.bounded.?.ptr) };
         try s.pending.append(s.gpa, j);
         errdefer _ = s.pending.pop(); // a job the tier never queued must not stay where settle and deinit wait on it
-        if (base) |b| d.get(b).?.refs += 1; // held while the job runs: a trim cannot take the base
-        errdefer if (base) |b| {
-            d.get(b).?.refs -= 1;
-        };
+        delta.pinBase(d, j);
+        errdefer delta.unpinBase(d, j);
         e.extra.job = j;
         errdefer e.extra.job = null;
-        try s.runner.?.submit(j);
+        try s.runner.?.submitAfter(j, choice.base_job);
+        delta.notePark(s, d, id, choice);
         return j;
     }
 
     /// Settles a finished job at the plan's point: a park registers its file, a restore returns the bounded state.
-    pub fn settle(s: *Store, j: *Job) !?disk_mod.Restored {
+    pub fn settle(s: *Store, j: *Job) anyerror!?disk_mod.Restored {
+        if (j.kind == .park and j.base_pending) if (j.src.base) |b| try delta.settleBase(s, b);
         s.runner.?.wait(j);
         defer {
             for (s.pending.items, 0..) |p, i| if (p == j) {
@@ -330,12 +334,15 @@ pub const Store = struct {
         const d = s.disk.?;
         switch (j.kind) {
             .park => {
-                if (j.src.base) |b| d.get(b).?.refs -= 1;
+                delta.unpinBase(d, j);
                 const e = s.index.get(j.entry);
                 e.extra.job = null;
-                if (j.err) |err| return err; // the entry stays in RAM; the .tmp is gone
+                if (try delta.dropFailedPark(s, d, j)) return null;
+                errdefer delta.failPendingChildren(s, j.src.key);
                 _ = try d.register(&j.src, j.size);
+                delta.pinPendingChildren(s, d, j.src.key);
                 e.extra.file = true;
+                e.extra.file_gen = e.extra.gen;
                 s.stats.parks += 1;
                 if (j.src.base != null) s.stats.delta_parks += 1;
                 s.stats.park_ns += j.elapsed_ns;
@@ -350,15 +357,17 @@ pub const Store = struct {
                 return null;
             },
             .restore => {
+                d.pinExtents(j.extents, -1);
                 if (j.err) |err| {
-                    // the slot as before the restore: empty, its reservation kept
-                    _ = try s.pool.slots.items[j.slot].truncate(0);
+                    // the slot as before the restore: empty, its reservation kept (quarantine if H2D drain failed)
+                    _ = if (j.writes_drained) try s.pool.slots.items[j.slot].truncate(0) else try s.pool.slots.items[j.slot].quarantine();
                     return err;
                 }
                 const e = s.index.get(j.entry);
                 d.touch(e.key);
                 s.touch(j.entry);
                 s.pool.slots.items[j.slot].origin = .{ .key = e.key, .pages = @intCast(e.pos / s.pool.page) };
+                s.pool.slots.items[j.slot].parent = null;
                 s.stats.hits_disk += 1;
                 s.stats.restore_ns += j.elapsed_ns;
                 const r = j.restored;
@@ -425,6 +434,19 @@ pub const Store = struct {
     pub fn drop(s: *Store, id: u32) !void {
         try s.leaveRam(id);
         s.stats.drops += 1;
+    }
+
+    /// Removes this rank's copy of a failed restore's logical entry without touching an unrelated divergent id.
+    pub fn forgetDamaged(s: *Store, id: u32, want: ?@import("restore.zig").Want) !void {
+        var gone: ?u32 = null;
+        if (want) |w| {
+            if (s.index.has(id) and s.index.holds(id, w.pos, w.key)) gone = id else if (s.index.lookup(w.key)) |lid| {
+                if (s.index.holds(lid, w.pos, w.key)) gone = lid;
+            }
+        } else if (s.index.has(id) and s.index.get(id).live) gone = id;
+        const tid = gone orelse return;
+        if (s.index.get(tid).ram) try s.drop(tid);
+        if (s.index.get(tid).live) try s.forget(tid);
     }
 
     /// Lets go of a RAM entry: dropped when covered, parked if the tier takes it, else dropped; returns a started park.
@@ -525,26 +547,9 @@ pub const Store = struct {
         return gone;
     }
 
-    /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
-    pub fn planSpill(s: *Store, need: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
-        out.clearRetainingCapacity();
-        var avail = s.pool.available();
-        if (avail >= need) return true;
-        var left: std.AutoHashMapUnmanaged(u32, u16) = .empty;
-        defer left.deinit(s.gpa);
-        var id = s.oldest;
-        while (id != none and avail < need) : (id = s.index.get(id).extra.newer) {
-            if (std.mem.indexOfScalar(u32, keep, id) != null or s.index.get(id).extra.job != null) continue;
-            try out.append(s.gpa, id);
-            for (s.index.get(id).extra.pages) |pg| {
-                const g = try left.getOrPut(s.gpa, pg);
-                if (!g.found_existing) g.value_ptr.* = s.pool.refs[pg];
-                g.value_ptr.* -= 1;
-                if (g.value_ptr.* == 0) avail += 1; // split: a page of the scarcer residue may count for less; the check below decides
-            }
-        }
-        return avail >= need;
-    }
+    pub const planSpill = @import("store_spill.zig").planSpill;
+    pub const evictNamed = @import("store_spill.zig").evictNamed;
+    pub const makeRoom = @import("store_spill.zig").makeRoom;
 
     /// Rebuilds NVMe entries on restart (single rank); split tiers use reconcileSplit with rank agreement.
     pub fn reconcile(s: *Store) !u32 {

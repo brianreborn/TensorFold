@@ -1,5 +1,6 @@
 //! The EXL3 routed experts (exl3/experts.cu's device code): the group, the grouped GEMMs, the epilogues.
 const std = @import("std");
+const abi = @import("abi.zig");
 const driver = @import("driver.zig");
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
@@ -15,18 +16,20 @@ const Stream = stream_.Stream;
 pub const DType = exl3.DType;
 pub const Codebook = exl3.Codebook;
 pub const prompt = @import("exl3_prompt.zig");
+/// Minimum GPU SM count for narrow 64/32-column k8 decode tiles (keeps 48-SM GPUs on 128-col grouped).
+pub const high_sm_min: usize = 96;
 
 /// One layer's routed experts (experts.py's Exl3RoutedExperts): per-expert trellis pointers, stacked scales, the clamp.
 pub const Layer = struct {
     gate: u64, // int64 [E], one trellis pointer per expert
     up: u64,
     down: u64,
-    gate_k2: u64, // int32 [E], half-bits a value (2 * bits)
+    gate_k2: u64, // int32 [E], half-bits a value (2 * bits); FITQ: fitq2_tiles.Side.entry's, with the expert's share
     up_k2: u64,
     down_k2: u64,
     suh_g: u64, // fp16 [E, D]
     suh_u: u64,
-    svh_g: u64, // fp16 [E, I]
+    svh_g: u64, // fp16 [E, I]; FITQ's widths (exl3.fitq) take fp32 s_row, each with its output's sign
     svh_u: u64,
     suh_d: u64, // fp16 [E, I]
     svh_d: u64, // fp16 [E, D]
@@ -46,6 +49,7 @@ pub const Layer = struct {
     act_mode: i32 = 0, // 3: softcaps
     alpha: f32 = 0, // SwiGLU-OAI's sigmoid scale (act_mode 2)
     caps: [2]f32 = .{ 0, 0 }, // the gate and up softcaps (act_mode 3, Inkling 2)
+    fitq: ?exl3.fitq2_tiles.Tables = null, // a FITQ layer's checked tables: launches take their addresses, not those above
 };
 
 /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
@@ -56,7 +60,7 @@ pub const Items = struct {
     reject_invalid: bool = false, // true: omit picks outside [0, l.experts), as Inkling's old group did
 };
 
-/// What one projection launches (experts.py default_config): the 8-tile 4-warp K splits, shape-fixed; n % 128 required.
+/// Select the split count for a projection.
 pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
     const cands = [_]usize{ if (gateup) 4 else 1, 2, 1 };
     for (cands) |sk| {
@@ -139,6 +143,37 @@ fn carve(base: u64, l: Layer, rows: usize, slots: usize, y_pair: usize) !Scratch
     return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = y, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
 }
 
+/// The FITQ widths the grouped kernel is built at, 2 * bits.
+pub const fitq_halves = [_]u32{ 4, 5, 8 };
+
+fn fitqIndex(k2: u32) !usize {
+    for (fitq_halves, 0..) |h, i| if (k2 == exl3.fitq + h) return i;
+    return error.UnsupportedExl3Width;
+}
+
+/// `l` as it is launched: a FITQ layer's tile and width tables are its checked ones.
+pub fn bound(l: Layer) Layer {
+    const t = l.fitq orelse return l;
+    var b = l;
+    b.gate, b.up, b.down = .{ t.gate.ptrs, t.up.ptrs, t.down.ptrs };
+    b.gate_k2, b.up_k2, b.down_k2 = .{ t.gate.entries, t.up.entries, t.down.entries };
+    return b;
+}
+
+/// A FITQ layer's grouped kernels for gate/up and for down; null for EXL3, an error where its widths disagree.
+pub fn fitqKernels(l: Layer) !?[2]usize {
+    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) < exl3.fitq) return if (l.fitq == null) null else error.UnsupportedExl3Width;
+    const w = prompt.widths(l);
+    if (l.codebook != .mul1 or l.act_mode != 0 or l.mixed_gu != 0 or l.mixed_d != 0) return error.UnsupportedExl3Width;
+    const at = .{ try fitqIndex(w.gu), try fitqIndex(w.d) };
+    if (!(l.fitq orelse return error.UncheckedFitqTables).fits(l, w.gu, w.d)) return error.UncheckedFitqTables;
+    return at;
+}
+
+fn fitqUnit(i: usize) f32 {
+    return exl3.fitq2_tiles.unit(exl3.fitq + fitq_halves[i]).?;
+}
+
 /// The loaded kernels.
 pub const Experts = struct {
     mod: Module,
@@ -147,7 +182,17 @@ pub const Experts = struct {
     grouped: [3]Function, // one per codebook
     gateup: Function,
     down_combine: Function,
+    fitq: [fitq_halves.len]Function = undefined, // FITQ 2.0's grouped products, a width each
+    fitq_gateup: Function = undefined, // and their two output steps
+    fitq_down: Function = undefined,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
+    k8_nt4: Function = undefined, // tf_exl3_grouped_mul1_k8_nt4: 4-bit mul1, 64 columns
+    k8_nt2: Function = undefined, // tf_exl3_grouped_mul1_k8_nt2: 4-bit mul1, 32 columns
+    sm_count: usize = 0, // GPU SM count; narrow k8 tiles activate at >= high_sm_min SMs
+    /// tf_exl3_down_items_2: a 16-pair item's down projection and its rows' end in one program (mul1, one K split).
+    down_items: ?Function = null,
+    /// tf_exl3_gateup_fold_2: an item's gate or up sums over all four K splits in one program (mul1, 16-pair items).
+    gateup_fold: ?Function = null,
     capped: Function = undefined, // the gate/up epilogue for act_mode 3
     prompt: prompt.Kernels = undefined,
     plan_rotate: Function = undefined,
@@ -179,9 +224,24 @@ pub const Experts = struct {
         };
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.wide = try e.mod.function("tf_exl3_grouped_wide_2");
+        e.k8_nt4 = try e.mod.function("tf_exl3_grouped_mul1_k8_nt4");
+        e.k8_nt2 = try e.mod.function("tf_exl3_grouped_mul1_k8_nt2");
         e.capped = try e.mod.function("tf_exl3_gateup_capped");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+        inline for (&e.fitq, fitq_halves) |*f, h| f.* = try e.mod.function(std.fmt.comptimePrint("tf_exl3_grouped_fitq_{d}", .{h}));
+        e.fitq_gateup = try e.mod.function("tf_exl3_gateup_fitq");
+        e.fitq_down = try e.mod.function("tf_exl3_down_fitq");
+        var dev: abi.Device = 0;
+        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        var sms: c_int = 0;
+        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
+        e.sm_count = @intCast(@max(sms, 1));
         return e;
+    }
+
+    pub fn loadItemKernels(e: *Experts) !void {
+        e.down_items = try e.mod.function("tf_exl3_down_items_2");
+        e.gateup_fold = try e.mod.function("tf_exl3_gateup_fold_2");
     }
 
     pub fn unload(e: *Experts) void {
@@ -199,7 +259,8 @@ pub const Experts = struct {
     }
 
     /// run() on an item plan (`it`): the grouped kernels in standard mode, the slot rows in `ey` (0: scratch y).
-    pub fn runWith(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items) !void {
+    pub fn runWith(e: *const Experts, s: Stream, layer: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items) !void {
+        const l = bound(layer);
         const d = l.dims;
         const w = l.width;
         const slots = sc.slots;
@@ -230,6 +291,8 @@ pub const Experts = struct {
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
+        const fitq = try fitqKernels(l);
+        if (fitq != null and wide) return error.TileNotBuilt;
         const proj = if (wide) e.wide else e.grouped[@backingInt(l.codebook)];
         const cols: usize = if (wide) 64 else 128;
         const std_a: i32 = if (items) 1 else 0;
@@ -263,11 +326,21 @@ pub const Experts = struct {
         r.add(i32d(d));
         r.add(i32d(slots));
         r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
 
+        // Finish four gate/up splits in the original order within one block.
+        const fold: ?Function = if (fitq == null and !l.shared_input and items and !wide and l.codebook == .mul1 and g_sk == 4 and (d / 16) % 16 == 0) e.gateup_fold else null;
+        const fold_items: usize = @min(nx, @max(1, (6 << 20) / (tile * d * 2)));
+        const ep_sk: usize = if (fold != null) 1 else g_sk;
+        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = if (l.shared_input) 1 else 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+
+        const kw = prompt.widths(l);
+        const narrow_k8 = !wide and l.codebook == .mul1 and e.sm_count >= high_sm_min;
+        const gu_k8 = narrow_k8 and kw.gu == 8 and w % 64 == 0;
+        const gu_fn = if (fitq) |f| e.fitq[f[0]] else if (gu_k8) e.k8_nt4 else proj;
+        const gu_cols: usize = if (gu_k8) 64 else cols;
         var g: launch_.Args = .{};
         g.add(sc.xg);
-        g.add(sc.xu);
+        g.add(if (l.shared_input) sc.xg else sc.xu);
         g.add(l.gate);
         g.add(l.up);
         g.add(l.gate_k2);
@@ -287,7 +360,7 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(std_a);
         g.add(skip_a);
-        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        if (fold == null) try launch_.launch(gu_fn, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / gu_cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -298,13 +371,30 @@ pub const Experts = struct {
         ep.add(sc.xd);
         ep.add(i32d(p));
         ep.add(i32d(w));
-        ep.add(i32d(g_sk));
+        ep.add(i32d(ep_sk));
         ep.add(i32d(l.experts));
         ep.add(l.limit);
         ep.add(l.act_mode);
         if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
-        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+        if (fitq) |f| { // FitqGateUpArgs
+            for ([_]u64{ l.gate_k2, l.up_k2 }) |t| ep.add(t);
+            ep.add(fitqUnit(f[0]));
+        }
+        if (fold) |f| {
+            var first: usize = 0;
+            while (first < nx) : (first += fold_items) {
+                const n = @min(fold_items, nx - first);
+                var fa = g;
+                fa.add(@as(i64, @intCast(first))); // FoldArgs.first
+                try launch_.launch(f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(w / 128), .z = 2 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &fa);
+            }
+        }
+        try launch_.launch(if (fitq != null) e.fitq_gateup else if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
+        const dn_k8_nt2 = narrow_k8 and kw.d == 8 and rows <= 2 and d % 32 == 0;
+        const dn_k8_nt4 = !dn_k8_nt2 and narrow_k8 and kw.d == 8 and d % 64 == 0;
+        const dn_fn = if (fitq) |f| e.fitq[f[1]] else if (dn_k8_nt2) e.k8_nt2 else if (dn_k8_nt4) e.k8_nt4 else proj;
+        const dn_cols: usize = if (dn_k8_nt2) 32 else if (dn_k8_nt4) 64 else cols;
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
         dn.add(sc.xd);
@@ -327,7 +417,14 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(std_a);
         dn.add(skip_a);
-        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        // Finish unweighted slot outputs directly when the down projection has one split.
+        const down_items: ?Function = if (fitq == null and items and !wide and l.codebook == .mul1 and d_sk == 1 and wts == 0) e.down_items else null;
+        if (down_items) |f| {
+            dn.add(l.svh_d);
+            dn.add(if (ey != 0) ey else sc.y);
+            return launch_.launch(f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        }
+        try launch_.launch(dn_fn, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / dn_cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
@@ -341,7 +438,11 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        try launch_.launch(e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
+        if (fitq) |f| { // FitqDownArgs: DownArgs' padding, then the unit
+            cb.add(@as(i32, 0));
+            cb.add(fitqUnit(f[1]));
+        }
+        try launch_.launch(if (fitq != null) e.fitq_down else e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
     }
 };
 
@@ -353,25 +454,17 @@ test "the plan matches experts.py's for known shapes" {
     try std.testing.expectError(error.TileNotBuilt, plan(300, 256, true));
 }
 
+fn testLayer() Layer {
+    var l = std.mem.zeroes(Layer);
+    l.experts = 9;
+    l.dims = 512;
+    l.width = 256;
+    l.codebook = .mul1;
+    return l;
+}
+
 test "the scratch layout is 256-aligned and covered by scratchBytes" {
-    const l: Layer = .{
-        .gate = 0,
-        .up = 0,
-        .down = 0,
-        .gate_k2 = 0,
-        .up_k2 = 0,
-        .down_k2 = 0,
-        .suh_g = 0,
-        .suh_u = 0,
-        .svh_g = 0,
-        .svh_u = 0,
-        .suh_d = 0,
-        .svh_d = 0,
-        .experts = 9,
-        .dims = 512,
-        .width = 256,
-        .codebook = .mul1,
-    };
+    const l = testLayer();
     const bytes = try scratchBytes(l, 64, 8);
     var buf: [4096]u8 align(256) = undefined;
     const sc = try scratch(@intFromPtr(&buf), l, 64, 8);

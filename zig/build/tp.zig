@@ -69,11 +69,17 @@ fn kernelModule(b: *std.Build, image: ?std.Build.LazyPath) *std.Build.Module {
 var mailbox_image: ?std.Build.LazyPath = null;
 var mailbox_module: ?*std.Build.Module = null;
 
-/// The mailbox fatbin (-Dtp-fatbin / -Dtp-nvcc / -Dnvcc), built once for every runner that embeds it; null without any.
+/// Mailbox fatbin (-Dtp-fatbin / -Dtp-nvcc / -Dnvcc), built once; null without nvcc or when sms includes sm_70.
 fn mailboxImage(b: *std.Build, opts: @import("options.zig").Tp) ?std.Build.LazyPath {
     if (mailbox_image == null) {
-        const nvcc = opts.nvcc orelse @import("options.zig").cuda(b).nvcc;
-        mailbox_image = if (opts.fatbin) |p| b.graph.cwdRelativePath(p) else if (nvcc) |tool| mailboxFatbin(b, tool, null) else null;
+        const cuda_opts = @import("options.zig").cuda(b);
+        const nvcc = opts.nvcc orelse cuda_opts.nvcc;
+        var has_sm70 = false;
+        var it = std.mem.tokenizeScalar(u8, cuda_opts.sms, ',');
+        while (it.next()) |tok| {
+            if (std.mem.eql(u8, std.mem.trim(u8, tok, " "), "70")) has_sm70 = true;
+        }
+        mailbox_image = if (opts.fatbin) |p| b.graph.cwdRelativePath(p) else if (nvcc != null and !has_sm70) mailboxFatbin(b, nvcc.?, null) else null;
     }
     return mailbox_image;
 }
@@ -121,6 +127,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     b.step("test-rank-auth-host", "The rank links' key proof over loopback: ranks, strangers, replays and key files").dependOn(&rank_auth_tests.step);
     const rank_seal = b.createModule(.{ .root_source_file = b.path("zig/src/platform/rank_seal.zig"), .target = host, .optimize = .debug, .link_libc = true });
     b.step("test-rank-seal-host", "Rank record encryption, tamper refusal and key files without sockets").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rank_seal })).step);
+    const link_seal = b.createModule(.{ .root_source_file = b.path("zig/src/fabric/tp/link_seal.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    const link_seal_tests = b.addRunArtifact(b.addTest(.{ .root_module = link_seal }));
+    b.step("test-link-seal-host", "--encrypt-link's sealed slots: round trip, tamper and replay refusal, nonces, lengths").dependOn(&link_seal_tests.step);
+    tp_step.dependOn(&link_seal_tests.step);
+    test_step.dependOn(&link_seal_tests.step);
     tp_step.dependOn(&rank_auth_tests.step);
     test_step.dependOn(&rank_auth_tests.step);
     tp_step.dependOn(cli_step);
@@ -142,6 +153,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     } }));
     focused.has_side_effects = true;
     b.step("test-roce-relay-controls-host", "Relay custody, fault and round-once controls without devices").dependOn(&focused.step);
+    const bulk_plan = b.createModule(.{ .root_source_file = b.path("zig/src/fabric/tp/roce_bulk_plan.zig"), .target = host, .optimize = .debug });
+    const bulk_plan_run = b.addRunArtifact(b.addTest(.{ .root_module = bulk_plan }));
+    const bulk_cuda_run = b.addRunArtifact(b.addTest(.{ .root_module = runtime(b, host, .debug), .filters = &.{ "BulkChannel", "BulkLayout", "rank_fold" } }));
+    const bulk_step = b.step("test-roce-bulk-host", "Bulk RoCE dual-HCA planner, simulator, and BulkChannel host API/ABI tests without devices");
+    bulk_step.dependOn(&bulk_plan_run.step);
+    bulk_step.dependOn(&bulk_cuda_run.step);
+    tp_step.dependOn(&bulk_plan_run.step);
+    tp_step.dependOn(&bulk_cuda_run.step);
     if (host.result.os.tag != .windows) test_step.dependOn(&multi.step);
     // the bootstrap and failure tests run over POSIX sockets: Windows checks only the Linux compile below
     if (host.result.os.tag != .windows) test_step.dependOn(&tests.step);

@@ -81,8 +81,11 @@ pub const Mx4Experts = struct {
     }
 };
 
+/// TFQ routed experts loaded from shard files directly into CUDA TFQ storage.
+pub const Tfq6Experts = struct { count: u32, n: u32, k: u32 };
+
 /// How a routed projection's experts are stored.
-pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts };
+pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts, tfq6: Tfq6Experts };
 
 /// One routed projection of the rank.
 pub const ExpertsPlan = struct {
@@ -106,6 +109,7 @@ pub const LayerPlan = struct {
         for (l.experts) |e| n += switch (e.form) {
             .exl3 => |x| x.layout.trellisBytes(),
             .mxfp4 => |x| x.bytes(),
+            .tfq6 => 0,
         };
         for (l.groups) |*g| switch (g.proj) {
             .shared_w1, .shared_w2, .shared_w3 => n += switch (g.form) {
@@ -128,6 +132,7 @@ pub const LayerPlan = struct {
                 for (x.parts) |p| n += p.suh.bytes() + p.svh.bytes();
             },
             .mxfp4 => |x| n += x.bytes(),
+            .tfq6 => {},
         };
         return n;
     }
@@ -193,7 +198,10 @@ pub const Builder = struct {
     buf: [256]u8 = undefined,
 
     pub fn mark(b: *Builder, name: []const u8) !void {
-        try b.used.put(b.a, b.pack.names.getKey(name) orelse return error.MissingTensor, {});
+        try b.used.put(b.a, b.pack.names.getKey(name) orelse {
+            if (!quiet) log.warn("pack has no tensor {s}", .{name});
+            return error.MissingTensor;
+        }, {});
     }
 
     pub fn dupe(b: *Builder, s: []const u8) ![]const u8 {
@@ -338,7 +346,10 @@ pub const Builder = struct {
         const natives = try b.a.alloc(NativePlan, specs.len);
         for (specs.items(), natives) |s, *v| {
             const stem = s.suffix[0 .. s.suffix.len - ".weight".len];
-            const base = (try b.findDspark(stem, &fb)) orelse return error.MissingTensor;
+            const base = (try b.findDspark(stem, &fb)) orelse (if (names.dsparkAlias(stem)) |a| try b.findDspark(a, &fb) else null) orelse {
+                if (!quiet) log.warn("no mtp block holds {s}", .{stem});
+                return error.MissingTensor;
+            };
             var nb: [160]u8 = undefined;
             v.* = try b.native(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), s);
         }
@@ -549,5 +560,41 @@ test "TF_DSV41_FLOAT_LINEAR leaves a dense projection with rotation scales refus
         var b: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 1, .world = 2, .float_linear = on } };
         try testing.expect(try b.plainSpec(spec, 2, prefix) == null);
         try testing.expectError(error.UnsupportedDenseProjection, b.group(spec.proj, prefix, spec.split, spec.k, spec.n));
+    }
+}
+
+test "TF_DSV41_FLOAT_LINEAR plans a dense F16 or BF16 engram.wkv as a native; off, it is refused as before" {
+    const a = testing.allocator;
+    const c: Config = .{};
+    const prefix = "layers.14.engram.wkv";
+    var spec: names.GroupSpec = undefined;
+    for ((try names.blockGroups(&c, 14, 0, 1, false)).items()) |s| if (s.proj == .engram_wkv) {
+        spec = s;
+    };
+    // off: F16 and BF16 alike reach the trellis loader, which wants rotation scales; F32 is no dense class at all
+    const Case = struct { dtype: []const u8, size: u64, rows: u32, off: anyerror, on: ?anyerror };
+    for ([_]Case{
+        .{ .dtype = "F16", .size = 2, .rows = spec.n, .off = error.MissingTensor, .on = null },
+        .{ .dtype = "BF16", .size = 2, .rows = spec.n, .off = error.MissingTensor, .on = null },
+        .{ .dtype = "F32", .size = 4, .rows = spec.n, .off = error.UnsupportedProjection, .on = error.UnexpectedTensor },
+        .{ .dtype = "F16", .size = 2, .rows = spec.n / 2, .off = error.MissingTensor, .on = error.UnexpectedTensor },
+    }) |case| {
+        var p = Pack.init(a);
+        defer p.deinit();
+        const bytes = case.size * case.rows * spec.k;
+        const json = "{{\"{s}.weight\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}";
+        const header = try std.fmt.allocPrint(a, json, .{ prefix, case.dtype, case.rows, spec.k, bytes });
+        defer a.free(header);
+        try p.addHeader("float.safetensors", header, bytes);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var off: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 0, .world = 1 } };
+        try testing.expect(try off.plainSpec(spec, 14, prefix) == null);
+        try testing.expectError(case.off, off.group(spec.proj, prefix, spec.split, spec.k, spec.n));
+        var on: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 0, .world = 1, .float_linear = true } };
+        const native = (try on.plainSpec(spec, 14, prefix)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("engram.wkv.weight", native.suffix);
+        const planned = on.native(prefix ++ ".weight", native);
+        if (case.on) |refused| try testing.expectError(refused, planned) else try testing.expectEqual(bytes, (try planned).bytes);
     }
 }
