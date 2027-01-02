@@ -22,6 +22,7 @@ fn frameThinkNewline(a: std.mem.Allocator, rendered: []const u8, requested: bool
 pub const RenderedPrompt = struct {
     s: []u8,
     input_limit: usize = 0,
+    presence: f32 = 0,
     spans: []template.Span,
     pub fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
         a.free(p.s);
@@ -61,12 +62,22 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     var input_limit: usize = 0;
     var enable_thinking = thinking;
     var think_newline = false;
+    var presence: f32 = 0;
     if (messages.value.array.items.len > 0) {
         const first = messages.value.array.items[0];
         if (first == .object) {
             if (first.object.get("lab_input_limit")) |limit| {
                 if (limit != .integer or limit.integer <= 0 or limit.integer > 65536) return error.InvalidChatMessages;
                 input_limit = @intCast(limit.integer);
+            }
+            if (first.object.get("lab_presence_penalty")) |value| {
+                const number: f64 = switch (value) {
+                    .integer => @floatFromInt(value.integer),
+                    .float => value.float,
+                    else => return error.InvalidChatMessages,
+                };
+                if (!(number >= 0 and number <= 2)) return error.InvalidChatMessages;
+                presence = @floatCast(number);
             }
             tools = first.object.get("lab_tools") orelse .null;
             // The app omits this field for the original High and Off defaults.
@@ -90,7 +101,7 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     const own = try frameThinkNewline(a, result.s, think_newline, enable_thinking,
         std.mem.startsWith(u8, json, "[{\"lab_choice\":true,"));
     errdefer a.free(own);
-    return .{ .s = own, .input_limit = input_limit, .spans = try a.dupe(template.Span, result.spans) };
+    return .{ .s = own, .presence = presence, .input_limit = input_limit, .spans = try a.dupe(template.Span, result.spans) };
 }
 
 test "an explicit request can disable default thinking" {

@@ -26,6 +26,7 @@ const c = struct {
     pub const VK_PIPE_ROUTER_LOGITS: u32 = 16;
     pub const VK_PIPE_ROUTE_TOPK: u32 = 17;
     pub const VK_PIPE_MOE_GATE_UP_SILU: u32 = 18;
+    pub const VK_PIPE_PRESENCE: u32 = 66;
     pub const VK_PIPE_ARGMAX_P1: u32 = 19;
     pub const VK_PIPE_ARGMAX_P2: u32 = 20;
     pub const VK_PIPE_Q8_GEMV_SN: u32 = 21;
@@ -138,6 +139,7 @@ const spv_moe_gate_up_silu align(4) = @embedFile("shaders/spv/moe_gate_up_silu.s
 const spv_moe_gate_up_silu_q2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2.spv").*;
 const spv_moe_gate_up_silu_q2_4b align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2_4b.spv").*;
 const spv_moe_gate_up_silu_q3 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q3.spv").*;
+const spv_presence align(4) = @embedFile("shaders/spv/argmax_presence.spv").*;
 const spv_argmax_p1 align(4) = @embedFile("shaders/spv/argmax_p1.spv").*;
 const spv_argmax_p2 align(4) = @embedFile("shaders/spv/argmax_p2.spv").*;
 const spv_q8_gemv_sn align(4) = @embedFile("shaders/spv/q8_gemv_sn.spv").*;
@@ -3232,6 +3234,7 @@ const PcRouterLogits = extern struct { k: u32, experts: u32 };
 const PcRouteTopk = extern struct { experts: u32, topk: u32 };
 const PcMoe = extern struct { slots: u32, n: u32, k: u32, repeat: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcMoeGus = extern struct { slots: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, up_w_off: u32, up_s_off: u32, half_slots: u32 };
+const PcPresence = extern struct { vocab: u32, penalty: f32, row: u32, tentative: [3]u32 };
 const PcArgmax = extern struct { vocab: u32 };
 const PcHead1bPrep = extern struct { d: u32, n_tok: u32 };
 const PcHead1bScan = extern struct { vocab: u32, n_tok: u32 };
@@ -3810,6 +3813,9 @@ pub const VkQwen4Engine = struct {
     b_ple_tail: VkBuf,
     b_logits: VkBuf,
     b_am_out: VkBuf,
+    seen: VkBuf,
+    presence_set: i32,
+    penalty: f32 = 0,
     b_pf_logs: VkBuf,
     b_rlog_host: VkBuf,
     b_pf_picks: VkBuf,
@@ -4001,6 +4007,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_moe_gate_up_silu_q2_mb_4b_p24, 11, 36),
             spv(&spv_moe_q2_down_mb_4b_p1, 10, 36),
             spv(&spv_moe_q2_down_mb_4b_p24, 10, 36),
+            spv(&spv_presence, 5, @sizeOf(PcPresence)),
         };
         const vk = (if (!use_parts) c.tf_vk_l0_open(&pipes, pipes.len) else blk: {
             pipes[c.VK_PIPE_MOE_NVFP4] = if (exp_bits == 2) spv(&spv_moe_q2_p, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3_p, 8, 36) else spv(&spv_moe_nvfp4_p, 8, 36);
@@ -4109,6 +4116,7 @@ pub const VkQwen4Engine = struct {
         const b_am_pv = try VkBuf.alloc(vk, m2_mult * 256 * 4);
         const b_am_pi = try VkBuf.alloc(vk, m2_mult * 256 * 4);
         const b_am_pnf = try VkBuf.alloc(vk, m2_mult * 256 * 4);
+        const seen = try VkBuf.alloc(vk, ((VOCAB + 31) / 32) * 4);
         const b_am_out = try VkBuf.alloc(vk, if (want_mtp) m2_mult * 256 else 16);
         const b_pf_logs = try VkBuf.alloc(vk, if (want_mtp) m2_mult * RLOG_STRIDE_B else (NE + 1) * 4);
         const b_pf_picks = try VkBuf.alloc(vk, if (want_mtp) m2_mult * PICKS_STRIDE_B else (TK + 1) * 4);
@@ -4142,6 +4150,8 @@ pub const VkQwen4Engine = struct {
         const b_ple_tail = try VkBuf.alloc(vk, m2_mult * (mc.ple_conv - 1) * mc.ngram * W * 2);
         @memset(b_ple_tail.asU16(), 0);
         const b_logits = try VkBuf.alloc(vk, m2_mult * VOCAB * 2);
+        const presence_set = c.tf_vk_l0_make_set(vk, c.VK_PIPE_PRESENCE, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id, seen.id }, 5);
+        if (presence_set < 0) return error.VkAllocFailed;
 
         var ec = try ExpertCache.init(a, vk, ec_plan, exp_bits);
         const load_scratch = try a.alloc(u8, 34 * 1024 * 1024);
@@ -4935,6 +4945,8 @@ pub const VkQwen4Engine = struct {
             .b_ple_tail = b_ple_tail,
             .b_logits = b_logits,
             .b_am_out = b_am_out,
+            .seen = seen,
+            .presence_set = presence_set,
             .b_pf_logs = b_pf_logs,
             .b_rlog_host = b_rlog,
             .b_pf_picks = b_pf_picks,
@@ -5529,6 +5541,23 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
     }
 
+    pub fn beginPresence(eng: *VkQwen4Engine, value: f32) void {
+        eng.penalty = value;
+        if (value != 0) @memset(eng.seen.asU32(), 0);
+    }
+
+    // Host-coherent buffer. Called only between completed batches, for committed output.
+    pub fn observe(eng: *VkQwen4Engine, id: u32) void {
+        if (eng.penalty != 0 and id < eng.VOCAB)
+            eng.seen.asU32()[id >> 5] |= @as(u32, 1) << @truncate(id);
+    }
+
+    fn presenceRow(eng: *VkQwen4Engine, tentative: []const u32) void {
+        var pc = PcPresence{ .vocab = eng.VOCAB, .penalty = eng.penalty, .row = @intCast(tentative.len), .tentative = @splat(0) };
+        @memcpy(pc.tentative[0..tentative.len], tentative);
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_PRESENCE, eng.presence_set, &pc, @sizeOf(PcPresence), 256, 1, 1);
+    }
+
     pub fn step(eng: *VkQwen4Engine, tok: u32, want_logits: bool) !u32 {
         if (eng.has_mtp) {
             const res = try eng.stepPair(tok, tok, false, want_logits);
@@ -5616,7 +5645,10 @@ pub const VkQwen4Engine = struct {
                     const pc_lm: PcQ8 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
                     eng.s_lm_head.dispatch(eng.vk, eng.p_lm, pc_lm, 1);
                     const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
-                    c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                    if (eng.penalty != 0) {
+                        eng.presenceRow(&.{});
+                        c.tf_vk_l0_barrier(eng.vk);
+                    } else c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                     c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
                 }
             }
@@ -6159,8 +6191,13 @@ pub const VkQwen4Engine = struct {
                     const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
                     eng.s_lm_head.dispatch(eng.vk, eng.p_lm_m2, pc_lm, 1);
                     const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                    if (eng.penalty != 0) {
+                        eng.presenceRow(&.{});
+                        eng.presenceRow(&.{tok1});
+                    } else {
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                    }
                     c.tf_vk_l0_barrier(eng.vk);
                     c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
                     c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, 1, 1, 1);
@@ -6616,7 +6653,8 @@ pub const VkQwen4Engine = struct {
                     eng.s_lm_head_d4.dispatch(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, pc_lm, y_grp);
                     const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                     for (0..n_tok) |t| {
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_d4[t], &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                        if (eng.penalty != 0) eng.presenceRow(toks[1 .. t + 1]) else
+                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_d4[t], &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                     }
                     c.tf_vk_l0_barrier(eng.vk);
                     for (0..n_tok) |t| {

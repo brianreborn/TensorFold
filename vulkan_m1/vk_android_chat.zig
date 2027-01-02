@@ -122,6 +122,7 @@ extern fn lf_read_bytes() i64;
 threadlocal var decode_trial: ?u8 = null;
 threadlocal var think_budget: i32 = 0;
 threadlocal var raw_forward: bool = false;
+threadlocal var presence_penalty: f32 = 0;
 threadlocal var prompt_limit: usize = 0;
 threadlocal var prompt_tokens: usize = 0;
 threadlocal var lab_choice: bool = false;
@@ -245,6 +246,8 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
         return 1;
     };
     defer prompt.deinit(a);
+    presence_penalty = prompt.presence;
+    defer presence_penalty = 0;
     prompt_limit = prompt.input_limit;
     defer prompt_limit = 0;
     return generateEntry(model, prompt.s, prompt.spans, callback, ctx, silent_on_vk_fail);
@@ -709,7 +712,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
-    const allow_yield = decode_trial == null and eng.has_mtp and eng.mtp != null and eng.hmx_prefill;
+    if (presence_penalty != 0 and eng.head1b_mode == 1) return error.UnsupportedPresenceHead;
+    const allow_yield = presence_penalty == 0 and decode_trial == null and eng.has_mtp and eng.mtp != null and eng.hmx_prefill;
     var served = false;
     handoff.window(allow_yield);
     defer handoff.window(false);
@@ -812,6 +816,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         eng.ec.loads - loads_pre,
     });
 
+    // Prefill and cached prompt tokens never contribute to the generated-token set.
+    eng.beginPresence(presence_penalty);
+    defer eng.beginPresence(0);
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
 
@@ -879,6 +886,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
+            eng.observe(next_tok);
             const text0 = try tokenizer.decodeForChat(a, generated.items, true, markers);
             defer a.free(text0);
             callback(ctx, text0.ptr, text0.len);
@@ -911,6 +919,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
                 for (0..pr.n_acc) |k| {
                     try generated.append(a, pr.ids[k]);
+                    eng.observe(pr.ids[k]);
                     const text_k = try tokenizer.decodeForChat(a, generated.items, true, markers);
                     defer a.free(text_k);
                     callback(ctx, text_k.ptr, text_k.len);
@@ -981,6 +990,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
+            eng.observe(next_tok);
             const text0 = try tokenizer.decodeForChat(a, generated.items, true, markers);
             defer a.free(text0);
             callback(ctx, text0.ptr, text0.len);
@@ -1008,6 +1018,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
+                eng.observe(pr.id0);
                 const text1 = try tokenizer.decodeForChat(a, generated.items, true, markers);
                 defer a.free(text1);
                 callback(ctx, text1.ptr, text1.len);
@@ -1045,6 +1056,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
+            eng.observe(next_tok);
             const text = try tokenizer.decodeForChat(a, generated.items, true, markers);
             defer a.free(text);
             callback(ctx, text.ptr, text.len);
