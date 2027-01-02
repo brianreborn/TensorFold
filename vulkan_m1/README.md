@@ -192,3 +192,30 @@ sh vulkan_m1/verify_prefill_chunk.sh                 # TF_VK_PREFILL_CHUNK=64 ag
 
 The stored hashes were taken on a Galaxy Z Fold8 with 8-bit dense weights. Another GPU or driver may round
 differently and need its own reference.
+
+### Qwen4 sampling on Android
+
+Omitting `lab_sampling` on the first message keeps greedy decoding. The Android caller can
+supply an object with `temperature` (0–2), `top_k` (1–20), `top_p` (0 exclusive to 1 inclusive),
+`seed` (signed 64-bit integer) and `speculative` (boolean, default true). Temperature zero
+forces greedy decoding. With an empty object, thinking uses 1.0 / 20 / 0.95 and thinking off
+uses 0.7 / 20 / 0.8. The app separately sets `lab_presence_penalty` for the chosen mode.
+These options require the full Qwen4 target head. The approximate one-bit target head
+does not support sampling. The drafter can still use its own scoring path.
+
+The first Vulkan pass selects the best k tokens in each of 256 stripes. The merge pass
+uses the same ordering, with lower token IDs winning ties. Only k score and ID pairs per
+visited row are read on the host. The CPU applies temperature and nucleus filtering to
+the resulting distribution. Each generation has its own SplitMix64 state.
+
+The target sample is authoritative. The verifier reuses the next row only if its proposed
+input equals that sample. Each accepted prefix therefore uses the same conditional
+distributions and random draws as single-token generation given identical logits.
+Unreachable rows consume no random draws. Prompt tokens and rejected drafts never
+enter the generated-token presence set. Setting `speculative` to false suppresses drafts
+and resets reusable state at the end of the reference run.
+
+Run `zig test sampling.zig` in this directory. After shader compilation, build and run
+`sample_topk_test.c` as described in its header to compare the Vulkan reduction with
+a full CPU sort. The fixture covers four speculative rows, ties, repeated draft IDs,
+nonfinite values and multiple winners from one lane.

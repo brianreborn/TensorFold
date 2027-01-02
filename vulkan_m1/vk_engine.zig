@@ -1,3 +1,4 @@
+const sampling = @import("sampling.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const qwen4 = @import("qwen4");
@@ -26,6 +27,7 @@ const c = struct {
     pub const VK_PIPE_ROUTER_LOGITS: u32 = 16;
     pub const VK_PIPE_ROUTE_TOPK: u32 = 17;
     pub const VK_PIPE_MOE_GATE_UP_SILU: u32 = 18;
+    pub const VK_PIPE_TOPK: u32 = 67;
     pub const VK_PIPE_PRESENCE: u32 = 66;
     pub const VK_PIPE_ARGMAX_P1: u32 = 19;
     pub const VK_PIPE_ARGMAX_P2: u32 = 20;
@@ -139,6 +141,7 @@ const spv_moe_gate_up_silu align(4) = @embedFile("shaders/spv/moe_gate_up_silu.s
 const spv_moe_gate_up_silu_q2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2.spv").*;
 const spv_moe_gate_up_silu_q2_4b align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2_4b.spv").*;
 const spv_moe_gate_up_silu_q3 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q3.spv").*;
+const spv_topk align(4) = @embedFile("shaders/spv/sample_topk.spv").*;
 const spv_presence align(4) = @embedFile("shaders/spv/argmax_presence.spv").*;
 const spv_argmax_p1 align(4) = @embedFile("shaders/spv/argmax_p1.spv").*;
 const spv_argmax_p2 align(4) = @embedFile("shaders/spv/argmax_p2.spv").*;
@@ -3815,6 +3818,9 @@ pub const VkQwen4Engine = struct {
     b_am_out: VkBuf,
     seen: VkBuf,
     presence_set: i32,
+    sampler: sampling.Sampler = .{},
+    topk_set: i32,
+    candidates: VkBuf,
     penalty: f32 = 0,
     b_pf_logs: VkBuf,
     b_rlog_host: VkBuf,
@@ -4008,6 +4014,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_moe_q2_down_mb_4b_p1, 10, 36),
             spv(&spv_moe_q2_down_mb_4b_p24, 10, 36),
             spv(&spv_presence, 5, @sizeOf(PcPresence)),
+            spv(&spv_topk, 4, @sizeOf(sampling.Params)),
         };
         const vk = (if (!use_parts) c.tf_vk_l0_open(&pipes, pipes.len) else blk: {
             pipes[c.VK_PIPE_MOE_NVFP4] = if (exp_bits == 2) spv(&spv_moe_q2_p, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3_p, 8, 36) else spv(&spv_moe_nvfp4_p, 8, 36);
@@ -4151,6 +4158,11 @@ pub const VkQwen4Engine = struct {
         @memset(b_ple_tail.asU16(), 0);
         const b_logits = try VkBuf.alloc(vk, m2_mult * VOCAB * 2);
         const presence_set = c.tf_vk_l0_make_set(vk, c.VK_PIPE_PRESENCE, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id, seen.id }, 5);
+        const candidate_bytes = m2_mult * sampling.max_k * @sizeOf(sampling.Candidate);
+        const partials = try VkBuf.alloc(vk, 256 * candidate_bytes);
+        const candidates = try VkBuf.alloc(vk, candidate_bytes);
+        const topk_set = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TOPK, &[_]i32{ b_logits.id, seen.id, partials.id, candidates.id }, 4);
+        if (topk_set < 0) return error.VkAllocFailed;
         if (presence_set < 0) return error.VkAllocFailed;
 
         var ec = try ExpertCache.init(a, vk, ec_plan, exp_bits);
@@ -4947,6 +4959,8 @@ pub const VkQwen4Engine = struct {
             .b_am_out = b_am_out,
             .seen = seen,
             .presence_set = presence_set,
+            .candidates = candidates,
+            .topk_set = topk_set,
             .b_pf_logs = b_pf_logs,
             .b_rlog_host = b_rlog,
             .b_pf_picks = b_pf_picks,
@@ -5552,6 +5566,25 @@ pub const VkQwen4Engine = struct {
             eng.seen.asU32()[id >> 5] |= @as(u32, 1) << @truncate(id);
     }
 
+    fn topK(eng: *VkQwen4Engine, drafts: []const u32, first: usize) void {
+        var pc = sampling.Params{ .vocab = eng.VOCAB, .penalty = eng.penalty, .row = 0, .k = eng.sampler.config.k };
+        @memcpy(pc.tentative[0..drafts.len], drafts);
+        for (0..2) |pass| {
+            pc.merge = @intCast(pass);
+            for (first..drafts.len + 1) |row| {
+                pc.row = @intCast(row);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TOPK, eng.topk_set, &pc, @sizeOf(sampling.Params), if (pass == 0) 256 else 1, 1, 1);
+            }
+            c.tf_vk_l0_barrier(eng.vk);
+        }
+    }
+
+    fn draw(eng: *VkQwen4Engine, row: usize) !u32 {
+        const rows: [*]const sampling.Candidate = @ptrCast(@alignCast(eng.candidates.ptr));
+        const start = row * sampling.max_k;
+        return eng.sampler.draw(rows[start..][0..sampling.max_k]);
+    }
+
     fn presenceRow(eng: *VkQwen4Engine, tentative: []const u32) void {
         var pc = PcPresence{ .vocab = eng.VOCAB, .penalty = eng.penalty, .row = @intCast(tentative.len), .tentative = @splat(0) };
         @memcpy(pc.tentative[0..tentative.len], tentative);
@@ -5644,12 +5677,16 @@ pub const VkQwen4Engine = struct {
                 } else {
                     const pc_lm: PcQ8 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
                     eng.s_lm_head.dispatch(eng.vk, eng.p_lm, pc_lm, 1);
-                    const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
-                    if (eng.penalty != 0) {
-                        eng.presenceRow(&.{});
-                        c.tf_vk_l0_barrier(eng.vk);
-                    } else c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
-                    c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
+                    if (eng.sampler.active()) {
+                        eng.topK(&.{}, 0);
+                    } else {
+                        const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
+                        if (eng.penalty != 0) {
+                            eng.presenceRow(&.{});
+                            c.tf_vk_l0_barrier(eng.vk);
+                        } else c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
+                    }
                 }
             }
 
@@ -5666,6 +5703,7 @@ pub const VkQwen4Engine = struct {
         eng.pos += 1;
 
         if (!want_logits) return 0;
+        if (eng.sampler.active()) return eng.draw(0);
         const am_out = eng.b_am_out.asU32();
         if (am_out[1] != 0) return error.NonfiniteLogit;
         return am_out[0];
@@ -6190,17 +6228,26 @@ pub const VkQwen4Engine = struct {
                 } else {
                     const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
                     eng.s_lm_head.dispatch(eng.vk, eng.p_lm_m2, pc_lm, 1);
-                    const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
-                    if (eng.penalty != 0) {
-                        eng.presenceRow(&.{});
-                        eng.presenceRow(&.{tok1});
+                    if (eng.sampler.active()) {
+                        if (force_accept == false) {
+                            eng.topK(&.{}, 0);
+                        } else {
+                            // Prefill consumes only the last prompt row. No presence penalty applies yet.
+                            eng.topK(&.{tok1}, @intFromBool(force_accept == true));
+                        }
                     } else {
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                        const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
+                        if (eng.penalty != 0) {
+                            eng.presenceRow(&.{});
+                            eng.presenceRow(&.{tok1});
+                        } else {
+                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                        }
+                        c.tf_vk_l0_barrier(eng.vk);
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, 1, 1, 1);
                     }
-                    c.tf_vk_l0_barrier(eng.vk);
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, 1, 1, 1);
                 }
             }
             const t_r1: u64 = if (do_dprof) nowNs() else 0;
@@ -6249,7 +6296,12 @@ pub const VkQwen4Engine = struct {
         const am_out1 = am_out0[256 / 4 ..];
         var id0: u32 = 0;
         var id1: u32 = 0;
-        if (want_logits) {
+        // Draw from the target only. A greedy proposal is accepted exactly
+        // when the target chose it. Never draw for an unreachable suffix.
+        if (want_logits and eng.sampler.active()) {
+            if (force_accept != true) id0 = try eng.draw(0);
+            if (force_accept orelse (tok1 == id0)) id1 = try eng.draw(1);
+        } else if (want_logits) {
             if (am_out0[1] != 0 or am_out1[1] != 0) return error.NonfiniteLogit;
             id0 = am_out0[0];
             id1 = am_out1[0];
@@ -6651,14 +6703,18 @@ pub const VkQwen4Engine = struct {
                 } else {
                     const pc_lm: PcQ4SnMb = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB, .n_tok = n_tok_u32 };
                     eng.s_lm_head_d4.dispatch(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, pc_lm, y_grp);
-                    const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
-                    for (0..n_tok) |t| {
-                        if (eng.penalty != 0) eng.presenceRow(toks[1 .. t + 1]) else
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_d4[t], &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
-                    }
-                    c.tf_vk_l0_barrier(eng.vk);
-                    for (0..n_tok) |t| {
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_d4[t], &pc_am, 0, 1, 1, 1);
+                    if (eng.sampler.active()) {
+                        eng.topK(toks[1..], 0);
+                    } else {
+                        const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
+                        for (0..n_tok) |t| {
+                            if (eng.penalty != 0) eng.presenceRow(toks[1 .. t + 1]) else
+                                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_d4[t], &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
+                        }
+                        c.tf_vk_l0_barrier(eng.vk);
+                        for (0..n_tok) |t| {
+                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_d4[t], &pc_am, 0, 1, 1, 1);
+                        }
                     }
                 }
             }
@@ -6729,7 +6785,12 @@ pub const VkQwen4Engine = struct {
 
         const am_all = eng.b_am_out.asU32();
         var ids: [4]u32 = .{ 0, 0, 0, 0 };
-        if (want_logits) {
+        if (want_logits and eng.sampler.active()) {
+            for (0..n_tok) |t| {
+                ids[t] = try eng.draw(t);
+                if (t + 1 < n_tok and ids[t] != toks[t + 1]) break;
+            }
+        } else if (want_logits) {
             for (0..n_tok) |t| {
                 const am_t = am_all[t * (256 / 4) ..];
                 if (am_t[1] != 0) return error.NonfiniteLogit;

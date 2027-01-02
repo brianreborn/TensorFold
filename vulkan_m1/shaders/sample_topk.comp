@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// First pass: 256 disjoint stripes, each returning its exact best k. Second
+// pass: merge those lists. Both use stable ordering (score, then lower ID).
+layout(local_size_x=64) in;
+struct Candidate { float score; uint id; };
+layout(binding=0) readonly buffer Logits { uint logits[]; };
+layout(binding=1) readonly buffer History { uint seen[]; };
+layout(binding=2) buffer Partials { Candidate partials[]; };
+layout(binding=3) writeonly buffer Results { Candidate results[]; };
+layout(push_constant) uniform PC {
+    uint vocab;
+    float penalty;
+    uint row;
+    uint tentative[3];
+    uint k;
+    uint merge;
+} pc;
+
+bool better(Candidate a, Candidate b) {
+    return a.score > b.score || (a.score == b.score && a.id < b.id);
+}
+
+Candidate readCandidate(uint index) {
+    if (pc.merge != 0u) return partials[pc.row * 256u * 20u + index];
+    uint packedBits = logits[(pc.row * pc.vocab + index) >> 1u];
+    float v = uintBitsToFloat((index & 1u) == 0u ? packedBits << 16u : packedBits & 0xffff0000u);
+    // Propagate any invalid logit to the CPU, even outside the winning stripe.
+    if (isnan(v) || isinf(v)) return Candidate(uintBitsToFloat(0x7f800000u), index);
+    if (pc.penalty != 0.0) {
+        bool hit = (seen[index >> 5u] & (1u << (index & 31u))) != 0u;
+        for (uint j=0u; j<pc.row; ++j) hit = hit || index == pc.tentative[j];
+        if (hit) v -= pc.penalty;
+    }
+    return Candidate(v, index);
+}
+
+shared Candidate scratch[64];
+Candidate reduceBest(Candidate a, uint lane) {
+    if (gl_SubgroupSize >= 64u) {
+        for (uint s=32u; s>0u; s>>=1u) {
+            Candidate b = Candidate(subgroupShuffleXor(a.score, s), subgroupShuffleXor(a.id, s));
+            if (better(b, a)) a = b;
+        }
+        return a;
+    }
+    scratch[lane] = a;
+    barrier();
+    for (uint s=32u; s>0u; s>>=1u) {
+        if (lane < s && better(scratch[lane+s], scratch[lane])) scratch[lane] = scratch[lane+s];
+        barrier();
+    }
+    Candidate winner = scratch[0];
+    barrier();
+    return winner;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint count = pc.merge == 0u ? pc.vocab : pc.k * 256u;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    Candidate last = Candidate(uintBitsToFloat(0x7f800000u), 0u);
+    Candidate best;
+    bool rescan = true;
+    for (uint rank=0u; rank<pc.k; ++rank) {
+        // Only the lane that supplied the last winner needs a new candidate.
+        if (rescan) {
+            best = Candidate(uintBitsToFloat(0xff800000u), 0xffffffffu);
+            for (uint i=gl_GlobalInvocationID.x; i<count; i+=stride) {
+                Candidate b = readCandidate(i);
+                if ((rank == 0u || better(last,b)) && better(b,best)) best = b;
+            }
+        }
+        last = reduceBest(best, lane);
+        rescan = last.id == best.id;
+        if (lane == 0u) {
+            if (pc.merge == 0u) partials[pc.row*256u*20u + rank*256u + gl_WorkGroupID.x] = last;
+            else results[pc.row*20u + rank] = last;
+        }
+    }
+}

@@ -122,6 +122,7 @@ extern fn lf_read_bytes() i64;
 threadlocal var decode_trial: ?u8 = null;
 threadlocal var think_budget: i32 = 0;
 threadlocal var raw_forward: bool = false;
+threadlocal var sampling_config: @import("sampling.zig").Config = .{};
 threadlocal var presence_penalty: f32 = 0;
 threadlocal var prompt_limit: usize = 0;
 threadlocal var prompt_tokens: usize = 0;
@@ -246,6 +247,8 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
         return 1;
     };
     defer prompt.deinit(a);
+    sampling_config = prompt.sampling;
+    defer sampling_config = .{};
     presence_penalty = prompt.presence;
     defer presence_penalty = 0;
     prompt_limit = prompt.input_limit;
@@ -573,7 +576,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const ctx_room: usize = if (@as(usize, want_max_ctx) > ids.len + 2) @as(usize, want_max_ctx) - ids.len - 2 else 1;
     // Keep prefill and MTP allocation identical. Arm 4 suppresses only drafting
     // and uses the engine's existing single-token step on the paired pipeline.
-    const draft = decode_trial != 4;
+    const draft = decode_trial != 4 and sampling_config.speculative;
     if (decode_trial != null and !eng.has_mtp) return error.MissingMtp;
     defer if (!draft) { eng.reset(); };
     const max_tokens: usize = @min(max_tokens_req, ctx_room);
@@ -712,8 +715,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
-    if (presence_penalty != 0 and eng.head1b_mode == 1) return error.UnsupportedPresenceHead;
-    const allow_yield = presence_penalty == 0 and decode_trial == null and eng.has_mtp and eng.mtp != null and eng.hmx_prefill;
+    if ((sampling_config.temperature > 0 or presence_penalty != 0) and eng.head1b_mode == 1)
+        return error.UnsupportedSamplingHead;
+    const allow_yield = sampling_config.temperature == 0 and presence_penalty == 0 and decode_trial == null and eng.has_mtp and eng.mtp != null and eng.hmx_prefill;
     var served = false;
     handoff.window(allow_yield);
     defer handoff.window(false);
@@ -746,6 +750,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         chunked_tokens = body;
     }
 
+    eng.sampler = .{ .config = sampling_config, .state = sampling_config.seed orelse nowNs() };
+    defer eng.sampler = .{};
     if (eng.has_mtp) {
         var i: usize = ck_i;
         while (i < ids.len) {

@@ -23,6 +23,7 @@ pub const RenderedPrompt = struct {
     s: []u8,
     input_limit: usize = 0,
     presence: f32 = 0,
+    sampling: @import("sampling.zig").Config = .{},
     spans: []template.Span,
     pub fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
         a.free(p.s);
@@ -63,6 +64,7 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     var enable_thinking = thinking;
     var think_newline = false;
     var presence: f32 = 0;
+    var sampling: @import("sampling.zig").Config = .{};
     if (messages.value.array.items.len > 0) {
         const first = messages.value.array.items[0];
         if (first == .object) {
@@ -92,6 +94,7 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
             // An explicit per-request false must override the engine's default. OR made a
             // recovery request unable to turn thinking off after a runaway thought.
             enable_thinking = try resolveThinking(enable_thinking, first.object.get("enable_thinking"));
+            sampling = try @import("sampling.zig").Config.parse(first.object.get("lab_sampling"), enable_thinking);
             think_newline = try resolveThinking(false, first.object.get("lab_think_newline"));
         }
     }
@@ -101,7 +104,7 @@ pub fn renderMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     const own = try frameThinkNewline(a, result.s, think_newline, enable_thinking,
         std.mem.startsWith(u8, json, "[{\"lab_choice\":true,"));
     errdefer a.free(own);
-    return .{ .s = own, .presence = presence, .input_limit = input_limit, .spans = try a.dupe(template.Span, result.spans) };
+    return .{ .s = own, .sampling = sampling, .presence = presence, .input_limit = input_limit, .spans = try a.dupe(template.Span, result.spans) };
 }
 
 test "an explicit request can disable default thinking" {
