@@ -5,6 +5,7 @@ const cfg = qwen4.config;
 const reader_mod = qwen4.reader;
 const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
+const job_wait = @import("job_wait.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -512,25 +513,6 @@ const MissProj = struct { layer: usize, eid: u32, pslot: usize, proj_idx: u8, ch
 const PleShardLoc = struct { fd: std.c.fd_t = -1, use_odirect: bool = false, base: u64 = 0, rows: usize = 0 };
 const PleJob = struct { fd: std.c.fd_t = -1, use_odirect: bool = false, is_raw: bool = false, off: u64 = 0, len: u32 = 0, dst: [*]u8 = undefined };
 
-fn futexWait(ptr: *const std.atomic.Value(u32), expected: u32) void {
-    if (comptime builtin.os.tag.isDarwin()) {
-        // Host test builds (MoltenVK); the phone build takes the Linux branch.
-        _ = std.c.__ulock_wait(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, &ptr.raw, expected, 0);
-        return;
-    }
-    const linux = std.os.linux;
-    _ = linux.syscall4(.futex, @intFromPtr(&ptr.raw), 128, expected, 0); // FUTEX_WAIT_PRIVATE
-}
-
-fn futexWakeAll(ptr: *std.atomic.Value(u32)) void {
-    if (comptime builtin.os.tag.isDarwin()) {
-        _ = std.c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .WAKE_ALL = true, .NO_ERRNO = true }, &ptr.raw, 0);
-        return;
-    }
-    const linux = std.os.linux;
-    _ = linux.syscall3(.futex, @intFromPtr(&ptr.raw), 129, 0x7fffffff); // FUTEX_WAKE_PRIVATE
-}
-
 // O_DIRECT open; -1 where the platform has no O_DIRECT (macOS host builds) or where direct reads return
 // wrong data (checked at open), which falls back to pread.
 const openDirect = @import("vk_direct_io.zig").openDirect;
@@ -800,7 +782,9 @@ const ExpertCache = struct {
     n_jobs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     job_state: std.atomic.Value(u64) = std.atomic.Value(u64).init(0xFFFF_FFFF),
     cur_gen: u32 = 0,
-    done_cnt: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    predictions: [2]job_wait.Prediction = .{ .{}, .{} },
+    demand_first: bool = false,
+    done_cnt: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     io_err: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -982,6 +966,14 @@ const ExpertCache = struct {
         ec.stage_w = try a.alloc(u8, max_stage_slots * ec.w_stride);
         ec.stage_s = try a.alloc(u8, max_stage_slots * ec.s_stride);
         ec.n_bg = total_th - 1;
+        if (std.c.getenv("TF_VK_DEMAND_FIRST")) |flag| {
+            if (std.mem.eql(u8, std.mem.span(flag), "1") and ec.q2_pack_buf_fd >= 0 and ec.n_bg > 2) {
+                for (&ec.predictions) |*pred| {
+                    pred.bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), ec.q2_pack_rec_stride);
+                }
+                ec.demand_first = true;
+            }
+        }
         for (0..ec.n_bg) |i| {
             ec.workers[i] = try std.Thread.spawn(.{}, workerMain, .{ ec, i + 1 });
         }
@@ -1248,13 +1240,18 @@ const ExpertCache = struct {
     fn stopWorkers(ec: *ExpertCache, a: std.mem.Allocator) void {
         ec.stop.store(true, .release);
         _ = ec.gen.fetchAdd(1, .release);
-        futexWakeAll(&ec.gen);
+        job_wait.wakeAll(&ec.gen);
         for (0..ec.n_bg) |i| {
             if (ec.workers[i]) |th| {
                 th.join();
                 ec.workers[i] = null;
             }
         }
+        for (&ec.predictions) |*pred| {
+            if (pred.bytes.len != 0) a.free(pred.bytes);
+            pred.* = .{};
+        }
+        ec.demand_first = false;
         for (0..ec.n_shards) |i| {
             if (ec.use_odirect[i] and ec.dir_fds[i] >= 0) {
                 _ = std.c.close(ec.dir_fds[i]);
@@ -1312,6 +1309,20 @@ const ExpertCache = struct {
         return false;
     }
 
+    fn setPackedScales(ec: *ExpertCache, sl: usize, stage: bool, buf: []const u8) void {
+        const gs_bytes = buf[ec.w_stride + ec.s_stride ..][0..12];
+        const g0: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[0..4], .little));
+        const g1: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[4..8], .little));
+        const g2: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[8..12], .little));
+        if (stage) {
+            ec.stage_gs[sl] = .{ g0, g1, g2 };
+        } else {
+            ec.b_gs_gate.asF32()[sl] = g0;
+            ec.b_gs_up.asF32()[sl] = g1;
+            ec.b_gs_down.asF32()[sl] = g2;
+        }
+    }
+
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize, set_global_err: bool, allow_test_fail: bool) bool {
         if (allow_test_fail and ec.consumeTestPfFail()) {
             std.debug.print("VK_PF_TEST_INJECT_ERR layer={d} eid={d} proj={d} chunk={d}\n", .{ m.layer, m.eid, m.proj_idx, m.chunk_idx });
@@ -1350,17 +1361,7 @@ const ExpertCache = struct {
                 @memcpy(wdst, pbuf[0..ec.w_stride]);
                 @memcpy(sdst, pbuf[ec.w_stride..][0..ec.s_stride]);
             }
-            const gs_bytes = pbuf[ec.w_stride + ec.s_stride ..][0..12];
-            const g0: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[0..4], .little));
-            const g1: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[4..8], .little));
-            const g2: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[8..12], .little));
-            if (m.is_stage) {
-                ec.stage_gs[sl] = .{ g0, g1, g2 };
-            } else {
-                ec.b_gs_gate.asF32()[sl] = g0;
-                ec.b_gs_up.asF32()[sl] = g1;
-                ec.b_gs_down.asF32()[sl] = g2;
-            }
+            ec.setPackedScales(sl, m.is_stage, pbuf);
             return true;
         }
         const w_off: u32 = switch (m.proj_idx) {
@@ -1523,7 +1524,7 @@ const ExpertCache = struct {
                 if (ec.stop.load(.acquire)) return;
                 spins += 1;
                 if (spins > 400) {
-                    futexWait(&ec.gen, last_gen);
+                    job_wait.waitWord(&ec.gen, last_gen);
                     spins = 0;
                 } else {
                     std.atomic.spinLoopHint();
@@ -1532,6 +1533,18 @@ const ExpertCache = struct {
             }
             if (ec.stop.load(.acquire)) return;
             last_gen = cur;
+            if (ec.demand_first and tid <= ec.predictions.len and ec.job_state.load(.acquire) >> 32 != cur) {
+                const pred = &ec.predictions[tid - 1];
+                if (pred.claim()) {
+                    const off = Q2_PACK_HEADER_BYTES + @as(u64, pred.key) * ec.q2_pack_rec_stride;
+                    const ok = !ec.consumeTestPfFail() and
+                        ((ec.q2_pack_odirect and preadAll(ec.q2_pack_dir_fd, pred.bytes, off)) or
+                        preadAll(ec.q2_pack_buf_fd, pred.bytes, off));
+                    pred.finish(ok);
+                    // A demand generation may have arrived during the read.
+                    continue;
+                }
+            }
             if (tid >= ec.io_limit.load(.acquire)) continue;
             const r = ec.r_ptr.?;
             const jk = ec.job_kind.load(.acquire);
@@ -1573,7 +1586,7 @@ const ExpertCache = struct {
                     } else {
                         _ = ec.loadOneProj(r, ec.miss_jobs[idx], tid, true, false);
                     }
-                    _ = ec.done_cnt.fetchAdd(1, .release);
+                    job_wait.complete(&ec.done_cnt, nj);
                 }
             }
         }
@@ -2154,6 +2167,14 @@ const ExpertCache = struct {
                 n_uniq += 1;
             }
         }
+        if (ec.demand_first) {
+            for (&ec.predictions) |*pred| pred.cancelQueued();
+            for (&ec.predictions) |*pred| {
+                if (pred.pending and !pred.matches(pred.key)) {
+                    if (ec.decode_stats) |stats| stats.retire(pred.key, false);
+                }
+            }
+        }
         ec.traceLab(layer, uniq_eids[0..n_uniq]);
         var protected: [16]i32 = @splat(-1);
         for (uniq_eids[0..n_uniq], 0..) |eid, i| {
@@ -2197,7 +2218,7 @@ const ExpertCache = struct {
         for (0..n_uniq) |i| ec.last_protected_m2[i] = protected[i];
         ec.last_protected_m2_cnt = n_uniq;
         ec.stage_count = 0;
-        try ec.runJobs(r, n_jobs);
+        try ec.runPairJobs(r, n_jobs);
         return n_uniq;
     }
 
@@ -2415,6 +2436,8 @@ const ExpertCache = struct {
                 }
             }
         }
+        const speculate = ec.demand_first and next_layer < ec.q2_pack_layers;
+        var offered: usize = 0;
         var pend_keys: [16]usize = undefined;
         var pend_slots: [16]i32 = undefined;
         var n_jobs: usize = 0;
@@ -2424,9 +2447,20 @@ const ExpertCache = struct {
         }
         for (cands[0..nc]) |eid| {
             if (n_pf >= cap or n_pf >= pend_keys.len or eid >= 256) break;
+            if (speculate and offered >= @min(cap, ec.predictions.len)) break;
             const key: usize = next_layer * 256 + eid;
             if (ec.key_to_slot[key] >= 0) continue;
             if (ec.gate >= 3 and !ec.decode_stats.?.admit(key)) continue;
+            if (speculate) {
+                if (offered >= ec.io_limit.load(.acquire) -| 1) break;
+                if (ec.predictions[offered].offer(key)) {
+                    ec.loads += 1;
+                    if (ec.lab_record) ec.lab_trace.?.predict(key);
+                    if (ec.decode_stats) |stats| stats.issue(key);
+                }
+                offered += 1;
+                continue;
+            }
             const pslot = ec.evictVictim(pf_prot[0..pcnt]);
             const psu: usize = @intCast(pslot);
             if (ec.slot_key[psu] >= 0) {
@@ -2445,6 +2479,16 @@ const ExpertCache = struct {
             pend_slots[n_pf] = pslot;
             n_pf += 1;
             ec.loads += 1;
+        }
+        if (speculate) {
+            if (offered != 0) {
+                // A distinct generation wakes idle readers without reopening the prior demand batch.
+                ec.cur_gen +%= 1;
+                if (ec.cur_gen == 0) ec.cur_gen = 1;
+                ec.gen.store(ec.cur_gen, .release);
+                job_wait.wakeAll(&ec.gen);
+            }
+            return;
         }
         if (ec.runJobsKind(r, n_jobs, 3)) |_| {
             for (0..n_pf) |i| {
@@ -2887,16 +2931,14 @@ const ExpertCache = struct {
         ec.done_cnt.store(0, .release);
         ec.job_state.store((@as(u64, g) << 32) | 0, .release);
         ec.gen.store(g, .release);
-        futexWakeAll(&ec.gen);
+        job_wait.wakeAll(&ec.gen);
         ec.pf_active = true;
     }
 
     fn finishPrefetch(ec: *ExpertCache, r: ?*reader_mod.Reader) !void {
         if (!ec.pf_active) return;
         const t0 = nowNs();
-        while (ec.done_cnt.load(.acquire) < ec.pf_n_jobs) {
-            std.atomic.spinLoopHint();
-        }
+        job_wait.wait(&ec.done_cnt, @intCast(ec.pf_n_jobs));
         ec.pf_stat_join_ns += nowNs() - t0;
         ec.job_state.store((@as(u64, ec.cur_gen) << 32) | 0xFFFF_FFFF, .release);
         ec.pf_active = false;
@@ -2952,6 +2994,33 @@ const ExpertCache = struct {
         return if (a.layer == b.layer) a.eid < b.eid else a.layer < b.layer;
     }
 
+    fn runPairJobs(ec: *ExpertCache, r: *reader_mod.Reader, count: usize) !void {
+        if (!ec.demand_first) return ec.runJobs(r, count);
+        errdefer @import("expert_rollback.zig").invalidate(ec, ec.miss_jobs[0..count]);
+        var remaining = count;
+        var promoted: [2]?MissProj = .{ null, null };
+        for (&ec.predictions, 0..) |*pred, i| {
+            if (!pred.pending) continue;
+            promoted[i] = job_wait.promote(pred, &ec.miss_jobs, &remaining);
+            if (ec.decode_stats) |stats| stats.retire(pred.key, promoted[i] != null);
+        }
+        // Dispatch independent demand before joining any matching prediction.
+        try ec.runJobs(r, remaining);
+        for (promoted, &ec.predictions) |maybe_job, *pred| {
+            const job = maybe_job orelse continue;
+            if (!pred.take()) {
+                if (!ec.loadOneProj(r, job, 0, false, false)) return error.ExpertReadFailed;
+                continue;
+            }
+            ec.loads -= 1;
+            const sl = job.pslot;
+            const buf = pred.bytes;
+            @memcpy(ec.weightSlice(sl), buf[0..ec.w_stride]);
+            @memcpy(ec.b_s.ptr[sl * ec.s_stride ..][0..ec.s_stride], buf[ec.w_stride..][0..ec.s_stride]);
+            ec.setPackedScales(sl, false, buf);
+        }
+    }
+
     fn runJobs(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
         return ec.runJobsKind(r, n_jobs, 0);
     }
@@ -2977,7 +3046,7 @@ const ExpertCache = struct {
         ec.done_cnt.store(0, .release);
         ec.job_state.store((@as(u64, g) << 32) | 0, .release);
         ec.gen.store(g, .release);
-        futexWakeAll(&ec.gen);
+        job_wait.wakeAll(&ec.gen);
         while (true) {
             const s = ec.job_state.load(.acquire);
             const sg: u32 = @intCast(s >> 32);
@@ -2985,12 +3054,10 @@ const ExpertCache = struct {
             if (sg != g or idx >= nj32) break;
             if (ec.job_state.cmpxchgWeak(s, s + 1, .acq_rel, .acquire) == null) {
                 _ = ec.loadOneProj(r, ec.miss_jobs[idx], 0, true, kind == 3);
-                _ = ec.done_cnt.fetchAdd(1, .release);
+                job_wait.complete(&ec.done_cnt, nj32);
             }
         }
-        while (ec.done_cnt.load(.acquire) < n_jobs) {
-            std.atomic.spinLoopHint();
-        }
+        job_wait.wait(&ec.done_cnt, nj32);
         ec.job_state.store((@as(u64, g) << 32) | 0xFFFF_FFFF, .release);
         if (ec.io_err.load(.acquire) != 0) return error.ExpertReadFailed;
     }
@@ -3012,7 +3079,7 @@ const ExpertCache = struct {
         ec.done_cnt.store(0, .release);
         ec.job_state.store((@as(u64, g) << 32) | 0, .release);
         ec.gen.store(g, .release);
-        futexWakeAll(&ec.gen);
+        job_wait.wakeAll(&ec.gen);
         while (true) {
             const s = ec.job_state.load(.acquire);
             const sg: u32 = @intCast(s >> 32);
@@ -3020,12 +3087,10 @@ const ExpertCache = struct {
             if (sg != g or idx >= nj32) break;
             if (ec.job_state.cmpxchgWeak(s, s + 1, .acq_rel, .acquire) == null) {
                 ec.loadOnePleJob(ec.ple_jobs[idx], 0);
-                _ = ec.done_cnt.fetchAdd(1, .release);
+                job_wait.complete(&ec.done_cnt, nj32);
             }
         }
-        while (ec.done_cnt.load(.acquire) < n_jobs) {
-            std.atomic.spinLoopHint();
-        }
+        job_wait.wait(&ec.done_cnt, nj32);
         ec.job_state.store((@as(u64, g) << 32) | 0xFFFF_FFFF, .release);
         if (ec.io_err.load(.acquire) != 0) return error.ExpertReadFailed;
     }
@@ -5260,6 +5325,7 @@ pub const VkQwen4Engine = struct {
         }
         @memset(eng.b_ple_tail.asU16(), 0);
         eng.ple_tail_toks = .{ @intCast(eng.mc.ple_eos), @intCast(eng.mc.ple_eos) };
+        if (eng.ec.demand_first) for (&eng.ec.predictions) |*pred| pred.drain();
         eng.ec.stage_count = 0;
         eng.pos = 0;
         eng.cur_bank = 0;
@@ -6101,6 +6167,7 @@ pub const VkQwen4Engine = struct {
             if (eng.split_moe and eng.census == null and eng.beta_stats == null) {
                 const sp = eng.ec.prepareUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
                 if (sp.n_misses == 0) {
+                    try eng.ec.runPairJobs(&eng.r, 0);
                     const hit_c1: ?usize = if (use_m2_gus_split) eng.fillTilesFromUnionM2(sp.n_hits) else null;
                     t_d1 = if (do_dprof) nowNs() else 0;
                     if (do_dprof) demand_ns += t_d1 - t_d0;
@@ -6112,7 +6179,10 @@ pub const VkQwen4Engine = struct {
                     if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                     eng.recordMoeM2HitsAndShared(ls, sp.n_hits, hit_c1);
                     if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
-                    try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                    eng.ec.runPairJobs(&eng.r, sp.n_jobs) catch |err| {
+                        c.tf_vk_l0_wait_idle(eng.vk);
+                        return err;
+                    };
                     if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
                     const umap = eng.ec.b_union.asU32();
                     for (0..sp.n_misses) |m| {
